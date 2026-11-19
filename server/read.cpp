@@ -21,6 +21,7 @@
 #include "lib/pki_base.h"
 #include "lib/pki_x509.h"
 #include "lib/profile_store.h"
+#include "lib/saved_queries.h"
 #include "lib/sql.h"
 
 namespace xcaserver {
@@ -153,10 +154,19 @@ bool sees(const QString &kind, const QString &name, const CaScope &scope)
 }
 
 QJsonObject listObjectsJob(const QString &collection, const CaScope &scope,
-		qint64 after, int limit, const InventoryFilter &filter)
+		qint64 after, int limit, const InventoryFilter &given,
+		const QString &queryName)
 {
 	needDatabase();
 	typesOf(collection);   /* invalid_value for an unknown collection */
+	InventoryFilter filter = given;
+	if (!queryName.isEmpty()) {
+		filter = SavedQueries::get(queryName).filter;
+		if (filter.collection != collection)
+			throw serviceError("invalid_filter", QObject::tr(
+				"The saved query '%1' lists %2, not %3")
+				.arg(queryName, filter.collection, collection));
+	}
 	QString cond = scopeCondition(collection, scope);
 	/* one more than asked: whether a next page exists */
 	QList<qint64> page = filter.page(after, limit + 1, cond,
@@ -174,6 +184,40 @@ QJsonObject listObjectsJob(const QString &collection, const CaScope &scope,
 	list["next"] = more && !page.isEmpty() ?
 			QJsonValue(page.last()) : QJsonValue();
 	return list;
+}
+
+QJsonObject listQueriesJob()
+{
+	needDatabase();
+	QJsonArray a;
+	for (const SavedQueries::Query &q : SavedQueries::list())
+		a.append(q.toJson());
+	return JsonReport::queryList(a);
+}
+
+QJsonObject getQueryJob(const QString &name)
+{
+	needDatabase();
+	return JsonReport::savedQuery(SavedQueries::get(name).toJson());
+}
+
+QJsonObject createQueryJob(const QString &actor, const QString &name,
+		const QString &collection, const QJsonObject &filter)
+{
+	needDatabase();
+	ServiceContext ctx(ServiceContext::rest, actor);
+	/* name first: a bad name is invalid_query_name, as on the CLI */
+	SavedQueries::checkName(name);
+	SavedQueries::save(ctx, name,
+			   InventoryFilter::fromJson(collection, filter));
+	return JsonReport::savedQuery(SavedQueries::get(name).toJson());
+}
+
+QJsonObject deleteQueryJob(const QString &actor, const QString &name)
+{
+	needDatabase();
+	return JsonReport::savedQuery(SavedQueries::remove(ServiceContext(
+		ServiceContext::rest, actor), name).toJson());
 }
 
 QJsonObject getObjectJob(const QString &collection, qint64 id,

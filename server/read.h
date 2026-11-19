@@ -38,7 +38,18 @@ namespace xcaserver {
 /* listObjects: the item list (kind items) of a collection (keys,
  * requests, certificates, crls) with next */
 QJsonObject listObjectsJob(const QString &collection, const CaScope &scope,
-		qint64 after, int limit, const InventoryFilter &filter);
+		qint64 after, int limit, const InventoryFilter &filter,
+		const QString &queryName = QString());
+/* saved queries (BTD-162, lib/saved_queries.h): listQueries (list kind
+ * queries), getQuery, createQuery and deleteQuery (schema saved-query);
+ * the writes audit as the actor on channel rest. A query run by
+ * listObjectsJob (queryName) must list the collection of the request,
+ * else invalid_filter. */
+QJsonObject listQueriesJob();
+QJsonObject getQueryJob(const QString &name);
+QJsonObject createQueryJob(const QString &actor, const QString &name,
+		const QString &collection, const QJsonObject &filter);
+QJsonObject deleteQueryJob(const QString &actor, const QString &name);
 /* getObject: the document of bxc-pki show; unknown_reference for an item
  * that does not exist, is deleted, is outside the scope or belongs to
  * another collection (wrong_object_type for the last one) */

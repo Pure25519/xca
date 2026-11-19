@@ -96,6 +96,13 @@ int jobStatus(const QString &code)
 		return 404;
 	if (code == "invalid_value")
 		return 400;
+	/* the inventory filters and saved queries (BTD-162) */
+	if (code == "invalid_filter" || code == "invalid_query_name")
+		return 400;
+	if (code == "unknown_query")
+		return 404;
+	if (code == "query_exists")
+		return 409;
 	return 500;
 }
 
@@ -353,6 +360,17 @@ bool readOperation(Context &ctx, const Operation &op,
 			if (req.has_param(f.toStdString()))
 				fields[f] = QString::fromStdString(
 					req.get_param_value(f.toStdString()));
+		QString queryName;
+		if (req.has_param("query")) {
+			queryName = QString::fromStdString(
+				req.get_param_value("query"));
+			if (!fields.isEmpty()) {
+				problem(res, 400, "invalid_filter", QObject::tr(
+					"query runs a saved filter; it takes no "
+					"other filter parameter"));
+				return true;
+			}
+		}
 		InventoryFilter filter;
 		filter.collection = collection;
 		try {
@@ -365,10 +383,46 @@ bool readOperation(Context &ctx, const Operation &op,
 			problem(res, 400, e.code, e.getString(), e.details);
 			return true;
 		}
-		r = ctx.worker.call([collection, scope, after, limit, filter]() {
+		r = ctx.worker.call([collection, scope, after, limit, filter,
+				queryName]() {
 			return listObjectsJob(collection, scope, after,
-					int(limit), filter);
+					int(limit), filter, queryName);
 		}, ctx.timeout);
+	} else if (o == "listQueries") {
+		r = ctx.worker.call([]() { return listQueriesJob(); },
+				ctx.timeout);
+	} else if (o == "getQuery" || o == "deleteQuery") {
+		QString name = params.value("queryName");
+		QString actor = id.actor;
+		bool del = o == "deleteQuery";
+		r = ctx.worker.call([name, actor, del]() {
+			return del ? deleteQueryJob(actor, name) :
+				getQueryJob(name);
+		}, ctx.timeout);
+	} else if (o == "createQuery") {
+		QJsonParseError err;
+		QJsonDocument doc = QJsonDocument::fromJson(
+			QByteArray::fromStdString(req.body), &err);
+		QJsonObject b = doc.object();
+		if (err.error != QJsonParseError::NoError || !doc.isObject() ||
+		    !b["name"].isString() || !b["collection"].isString() ||
+		    !b["filter"].isObject()) {
+			problem(res, 400, "invalid_value", QObject::tr(
+				"The body must be an object with name, "
+				"collection and filter"));
+			return true;
+		}
+		QString actor = id.actor;
+		r = ctx.worker.call([actor, b]() {
+			return createQueryJob(actor, b["name"].toString(),
+				b["collection"].toString(),
+				b["filter"].toObject());
+		}, ctx.timeout);
+		if (r.state == JobResult::done) {
+			answer(res, r);
+			res.status = 201;
+			return true;
+		}
 	} else if (o == "getObject") {
 		QString collection = params.value("collection");
 		bool ok = false;
