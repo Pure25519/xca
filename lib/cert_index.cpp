@@ -13,6 +13,7 @@
 #include <openssl/x509v3.h>
 
 #include "asn1time.h"
+#include "dn_text.h"
 #include "func.h"
 #include "pki_key.h"
 #include "pki_x509.h"
@@ -39,46 +40,7 @@ qint64 hash(const QString &text)
 
 static QString ip(const ASN1_OCTET_STRING *o)
 {
-	const unsigned char *p = ASN1_STRING_get0_data(o);
-	int len = ASN1_STRING_get_length(o);
-	if (len == 4)
-		return QString("%1.%2.%3.%4").arg(p[0]).arg(p[1]).arg(p[2])
-			.arg(p[3]);
-	if (len != 16)
-		return QString(QByteArray(reinterpret_cast<const char *>(p), len)
-				.toHex());
-	/* RFC 5952: lower case, leading zeros dropped, the longest run of
-	 * two or more zero groups (the first of equal ones) as "::" */
-	int groups[8];
-	for (int i = 0; i < 8; i++)
-		groups[i] = (p[2 * i] << 8) | p[2 * i + 1];
-	int best = -1, bestLen = 0;
-	for (int i = 0; i < 8;) {
-		if (groups[i]) {
-			i++;
-			continue;
-		}
-		int j = i;
-		while (j < 8 && !groups[j])
-			j++;
-		if (j - i > bestLen && j - i >= 2) {
-			best = i;
-			bestLen = j - i;
-		}
-		i = j;
-	}
-	QString out;
-	for (int i = 0; i < 8; i++) {
-		if (i == best) {
-			out += "::";
-			i += bestLen - 1;
-			continue;
-		}
-		if (!out.isEmpty() && !out.endsWith(':'))
-			out += ':';
-		out += QString::number(groups[i], 16);
-	}
-	return out;
+	return dntext::ipText(ASN1_STRING_get0_data(o), ASN1_STRING_get_length(o));
 }
 
 static QString ia5(const ASN1_IA5STRING *s)
@@ -101,7 +63,8 @@ static QList<QPair<QString, QString>> sans(X509 *x)
 		const GENERAL_NAME *n = sk_GENERAL_NAME_value(names, i);
 		switch (n->type) {
 		case GEN_DNS:
-			out << qMakePair(QString("dns"), ia5(n->d.dNSName));
+			/* DNS names compare without case (RFC 4343) */
+			out << qMakePair(QString("dns"), ia5(n->d.dNSName).toLower());
 			break;
 		case GEN_IPADD:
 			out << qMakePair(QString("ip"), ip(n->d.iPAddress));
