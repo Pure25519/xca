@@ -15,6 +15,7 @@
 #include <openssl/x509.h>
 
 #include "cert_index.h"
+#include "dn_text.h"
 #include "exception.h"
 #include "pki_crl.h"
 #include "pki_key.h"
@@ -64,6 +65,39 @@ QString enc(QString s)
 	/* the LIKE pattern of a literal text, ESCAPE '\' */
 	s.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_");
 	return s;
+}
+
+/* subject in the canonical RFC 4514 form of rfc4514(), so that any
+ * spelling of the same DN matches (AC1) */
+QString canonicalSubject(const QString &text)
+{
+	try {
+		return dntext::parseDn(text, "subject").rfc4514();
+	} catch (serviceError &e) {
+		bad(e.getString());
+	}
+}
+
+/* san in the form cert_san stores: an IP address by RFC 5952, a DNS name
+ * in lower case, an email address or URI as written */
+QString canonicalSan(const QString &text)
+{
+	auto ok = [&](QString (*check)(const QString &, const QString &)) {
+		try {
+			check(text, "san");
+			return true;
+		} catch (serviceError &) {
+			return false;
+		}
+	};
+	if (ok(dntext::checkIp))
+		return dntext::canonicalIp(text, "san");
+	if (ok(dntext::checkDns))
+		return text.toLower();
+	if (ok(dntext::checkEmail) || ok(dntext::checkUri))
+		return text;
+	bad(QObject::tr("san '%1' is no DNS name, IP address, email address "
+		"or URI").arg(text));
 }
 
 QList<enum pki_type> typesOf(const QString &collection)
@@ -289,7 +323,12 @@ InventoryFilter InventoryFilter::fromJson(const QString &collection,
 			if (!v.isString() || v.toString().isEmpty())
 				bad(QObject::tr("%1 must be a non-empty text")
 					.arg(field));
-			f.fields[field] = v;
+			if (field == "subject")
+				f.fields[field] = canonicalSubject(v.toString());
+			else if (field == "san")
+				f.fields[field] = canonicalSan(v.toString());
+			else
+				f.fields[field] = v;
 			break;
 		case Bits:
 			if (!v.isDouble() || v.toDouble() != double(v.toInt()) ||
