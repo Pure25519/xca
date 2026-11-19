@@ -233,6 +233,13 @@ void test_service_cert_index::sanRowsPerEntry()
 		<< "dns|san.example" << "dns|www.san.example"
 		<< "email|ops@san.example" << "ip|10.0.0.10" << "ip|2001:db8::1"
 		<< "uri|urn:bxc:san");
+	/* DNS names compare without case (RFC 4343): stored in lower case,
+	 * so a filter in lower case finds them */
+	pki_x509 *mixed = leaf("mixed.example", ca, "DNS:Mixed.San.Example");
+	QVERIFY(mixed);
+	QCOMPARE(rows(QString("SELECT type, value FROM cert_san WHERE item = %1")
+			.arg(mixed->getSqlItemId().toLongLong())), QStringList()
+		<< "dns|mixed.san.example");
 	/* the CA has no subjectAltName */
 	QCOMPARE(value(QString("SELECT count(*) FROM cert_san WHERE item = %1")
 			.arg(ca->getSqlItemId().toLongLong())).toInt(), 0);
