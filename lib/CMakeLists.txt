@@ -62,6 +62,7 @@ mtc_format.cpp	mtc_format.h	mtc_tree.cpp	mtc_tree.h
 cert_index.cpp	cert_index.h
 inventory_filter.cpp	inventory_filter.h
 dn_text.cpp	dn_text.h
+saved_queries.cpp	saved_queries.h
 )
 macro(ExpandSources target)
   list(TRANSFORM ${target}_sources PREPEND ${PROJECT_SOURCE_DIR}/lib/)
