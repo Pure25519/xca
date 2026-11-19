@@ -346,9 +346,28 @@ bool readOperation(Context &ctx, const Operation &op,
 				std::numeric_limits<qint64>::max(), 0, &after))
 			return true;
 		QString collection = params.value("collection");
-		r = ctx.worker.call([collection, scope, after, limit]() {
+		/* the inventory filters (BTD-162): every field given as a
+		 * query parameter; a refused one is 400 invalid_filter */
+		QMap<QString, QString> fields;
+		for (const QString &f : InventoryFilter::allFields())
+			if (req.has_param(f.toStdString()))
+				fields[f] = QString::fromStdString(
+					req.get_param_value(f.toStdString()));
+		InventoryFilter filter;
+		filter.collection = collection;
+		try {
+			/* without fields the list is unfiltered, and an unknown
+			 * collection stays the job's invalid_value */
+			if (!fields.isEmpty())
+				filter = InventoryFilter::fromText(collection,
+								   fields);
+		} catch (serviceError &e) {
+			problem(res, 400, e.code, e.getString(), e.details);
+			return true;
+		}
+		r = ctx.worker.call([collection, scope, after, limit, filter]() {
 			return listObjectsJob(collection, scope, after,
-					int(limit));
+					int(limit), filter);
 		}, ctx.timeout);
 	} else if (o == "getObject") {
 		QString collection = params.value("collection");

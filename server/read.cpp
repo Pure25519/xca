@@ -5,6 +5,8 @@
 
 #include "read.h"
 
+#include <QDateTime>
+
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QObject>
@@ -46,14 +48,6 @@ QList<enum pki_type> typesOf(const QString &collection)
 	throw serviceError("invalid_value", QObject::tr("'%1' is no "
 		"collection (keys, requests, certificates, crls)")
 		.arg(collection));
-}
-
-QString typeList(const QList<enum pki_type> &types)
-{
-	QStringList t;
-	for (enum pki_type type : types)
-		t << QString::number(int(type));
-	return t.join(',');
 }
 
 /* The item ids of the CA certificates of the scope, as SQL list; only
@@ -159,16 +153,14 @@ bool sees(const QString &kind, const QString &name, const CaScope &scope)
 }
 
 QJsonObject listObjectsJob(const QString &collection, const CaScope &scope,
-		qint64 after, int limit)
+		qint64 after, int limit, const InventoryFilter &filter)
 {
 	needDatabase();
+	typesOf(collection);   /* invalid_value for an unknown collection */
 	QString cond = scopeCondition(collection, scope);
 	/* one more than asked: whether a next page exists */
-	QList<qint64> page = ids(QString("SELECT items.id FROM items WHERE "
-		"items.del = 0 AND items.type IN (%1) AND items.id > ? %2 "
-		"ORDER BY items.id LIMIT ?").arg(typeList(typesOf(collection)),
-		cond.isEmpty() ? QString() : "AND " + cond),
-		{ after, limit + 1 });
+	QList<qint64> page = filter.page(after, limit + 1, cond,
+		QDateTime::currentDateTimeUtc().toSecsSinceEpoch());
 	bool more = page.size() > limit;
 	if (more)
 		page.removeLast();

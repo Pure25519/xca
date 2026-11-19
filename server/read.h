@@ -20,7 +20,8 @@
  *
  * Lists are ordered by item id and paged by keyset: limit (1-1000) items
  * after the item id after; next is the item id to continue after, or null
- * at the end.
+ * at the end. The inventory filters (BTD-162, lib/inventory_filter.h)
+ * narrow a list inside the CA scope, never beyond it.
  */
 
 #ifndef __XCA_SERVER_READ_H
@@ -29,6 +30,7 @@
 #include <QJsonObject>
 #include <QString>
 
+#include "lib/inventory_filter.h"
 #include "session.h"
 
 namespace xcaserver {
@@ -36,7 +38,7 @@ namespace xcaserver {
 /* listObjects: the item list (kind items) of a collection (keys,
  * requests, certificates, crls) with next */
 QJsonObject listObjectsJob(const QString &collection, const CaScope &scope,
-		qint64 after, int limit);
+		qint64 after, int limit, const InventoryFilter &filter);
 /* getObject: the document of bxc-pki show; unknown_reference for an item
  * that does not exist, is deleted, is outside the scope or belongs to
  * another collection (wrong_object_type for the last one) */
