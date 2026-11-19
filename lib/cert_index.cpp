@@ -17,12 +17,18 @@
 #include "pki_key.h"
 #include "pki_x509.h"
 #include "sql.h"
+#include "test_seams.h"
 #include "x509name.h"
 
 namespace CertIndex {
 
 qint64 hash(const QString &text)
 {
+#ifdef BXC_PKI_TEST_SEAMS
+	/* a collision of every text (test_service_inventory_filter) */
+	if (TestSeams::filterHashForced())
+		return 1;
+#endif
 	QByteArray d = QCryptographicHash::hash(text.toUtf8(),
 						QCryptographicHash::Sha256);
 	/* 31 bits: fits a signed INTEGER of every database, stable across
