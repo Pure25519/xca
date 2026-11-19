@@ -106,4 +106,16 @@ QByteArray TestSeams::forcedKeyId()
 	return id;
 }
 
+static bool filterHash = false;
+
+void TestSeams::forceFilterHash(bool on)
+{
+	filterHash = on;
+}
+
+bool TestSeams::filterHashForced()
+{
+	return filterHash;
+}
+
 #endif

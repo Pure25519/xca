@@ -24,6 +24,7 @@
 #include "lib/pki_crl.h"
 #include "lib/pki_evp.h"
 #include "lib/pki_x509.h"
+#include "lib/test_seams.h"
 #include "lib/x509rev.h"
 
 #include "ServiceTestCase.h"
@@ -76,6 +77,7 @@ class test_service_inventory_filter : public ServiceTestCase
 	void scopeConditionApplies();
 	void keyFilters();
 	void crlFilters();
+	void hashCollisionGivesOnlyTheExactMatch();
 };
 
 pki_x509 *test_service_inventory_filter::cert(const QString &cn, pki_x509 *ca,
@@ -343,6 +345,32 @@ void test_service_inventory_filter::crlFilters()
 		.arg(QDateTime::currentDateTimeUtc().addDays(-1)
 			.toString(Qt::ISODate)).toUtf8();
 	QCOMPARE(ids("crls", past.constData()), QList<qint64>());
+}
+
+/* The index of subject and SAN is a 31-bit hash of the text; distinct
+ * texts can share it. Every hash lookup also compares the text, so a
+ * collision costs time, never a wrong hit: with every hash forced to the
+ * same value, subject and san still return only the exact match. */
+void test_service_inventory_filter::hashCollisionGivesOnlyTheExactMatch()
+{
+	TestSeams::forceFilterHash(true);
+	pki_x509 *one = cert("one.collide.example", caA, "EC:prime256v1", -1, 30,
+			"DNS:one.collide.example");
+	pki_x509 *two = cert("two.collide.example", caA, "EC:prime256v1", -1, 30,
+			"DNS:two.collide.example");
+	TestSeams::forceFilterHash(false);
+	QVERIFY(one && two);
+	QSqlQuery q(QSqlDatabase::database());
+	QVERIFY(q.exec(QString("SELECT count(DISTINCT subject_hash) FROM cert_index "
+		"WHERE item IN (%1, %2)").arg(id(one)).arg(id(two))) && q.next());
+	QCOMPARE(q.value(0).toInt(), 1);
+	TestSeams::forceFilterHash(true);
+	QCOMPARE(ids("certificates",
+		"{\"subject\": \"CN=two.collide.example,O=BxC Security\"}"),
+		QList<qint64>() << id(two));
+	QCOMPARE(ids("certificates", "{\"san\": \"one.collide.example\"}"),
+		QList<qint64>() << id(one));
+	TestSeams::forceFilterHash(false);
 }
 
 XCA_SERVICE_TEST_MAIN(test_service_inventory_filter)
