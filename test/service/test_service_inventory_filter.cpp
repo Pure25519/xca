@@ -78,6 +78,7 @@ class test_service_inventory_filter : public ServiceTestCase
 	void keyFilters();
 	void crlFilters();
 	void hashCollisionGivesOnlyTheExactMatch();
+	void subjectAndSanAreNormalized();
 };
 
 pki_x509 *test_service_inventory_filter::cert(const QString &cn, pki_x509 *ca,
@@ -188,6 +189,9 @@ void test_service_inventory_filter::rejectsWhatDoesNotFit_data()
 	QTest::newRow("used not a boolean") << "keys" << "{\"used\": 1}";
 	QTest::newRow("empty subject") << "certificates" << "{\"subject\": \"\"}";
 	QTest::newRow("empty key type") << "keys" << "{\"key_type\": [\"\"]}";
+	QTest::newRow("subject no RFC 4514") << "certificates"
+		<< "{\"subject\": \"CN\"}";
+	QTest::newRow("san of no kind") << "certificates" << "{\"san\": \"a b\"}";
 }
 
 void test_service_inventory_filter::rejectsWhatDoesNotFit()
@@ -371,6 +375,30 @@ void test_service_inventory_filter::hashCollisionGivesOnlyTheExactMatch()
 	QCOMPARE(ids("certificates", "{\"san\": \"one.collide.example\"}"),
 		QList<qint64>() << id(one));
 	TestSeams::forceFilterHash(false);
+}
+
+/* REST and the CLI give the same result for the same DN or SAN however
+ * it is spelled (AC1): fromJson keeps subject and san in their canonical
+ * form */
+void test_service_inventory_filter::subjectAndSanAreNormalized()
+{
+	InventoryFilter f = InventoryFilter::fromJson("certificates", json(
+		"{\"subject\": \"cn = rsa.b.example , o=BxC Security\", "
+		"\"san\": \"Valid.A.Example\"}"));
+	QCOMPARE(f.toJson()["subject"].toString(),
+		 QString("CN=rsa.b.example,O=BxC Security"));
+	QCOMPARE(f.toJson()["san"].toString(), QString("valid.a.example"));
+	QCOMPARE(ids("certificates",
+		"{\"subject\": \"cn = rsa.b.example , o=BxC Security\"}"),
+		ids({ rsaLeaf }));
+	QCOMPARE(ids("certificates", "{\"san\": \"VALID.a.example\"}"),
+		ids({ valid }));
+	QCOMPARE(InventoryFilter::fromJson("certificates", json(
+		"{\"san\": \"2001:DB8:0:0:0:0:0:1\"}")).toJson()["san"].toString(),
+		QString("2001:db8::1"));
+	QCOMPARE(InventoryFilter::fromJson("certificates", json(
+		"{\"san\": \"urn:bxc:Case\"}")).toJson()["san"].toString(),
+		QString("urn:bxc:Case"));
 }
 
 XCA_SERVICE_TEST_MAIN(test_service_inventory_filter)
