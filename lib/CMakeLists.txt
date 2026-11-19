@@ -118,6 +118,16 @@ if(BUILD_TESTING)
                                     BioByteArray.h BioByteArray.cpp )
   Test(test_digest digest.cpp digest.h func_base.cpp func_base.h)
 
+  add_executable(test_dn_text
+    ${PROJECT_SOURCE_DIR}/lib/test_dn_text.cpp
+    ${PROJECT_BINARY_DIR}/local.h
+  )
+  target_link_libraries(test_dn_text PRIVATE xcacore ${QT}::Test ${ASAN_LIB})
+  set_target_properties(test_dn_text PROPERTIES MACOSX_BUNDLE FALSE)
+  add_test(NAME test_dn_text COMMAND test_dn_text)
+  add_dependencies(tests test_dn_text)
+  set_tests_properties(test_dn_text PROPERTIES LABELS "console;lib")
+
   add_executable(test_x509v3ext
     ${PROJECT_SOURCE_DIR}/lib/test_x509v3ext.cpp
     ${PROJECT_BINARY_DIR}/local.h
