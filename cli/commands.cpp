@@ -8,6 +8,9 @@
 #include <algorithm>
 #include <memory>
 
+#include <QDateTime>
+#include <QJsonArray>
+
 #include <openssl/evp.h>
 #include <openssl/objects.h>
 
@@ -20,6 +23,7 @@
 #include "lib/db_x509req.h"
 #include "lib/digest.h"
 #include "lib/func.h"
+#include "lib/inventory_filter.h"
 #include "lib/issuance.h"
 #include "lib/issuance_checks.h"
 #include "lib/json_report.h"
@@ -644,18 +648,96 @@ static void checkType(const Options &o)
 			.arg(objectTypes.join(", ")));
 }
 
+/* The filter options of list (BTD-162): option name, field of the
+ * canonical filter (lib/inventory_filter.h). Values go to the filter as
+ * text, so that it refuses them with invalid_filter like REST does. */
+static const QList<QPair<QString, QString>> filterOptions {
+	{ "expires-before", "expires_before" },
+	{ "expires-after", "expires_after" },
+	{ "next-update-before", "next_update_before" },
+	{ "ca", "ca" }, { "profile", "profile" }, { "status", "status" },
+	{ "key-type", "key_type" }, { "key-bits-min", "key_bits_min" },
+	{ "subject", "subject" }, { "subject-contains", "subject_contains" },
+	{ "san", "san" }, { "used", "used" },
+};
+
+static QString collectionOf(const QString &type)
+{
+	if (type == "key" || type == "certificate" || type == "request" ||
+	    type == "crl")
+		return type + "s";
+	return type;
+}
+
+/* The filter of the options, empty without any */
+static QJsonObject filterJson(const Options &o)
+{
+	QJsonObject f;
+	for (const auto &p : filterOptions) {
+		if (!o.has(p.first))
+			continue;
+		QString v = o.value(p.first);
+		bool isInt = false;
+		qlonglong n = v.toLongLong(&isInt);
+		if (p.second == "ca") {
+			pki_x509 *ca = resolveAs<pki_x509>(v, "certificate", "--ca");
+			f["ca"] = ca->getSqlItemId().toLongLong();
+		} else if (p.second == "status" || p.second == "key_type") {
+			f[p.second] = QJsonArray::fromStringList(v.split(','));
+		} else if (p.second == "key_bits_min") {
+			f[p.second] = isInt ? QJsonValue(n) : QJsonValue(v);
+		} else if (p.second == "used") {
+			f[p.second] = v == "true" ? QJsonValue(true) :
+				v == "false" ? QJsonValue(false) : QJsonValue(v);
+		} else {
+			f[p.second] = v;
+		}
+	}
+	return f;
+}
+
 static void cmdList(CommandContext &ctx)
 {
 	checkType(ctx.opts);
+	QJsonObject filter = filterJson(ctx.opts);
 	QList<pki_base *> items;
-	for (pki_base *pki : Store.getAll<pki_base>())
-		if (!ctx.opts.has("type") || JsonReport::objectType(pki) ==
-						ctx.opts.value("type"))
-			items << pki;
-	std::sort(items.begin(), items.end(), [](pki_base *a, pki_base *b) {
-		return a->getSqlItemId().toLongLong() <
-			b->getSqlItemId().toLongLong();
-	});
+	if (filter.isEmpty()) {
+		for (pki_base *pki : Store.getAll<pki_base>())
+			if (!ctx.opts.has("type") || JsonReport::objectType(pki) ==
+							ctx.opts.value("type"))
+				items << pki;
+		std::sort(items.begin(), items.end(), [](pki_base *a, pki_base *b) {
+			return a->getSqlItemId().toLongLong() <
+				b->getSqlItemId().toLongLong();
+		});
+	} else {
+		if (!ctx.opts.has("type"))
+			throw usageError("missing_option", QObject::tr(
+				"the filter options of list need --type"));
+		InventoryFilter f;
+		try {
+			f = InventoryFilter::fromJson(
+				collectionOf(ctx.opts.value("type")), filter);
+		} catch (serviceError &e) {
+			/* a filter value is a usage error here (exit code 2) */
+			usageError u(e.code, e.getString());
+			u.details = e.details;
+			throw u;
+		}
+		qint64 now = QDateTime::currentDateTimeUtc().toSecsSinceEpoch();
+		qint64 after = 0;
+		for (;;) {
+			QList<qint64> page = f.page(after, 1000, QString(), now);
+			for (qint64 id : page) {
+				pki_base *pki = Store.lookupPki<pki_base>(QVariant(id));
+				if (pki)
+					items << pki;
+			}
+			if (page.size() < 1000)
+				break;
+			after = page.last();
+		}
+	}
 	if (!ctx.text) {
 		JsonReport::write(stdout, JsonReport::itemList(items));
 		return;
@@ -885,6 +967,34 @@ void registerCommands(Registry &r)
 	c.options = QList<OptionSpec> {
 		opt("type", OptionSpec::string, "<type>",
 			QObject::tr("only %1").arg(objectTypes.join(", "))),
+		/* the inventory filters (BTD-162); they need --type */
+		opt("expires-before", OptionSpec::string, "<RFC 3339>",
+			QObject::tr("certificates whose notAfter is before the time")),
+		opt("expires-after", OptionSpec::string, "<RFC 3339>",
+			QObject::tr("certificates whose notAfter is at or after the "
+				"time")),
+		opt("next-update-before", OptionSpec::string, "<RFC 3339>",
+			QObject::tr("CRLs whose nextUpdate is before the time")),
+		opt("ca", OptionSpec::string, "<reference>",
+			QObject::tr("certificates and CRLs issued by this CA")),
+		opt("profile", OptionSpec::string, "<name>",
+			QObject::tr("certificates issued under this profile")),
+		opt("status", OptionSpec::string, "<status,...>",
+			QObject::tr("certificates in any of valid, expired, revoked, "
+				"not_yet_valid")),
+		opt("key-type", OptionSpec::string, "<type,...>",
+			QObject::tr("objects with any of these key types")),
+		opt("key-bits-min", OptionSpec::string, "<bits>",
+			QObject::tr("objects with a key of at least this size")),
+		opt("subject", OptionSpec::string, "<RFC 4514 DN>",
+			QObject::tr("certificates and requests with this subject")),
+		opt("subject-contains", OptionSpec::string, "<text>",
+			QObject::tr("subject contains the text (any case)")),
+		opt("san", OptionSpec::string, "<value>",
+			QObject::tr("certificates with this DNS name, IP address, "
+				"email address or URI")),
+		opt("used", OptionSpec::string, "<true|false>",
+			QObject::tr("keys a certificate uses, or not")),
 	};
 	c.handler = cmdList;
 	r.add(c);
