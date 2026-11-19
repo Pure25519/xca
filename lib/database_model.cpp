@@ -36,6 +36,7 @@
 #include "db_x509req.h"
 #include "db_temp.h"
 #include "audit.h"
+#include "cert_index.h"
 #include "test_seams.h"
 
 xca_db Database;
@@ -145,7 +146,7 @@ QSqlError database_model::initSqlDB()
  */
 #define INITIAL_SCHEMA_VERSION "7"
 /* Migrations of the bxc-pki fork, counted in settings 'bxc_schema' */
-#define BXC_MAX_SCHEMAS 5
+#define BXC_MAX_SCHEMAS 6
 
 	QStringList schemas[MAX_SCHEMAS];
 	QStringList bxc_schemas[BXC_MAX_SCHEMAS];
@@ -491,6 +492,17 @@ database_model::database_model(const QString &name, const Passwd &pass)
 
 		if (dbkey && !read_only)
 			dbkey->updateKeyEncryptionScheme();
+		/* Certificates without their filter columns (BTD-162): of a
+		 * database before bxc_schema 6, or stored by an older fork
+		 * build or upstream XCA. Batches of their own transactions, so
+		 * a large database is not locked for long; an audit check and
+		 * an unverified or read-only open write nothing. */
+		if (ServiceContext::processPasswordVerified && !read_only &&
+		    !refuse_schema_upgrade && CertIndex::missing() > 0) {
+			int n = CertIndex::backfill();
+			qInfo().noquote() << "Filter columns written for" << n
+				<< "certificates";
+		}
 		reportSkippedRows(ServiceContext::processPasswordVerified &&
 				  !read_only);
 

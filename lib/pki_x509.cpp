@@ -7,6 +7,7 @@
 
 
 #include "pki_x509.h"
+#include "cert_index.h"
 #include "pki_x509req.h"
 #include "pki_evp.h"
 #include "pki_scard.h"
@@ -103,11 +104,17 @@ QSqlError pki_x509::insertSqlData()
 	q.bindValue(5, (int)isCA());
 	q.bindValue(6, i2d_b64());
 	q.exec();
+	if (q.lastError().isValid())
+		return q.lastError();
+	/* the filtered columns of the inventory filters (BTD-162) */
+	e = CertIndex::store(this);
+	if (e.isValid())
+		return e;
 
 	resetX509ReqCount();
 
 	if (!isCA())
-		return q.lastError();
+		return QSqlError();
 
 	SQL_PREPARE(q, "INSERT INTO authority (item, template, crlExpire, crlNo, crlDays) "
 			"VALUES (?, ?, ?, 0, ?)");
@@ -157,6 +164,8 @@ QSqlError pki_x509::deleteSqlData()
 		<< "DELETE FROM revocations WHERE caId=?"
 		<< "DELETE FROM takeys WHERE item=?"
 		<< "DELETE FROM renewals WHERE item=?"
+		<< "DELETE FROM cert_index WHERE item=?"
+		<< "DELETE FROM cert_san WHERE item=?"
 		;
 	foreach(QString task, tasks) {
 		SQL_PREPARE(q, task);

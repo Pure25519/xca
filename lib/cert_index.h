@@ -27,6 +27,8 @@ class pki_x509;
 
 namespace CertIndex {
 
+/* 31-bit hash of a text a filter matches exactly (subject, SAN value) */
+qint64 hash(const QString &text);
 /* The rows of cert (its item id must be set); replaces existing ones */
 QSqlError store(const pki_x509 *cert);
 /* The number of certificates without a cert_index row */
