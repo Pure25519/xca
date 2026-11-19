@@ -344,7 +344,7 @@ QString checkEmail(const QString &email, const QString &source)
 	bool ok = at > 0 && local.match(email.left(at)).hasMatch();
 	if (ok) {
 		try {
-			checkDns(email.mid(at + 1));
+			checkDns(email.mid(at + 1), source);
 		} catch (serviceError &) {
 			ok = false;
 		}
