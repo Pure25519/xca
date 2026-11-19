@@ -42,6 +42,8 @@ const char AuditLog::actionExport[] = "audit.export";
 const char AuditLog::actionAuthLogin[] = "auth.login";
 const char AuditLog::actionAuthDenied[] = "auth.denied";
 const char AuditLog::actionConfigReload[] = "config.reload";
+const char AuditLog::actionQuerySave[] = "query.save";
+const char AuditLog::actionQueryDelete[] = "query.delete";
 const int AuditLog::defaultCheckpointInterval = 100;
 const int AuditLog::maxCheckpointInterval = 1000;
 
@@ -147,6 +149,8 @@ const QStringList &AuditParams::allowList()
 		/* certificate profiles (BTD-54), the profile store and the
 		 * name policies (BTD-167) */
 		"profile", "profile_version", "policies", "policy_result",
+		/* the collection of a saved query (BTD-162) */
+		"collection",
 		"version", "dropped_extensions", "profile_warnings",
 		/* the merge decision per extension, e.g. "ku=union+csr"
 		 * (mr-processor review of xca#47) */

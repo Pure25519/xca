@@ -369,6 +369,10 @@ class AuditLog
 	static const char actionAuthLogin[];
 	static const char actionAuthDenied[];
 	static const char actionConfigReload[];
+	/* saved queries of the inventory filters (BTD-162): query.save and
+	 * query.delete, object type query, params name and collection */
+	static const char actionQuerySave[];
+	static const char actionQueryDelete[];
 	static const int defaultCheckpointInterval;
 	static const int maxCheckpointInterval;   // bound of the setting
 
