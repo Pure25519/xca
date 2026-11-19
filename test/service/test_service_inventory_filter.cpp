@@ -278,7 +278,9 @@ void test_service_inventory_filter::combinedFieldsAreAnd()
 {
 	QByteArray f = QString("{\"ca\": %1, \"status\": [\"valid\"]}")
 		.arg(id(caA)).toUtf8();
-	QCOMPARE(ids("certificates", f.constData()), ids({ valid }));
+	/* a self-signed CA is issued by itself (certs.issuer), as in the CA
+	 * scope of xca-server (BTD-311) */
+	QCOMPARE(ids("certificates", f.constData()), ids({ caA, valid }));
 	QByteArray before = QString("{\"ca\": %1, \"expires_before\": \"%2\"}")
 		.arg(id(caB)).arg(QDateTime::currentDateTimeUtc().addDays(60)
 			.toString(Qt::ISODate)).toUtf8();
