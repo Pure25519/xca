@@ -11,6 +11,12 @@
 #     ca-b gives an empty list, not 404
 #  D. 400 invalid_filter for a field of another collection, an unknown status,
 #     a time without zone, a ca that is no id, a subject that is no DN
+#  E. saved queries: POST /v1/queries (201; 409 query_exists, 400
+#     invalid_query_name and invalid_filter), GET /v1/queries and
+#     /v1/queries/{name} (404 unknown_query), ?query=<name> gives the ids of its
+#     filter and is 400 invalid_filter beside another filter parameter or on
+#     another collection, inside the CA scope of the role that runs it;
+#     DELETE /v1/queries/{name} (404 the second time)
 # Environment: SERVER, BXC_PKI, SQL_EXEC, OPENSSL, WORK, CMAKE,
 # SERVER_TEST_DIR. POSIX sh (dash).
 
@@ -140,6 +146,21 @@ get() {
         -CAfile "$P/ca.pem" -cert "$P/$2.pem" -key "$P/$2.key" > "$1" 2> "$1.tls"
     awk 'b { print } /^\r?$/ { b = 1 }' "$1" > "$1.body"
 }
+# send <out> <cert> <method> <target> [<json body>]
+send() {
+    body=${5:-}
+    {
+        printf '%s %s HTTP/1.1
+Host: 127.0.0.1
+Connection: close
+' "$3" "$4"
+        printf 'Content-Type: application/json
+Content-Length: %s
+
+%s'             "$(printf '%s' "$body" | wc -c | tr -d ' ')" "$body"
+    } | timeout 60 "$OPENSSL" s_client -quiet -connect "127.0.0.1:$PORT"         -CAfile "$P/ca.pem" -cert "$P/$2.pem" -key "$P/$2.key" > "$1" 2> "$1.tls"
+    awk 'b { print } /^?$/ { b = 1 }' "$1" > "$1.body"
+}
 status() { head -1 "$1" 2> /dev/null | tr -d '\r' | cut -d' ' -f2; }
 code_is() { grep -q "\"code\": *\"$2\"" "$1"; }
 expect() {
@@ -232,6 +253,48 @@ for q in "keys?status=valid" "certificates?status=lost" \
 done
 ok "D. 400 invalid_filter for $d refused filters"
 
+# === E. saved queries ===============================================================
+Q='{"name": "rsa-valid", "collection": "certificates", "filter": {"key_type": ["RSA"], "status": ["valid"]}}'
+send "$R/q-create" admin POST /v1/queries "$Q"
+expect "E create" "$R/q-create" 201 && grep -q '"created_by": *"cert:' "$R/q-create.body" ||
+    fail "E create: no created_by of the client certificate: $(cat "$R/q-create.body")"
+send "$R/q-dup" admin POST /v1/queries "$Q"
+expect "E duplicate" "$R/q-dup" 409 query_exists
+send "$R/q-name" admin POST /v1/queries '{"name": "Bad Name", "collection": "keys", "filter": {}}'
+expect "E bad name" "$R/q-name" 400 invalid_query_name
+send "$R/q-filter" admin POST /v1/queries '{"name": "x", "collection": "keys", "filter": {"status": ["valid"]}}'
+expect "E bad filter" "$R/q-filter" 400 invalid_filter
+get "$R/q-list" admin /v1/queries
+expect "E list" "$R/q-list" 200 && grep -q '"name": *"rsa-valid"' "$R/q-list.body" ||
+    fail "E list: $(cat "$R/q-list.body")"
+get "$R/q-get" admin /v1/queries/rsa-valid
+expect "E get" "$R/q-get" 200
+get "$R/q-none" admin /v1/queries/none
+expect "E get unknown" "$R/q-none" 404 unknown_query
+get "$R/q-run" admin "/v1/certificates?query=rsa-valid&limit=1000"
+get "$R/q-direct" admin "/v1/certificates?key_type=RSA&status=valid&limit=1000"
+expect "E run" "$R/q-run" 200 &&
+    same "E run = the filter" "$(ids_json "$R/q-run.body")" "$(ids_json "$R/q-direct.body")"
+[ -n "$(ids_json "$R/q-run.body")" ] || fail "E run: no ids"
+get "$R/q-extra" admin "/v1/certificates?query=rsa-valid&status=revoked"
+expect "E query and filter" "$R/q-extra" 400 invalid_filter
+get "$R/q-coll" admin "/v1/keys?query=rsa-valid"
+expect "E query of another collection" "$R/q-coll" 400 invalid_filter
+get "$R/q-scoped" scoped "/v1/certificates?query=rsa-valid&limit=1000"
+A_RSA=$(sql "SELECT c.item FROM certs c JOIN items i ON i.id = c.item JOIN cert_index x ON x.item = c.item WHERE i.del = 0 AND (c.item = $ID_A OR c.issuer = $ID_A) AND x.key_type = 'RSA' ORDER BY c.item" | tr '
+' ' ')
+expect "E scoped run" "$R/q-scoped" 200 &&
+    same "E scoped run" "$(ids_json "$R/q-scoped.body")" "$A_RSA"
+send "$R/q-del" admin DELETE /v1/queries/rsa-valid
+expect "E delete" "$R/q-del" 200
+send "$R/q-del2" admin DELETE /v1/queries/rsa-valid
+expect "E delete again" "$R/q-del2" 404 unknown_query
+ok "E. saved queries over REST"
+
 stop filter
+AUDIT=$(sql "SELECT action || ' ' || result || ' ' || coalesce(error_code, '') FROM audit_log WHERE action LIKE 'query.%' AND object_id = 'rsa-valid' ORDER BY seq" | tr '
+' ';')
+[ "$AUDIT" = "query.save success ;query.save failure query_exists;query.delete success ;query.delete failure unknown_query;" ] ||
+    fail "E audit entries of rsa-valid: $AUDIT"
 [ "$fails" -eq 0 ] || { log "$fails failure(s)"; exit 1; }
 log "ok: inventory filters of xca-server"
