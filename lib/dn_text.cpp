@@ -20,6 +20,9 @@
 
 namespace dntext {
 
+/* The longest DN text parseDn() reads */
+static const int maxDnLength = 4096;
+
 /* --- RFC 4514 ------------------------------------------------------- */
 
 namespace {
@@ -134,6 +137,13 @@ x509name parseDn(const QString &dn, const QString &source)
 
 	if (dn.trimmed().isEmpty())
 		badDn(where, QObject::tr("it is empty"));
+	/* Input may come from the network (REST filters, BTD-162). A DN of
+	 * a few MiB made X509_NAME_dup fail in x509name, whose Q_CHECK_PTR
+	 * threw std::bad_alloc and ended the process; no real DN comes near
+	 * this bound. */
+	if (dn.size() > maxDnLength)
+		badDn(where, QObject::tr("it is longer than %1 characters")
+			.arg(maxDnLength));
 	while (i < n) {
 		Attr a;
 		while (i < n && dn[i] == ' ')
@@ -236,8 +246,16 @@ x509name parseDn(const QString &dn, const QString &source)
 			}
 		}
 	}
-	x509name result(name);
+	/* x509name copies the name; a copy that fails is an invalid DN,
+	 * never a std::bad_alloc that ends the process */
+	X509_NAME *copy = X509_NAME_dup(name);
 	X509_NAME_free(name);
+	if (!copy) {
+		ign_openssl_error();
+		badDn(where, QObject::tr("it cannot be encoded"));
+	}
+	x509name result(copy);
+	X509_NAME_free(copy);
 	return result;
 }
 
@@ -401,8 +419,37 @@ QString ipText(const unsigned char *p, int len)
 
 QString canonicalIp(const QString &ip, const QString &source)
 {
-	/* not implemented yet (red tests of test_dn_text) */
-	return checkIp(ip, source);
+	checkIp(ip, source);
+	if (!ip.contains(':'))
+		return ip;
+	/* the 16 bytes of a checked IPv6 address */
+	unsigned char b[16] = {};
+	QStringList halves = ip.split("::");
+	QList<int> head, tail;
+	for (int h = 0; h < halves.size(); h++) {
+		QList<int> &groups = h == 0 ? head : tail;
+		if (halves[h].isEmpty())
+			continue;
+		for (const QString &part : halves[h].split(':')) {
+			if (part.contains('.')) {
+				QStringList q = part.split('.');
+				groups << ((q[0].toInt() << 8) | q[1].toInt())
+					<< ((q[2].toInt() << 8) | q[3].toInt());
+			} else {
+				groups << part.toInt(nullptr, 16);
+			}
+		}
+	}
+	QList<int> all = head;
+	for (int i = head.size() + tail.size(); i < 8; i++)
+		all << 0;
+	all << tail;
+	for (int i = 0; i < 8 && i < all.size(); i++) {
+		b[2 * i] = all[i] >> 8;
+		b[2 * i + 1] = all[i] & 0xff;
+	}
+	return ipText(b, 16);
 }
+
 
 } // namespace dntext
