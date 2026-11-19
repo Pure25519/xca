@@ -522,6 +522,18 @@ static QJsonObject list(const char *kind, const QJsonArray &items)
 	return o;
 }
 
+QJsonObject JsonReport::queryList(const QJsonArray &queries)
+{
+	return list("queries", queries);
+}
+
+QJsonObject JsonReport::savedQuery(const QJsonObject &query)
+{
+	QJsonObject o = query;
+	o["schema"] = SCHEMA("saved-query");
+	return o;
+}
+
 QJsonObject JsonReport::itemList(const QList<pki_base *> &items)
 {
 	QJsonArray a;

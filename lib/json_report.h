@@ -76,6 +76,10 @@ class JsonReport
 	 * hierarchy). index() and hierarchy() read the certificates of
 	 * the open database like db_x509::writeIndex() does. */
 	static QJsonObject itemList(const QList<pki_base *> &items);
+	/* saved queries (BTD-162): the list (kind queries) and one query
+	 * (schema saved-query) of SavedQueries::Query::toJson() */
+	static QJsonObject queryList(const QJsonArray &queries);
+	static QJsonObject savedQuery(const QJsonObject &query);
 	static QJsonObject issuerList(const QList<pki_x509 *> &issuers);
 	/* only: the item ids of the certificates to list (xca-server's CA
 	 * scope, BTD-156); every certificate without it */

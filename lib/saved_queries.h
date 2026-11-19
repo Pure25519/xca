@@ -38,9 +38,12 @@ struct Query
 	QJsonObject toJson() const;
 };
 
+/* invalid_query_name for a name that does not fit */
+void checkName(const QString &name);
 void save(const ServiceContext &ctx, const QString &name,
 	  const InventoryFilter &filter);
-void remove(const ServiceContext &ctx, const QString &name);
+/* returns the deleted query */
+Query remove(const ServiceContext &ctx, const QString &name);
 /* by name */
 QList<Query> list();
 Query get(const QString &name);

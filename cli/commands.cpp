@@ -24,6 +24,7 @@
 #include "lib/digest.h"
 #include "lib/func.h"
 #include "lib/inventory_filter.h"
+#include "lib/saved_queries.h"
 #include "lib/issuance.h"
 #include "lib/issuance_checks.h"
 #include "lib/json_report.h"
@@ -686,12 +687,85 @@ static QMap<QString, QString> filterText(const Options &o)
 	return f;
 }
 
+/* The filter of the options of list and query-save; --type is required
+ * and every refused value is a usage error (exit code 2) */
+static InventoryFilter optionFilter(const Options &o)
+{
+	if (!o.has("type"))
+		throw usageError("missing_option", QObject::tr(
+			"the filter options need --type"));
+	try {
+		return InventoryFilter::fromText(collectionOf(o.value("type")),
+						 filterText(o));
+	} catch (serviceError &e) {
+		usageError u(e.code, e.getString());
+		u.details = e.details;
+		throw u;
+	}
+}
+
+static void cmdQuerySave(CommandContext &ctx)
+{
+	const QString name = ctx.opts.args().value(0);
+	try {
+		SavedQueries::checkName(name);
+	} catch (serviceError &e) {
+		throw usageError(e.code, e.getString());
+	}
+	InventoryFilter f = optionFilter(ctx.opts);
+	SavedQueries::save(ctx.svc, name, f);
+	ctx.result->set("query", SavedQueries::get(name).toJson());
+}
+
+static void cmdQueryDelete(CommandContext &ctx)
+{
+	/* remove() audits an unknown name too */
+	ctx.result->set("query", SavedQueries::remove(ctx.svc,
+				ctx.opts.args().value(0)).toJson());
+}
+
+static void cmdQueryList(CommandContext &ctx)
+{
+	QJsonArray a;
+	for (const SavedQueries::Query &q : SavedQueries::list())
+		a.append(q.toJson());
+	if (!ctx.text) {
+		JsonReport::write(stdout, JsonReport::queryList(a));
+		return;
+	}
+	QString s;
+	for (const QJsonValue &v : a)
+		s += QString("%1 %2\n").arg(v["name"].toString(), -24)
+			.arg(v["collection"].toString());
+	console_write(stdout, s.toUtf8());
+}
+
+static void cmdQueryShow(CommandContext &ctx)
+{
+	JsonReport::write(stdout, JsonReport::savedQuery(SavedQueries::get(
+		ctx.opts.args().value(0)).toJson()));
+}
+
 static void cmdList(CommandContext &ctx)
 {
 	checkType(ctx.opts);
 	QMap<QString, QString> filter = filterText(ctx.opts);
 	QList<pki_base *> items;
-	if (filter.isEmpty()) {
+	InventoryFilter saved;
+	if (ctx.opts.has("query")) {
+		if (!filter.isEmpty())
+			throw usageError("conflicting_options", QObject::tr(
+				"--query runs a saved filter; it takes no filter "
+				"options"));
+		saved = SavedQueries::get(ctx.opts.value("query")).filter;
+		if (ctx.opts.has("type") &&
+		    collectionOf(ctx.opts.value("type")) != saved.collection)
+			throw usageError("conflicting_options", QObject::tr(
+				"the saved query '%1' lists %2, not --type %3")
+				.arg(ctx.opts.value("query"), saved.collection,
+				ctx.opts.value("type")));
+	}
+	if (filter.isEmpty() && !ctx.opts.has("query")) {
 		for (pki_base *pki : Store.getAll<pki_base>())
 			if (!ctx.opts.has("type") || JsonReport::objectType(pki) ==
 							ctx.opts.value("type"))
@@ -701,19 +775,8 @@ static void cmdList(CommandContext &ctx)
 				b->getSqlItemId().toLongLong();
 		});
 	} else {
-		if (!ctx.opts.has("type"))
-			throw usageError("missing_option", QObject::tr(
-				"the filter options of list need --type"));
-		InventoryFilter f;
-		try {
-			f = InventoryFilter::fromText(
-				collectionOf(ctx.opts.value("type")), filter);
-		} catch (serviceError &e) {
-			/* a filter value is a usage error here (exit code 2) */
-			usageError u(e.code, e.getString());
-			u.details = e.details;
-			throw u;
-		}
+		InventoryFilter f = ctx.opts.has("query") ? saved :
+					optionFilter(ctx.opts);
 		qint64 now = QDateTime::currentDateTimeUtc().toSecsSinceEpoch();
 		qint64 after = 0;
 		for (;;) {
@@ -985,8 +1048,56 @@ void registerCommands(Registry &r)
 				"email address or URI")),
 		opt("used", OptionSpec::string, "<true|false>",
 			QObject::tr("keys a certificate uses, or not")),
+		opt("query", OptionSpec::string, "<name>",
+			QObject::tr("run a saved query (query-save)")),
 	};
 	c.handler = cmdList;
+	r.add(c);
+
+	/* saved queries (BTD-162) */
+	c = Command();
+	c.name = "query-save";
+	c.usage = "<name>";
+	c.summary = QObject::tr("save the filter options of list under a name");
+	c.options = QList<OptionSpec> {
+		opt("type", OptionSpec::string, "<type>", QObject::tr(
+			"the object type the query lists (key, certificate, "
+			"request, crl)")),
+	};
+	for (const auto &p : filterOptions)
+		for (const OptionSpec &o : r.find("list")->options)
+			if (o.name == p.first)
+				c.options << o;
+	c.minArgs = c.maxArgs = 1;
+	c.writes = true;
+	c.auditAction = "query.save";
+	c.auditObject = "query";
+	c.handler = cmdQuerySave;
+	r.add(c);
+
+	c = Command();
+	c.name = "query-delete";
+	c.usage = "<name>";
+	c.summary = QObject::tr("delete a saved query");
+	c.minArgs = c.maxArgs = 1;
+	c.writes = true;
+	c.auditAction = "query.delete";
+	c.auditObject = "query";
+	c.handler = cmdQueryDelete;
+	r.add(c);
+
+	c = Command();
+	c.name = "query-list";
+	c.summary = QObject::tr("list the saved queries");
+	c.handler = cmdQueryList;
+	r.add(c);
+
+	c = Command();
+	c.name = "query-show";
+	c.usage = "<name>";
+	c.summary = QObject::tr("show a saved query as JSON");
+	c.minArgs = c.maxArgs = 1;
+	c.handler = cmdQueryShow;
 	r.add(c);
 
 	c = Command();
