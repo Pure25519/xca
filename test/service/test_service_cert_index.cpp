@@ -244,6 +244,12 @@ void test_service_cert_index::deletedCertificateLosesItsRows()
 	pki_x509 *c = leaf("delete.example", ca, "DNS:delete.example");
 	QVERIFY(c);
 	qint64 item = c->getSqlItemId().toLongLong();
+	/* the rows exist before the delete, or this test would pass on a
+	 * database without the tables */
+	QCOMPARE(value(QString("SELECT count(*) FROM cert_index WHERE item = %1")
+			.arg(item)).toInt(), 1);
+	QCOMPARE(value(QString("SELECT count(*) FROM cert_san WHERE item = %1")
+			.arg(item)).toInt(), 1);
 	certs()->deleteItems(ctx, { c });
 	QCOMPARE(value(QString("SELECT count(*) FROM cert_index WHERE item = %1")
 			.arg(item)).toInt(), 0);
