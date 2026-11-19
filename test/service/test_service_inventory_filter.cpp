@@ -128,7 +128,7 @@ void test_service_inventory_filter::init()
 	QVERIFY(caA && caB && valid && expired && revoked && future &&
 		rsaLeaf && edLeaf);
 	x509rev rev;
-	rev.setReason("keyCompromise");
+	rev.setReason("Key Compromise");
 	certs()->revoke(ctx, revoked, rev);
 	QVERIFY(revoked->isRevoked());
 	unusedKey = newKey("unused key", "RSA:3072");
