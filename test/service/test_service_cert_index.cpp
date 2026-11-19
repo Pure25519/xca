@@ -19,6 +19,7 @@
 
 #include <openssl/obj_mac.h>
 
+#include "lib/audit.h"
 #include "lib/cert_index.h"
 #include "lib/database_model.h"
 #include "lib/db_key.h"
