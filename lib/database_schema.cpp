@@ -469,7 +469,7 @@
 	"name VARCHAR(64) UNIQUE, "
 	"collection VARCHAR(16), "      // certificates, keys, requests, crls
 	"filter TEXT, "
-	"created " DB_DATE ", "
+	"created VARCHAR(32), "         // RFC 3339, UTC
 	"created_by VARCHAR(256))"
 << "CREATE INDEX i_cert_index_not_before ON cert_index (not_before)"
 << "CREATE INDEX i_cert_index_not_after ON cert_index (not_after)"
