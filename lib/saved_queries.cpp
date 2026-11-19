@@ -15,8 +15,6 @@
 
 namespace SavedQueries {
 
-namespace {
-
 void checkName(const QString &name)
 {
 	static const QRegularExpression re("^[a-z0-9][a-z0-9._-]{0,63}$");
@@ -25,6 +23,8 @@ void checkName(const QString &name)
 			"'%1' is no query name (1 to 64 of a-z, 0-9, '.', '_', "
 			"'-', starting with a letter or digit)").arg(name.left(80)));
 }
+
+namespace {
 
 bool exists(const QString &name)
 {
@@ -92,12 +92,13 @@ void save(const ServiceContext &ctx, const QString &name,
 	});
 }
 
-void remove(const ServiceContext &ctx, const QString &name)
+Query remove(const ServiceContext &ctx, const QString &name)
 {
 	AuditParams params = AuditParams().set("name", name);
+	Query old;
 	auditedTransaction(ctx, AuditLog::actionQueryDelete, "query", name,
 			params, []() {}, [&]() {
-		Query old = get(name);
+		old = get(name);
 		params.set("collection", old.filter.collection);
 		XSqlQuery q;
 		SQL_PREPARE(q, "DELETE FROM saved_queries WHERE name = ?");
@@ -108,6 +109,7 @@ void remove(const ServiceContext &ctx, const QString &name)
 		AuditLog::append(ctx, AuditLog::actionQueryDelete, "query", name,
 				 params);
 	});
+	return old;
 }
 
 QList<Query> list()
