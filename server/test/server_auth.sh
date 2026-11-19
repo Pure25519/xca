@@ -288,7 +288,8 @@ if start a "$WORK/a.json"; then
     while read -r op method path roles caparam; do
         target=/v1$(printf '%s' "$path" | sed -e 's/{collection}/keys/' -e 's/{id}/1/' \
             -e 's/{profileId}/p1/' -e 's/{policyId}/p1/' -e 's/{slot}/0/' \
-            -e 's/{tokenObjectId}/AB/' -e 's/{approvalId}/aaaaaaaaaaaaaaaaaaaaaaaaaa/')
+            -e 's/{tokenObjectId}/AB/' -e 's/{approvalId}/aaaaaaaaaaaaaaaaaaaaaaaaaa/' \
+            -e 's/{queryName}/q1/')
         body=""
         case "$method" in POST|PUT|PATCH) body='{}' ;; esac
         for pair in reader:reader ra:ra_operator admin:ca_admin auditor:auditor; do
@@ -305,6 +306,10 @@ if start a "$WORK/a.json"; then
                 getObject)
                     case "$(status "$out")" in 200|404) ;; *) fail "$op as $role: $(status "$out")" ;; esac ;;
                 getProfile|getPolicy) expect "$op as $role" "$out" 404 document_not_found ;;
+                # BTD-162: no saved query q1; an empty body is no query
+                listQueries) expect "$op as $role" "$out" 200 ;;
+                getQuery|deleteQuery) expect "$op as $role" "$out" 404 unknown_query ;;
+                createQuery) expect "$op as $role" "$out" 400 invalid_value ;;
                 *) expect "$op as $role" "$out" 501 not_implemented ;;
                 esac
                 ;;
@@ -317,7 +322,8 @@ if start a "$WORK/a.json"; then
         # of BTD-156), an object of ca-b is unknown to it (404)
         target=/v1$(printf '%s' "$path" | sed -e 's/{collection}/keys/' -e "s/{id}/$ID_B/" \
             -e 's/{profileId}/p1/' -e 's/{policyId}/p1/' -e 's/{slot}/0/' \
-            -e 's/{tokenObjectId}/AB/' -e 's/{approvalId}/aaaaaaaaaaaaaaaaaaaaaaaaaa/')
+            -e 's/{tokenObjectId}/AB/' -e 's/{approvalId}/aaaaaaaaaaaaaaaaaaaaaaaaaa/' \
+            -e 's/{queryName}/q1/')
         case "$method" in POST|PUT|PATCH) body="{\"issuer\":$ID_B}" ;; esac
         out="$R/t-$op-scoped"
         send "$out" scoped "$method" "$target" "$body" 'If-Match: "1"'
