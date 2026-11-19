@@ -444,6 +444,43 @@
 << "UPDATE settings SET value='5' WHERE key_='bxc_schema'"
 	;
 
+	bxc_schemas[5]
+// The filtered columns of the inventory filters (BTD-162), derived from the
+// certificate: written with it (lib/cert_index.cpp), filled for older
+// certificates after the open. Text that a filter matches exactly is
+// indexed by a hash of it, so no index has to hold a long key.
+<< "CREATE TABLE IF NOT EXISTS cert_index ("
+	"item INTEGER UNIQUE, "         // items(id) of the certificate
+	"not_before INTEGER, "          // UTC seconds since the epoch
+	"not_after INTEGER, "
+	"key_type VARCHAR(32), "        // keytype name (BTD-237) or OpenSSL's
+	"key_bits INTEGER, "
+	"subject TEXT, "                // RFC 4514
+	"subject_hash INTEGER, "        // CertIndex::hash(subject)
+	"FOREIGN KEY (item) REFERENCES items (id))"
+<< "CREATE TABLE IF NOT EXISTS cert_san ("
+	"item INTEGER, "                // items(id) of the certificate
+	"type VARCHAR(8), "             // dns, ip, email, uri
+	"value TEXT, "
+	"value_hash INTEGER, "          // CertIndex::hash(value)
+	"FOREIGN KEY (item) REFERENCES items (id))"
+// Named filters of REST and the CLI (BTD-162): the canonical filter JSON
+<< "CREATE TABLE IF NOT EXISTS saved_queries ("
+	"name VARCHAR(64) UNIQUE, "
+	"collection VARCHAR(16), "      // certificates, keys, requests, crls
+	"filter TEXT, "
+	"created " DB_DATE ", "
+	"created_by VARCHAR(256))"
+<< "CREATE INDEX i_cert_index_not_before ON cert_index (not_before)"
+<< "CREATE INDEX i_cert_index_not_after ON cert_index (not_after)"
+<< "CREATE INDEX i_cert_index_key_type ON cert_index (key_type)"
+<< "CREATE INDEX i_cert_index_subject ON cert_index (subject_hash)"
+<< "CREATE INDEX i_cert_san_item ON cert_san (item)"
+<< "CREATE INDEX i_cert_san_value ON cert_san (value_hash)"
+<< "CREATE INDEX i_issued_profiles_profile ON issued_profiles (profile)"
+<< "UPDATE settings SET value='6' WHERE key_='bxc_schema'"
+	;
+
 /* When adding new tables or views, also add them to the list
  * in XSqlQuery::rewriteQuery(QString) in lib/sql.cpp
  */
