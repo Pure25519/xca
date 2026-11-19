@@ -44,6 +44,10 @@ namespace TestSeams
 	/* Called by pki_scard::load_pubkey(): the return value set by
 	 * failNextEcParamsRead() once, else 0 */
 	unsigned long ecParamsReadFailure();
+	/* CertIndex::hash (BTD-162): while on, every text hashes to the
+	 * same value, a collision of all subjects and SAN values */
+	void forceFilterHash(bool on);
+	bool filterHashForced();
 }
 
 #endif

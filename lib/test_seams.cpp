@@ -66,4 +66,16 @@ unsigned long TestSeams::ecParamsReadFailure()
 	return rv;
 }
 
+static bool filterHash = false;
+
+void TestSeams::forceFilterHash(bool on)
+{
+	filterHash = on;
+}
+
+bool TestSeams::filterHashForced()
+{
+	return filterHash;
+}
+
 #endif
