@@ -369,6 +369,39 @@ InventoryFilter InventoryFilter::fromJson(const QString &collection,
 	return f;
 }
 
+QStringList InventoryFilter::allFields()
+{
+	return kinds().keys();
+}
+
+InventoryFilter InventoryFilter::fromText(const QString &collection,
+					  const QMap<QString, QString> &values)
+{
+	QJsonObject o;
+	for (auto it = values.begin(); it != values.end(); ++it) {
+		const QString &v = it.value();
+		bool isInt = false;
+		qlonglong n = v.toLongLong(&isInt);
+		switch (kinds().value(it.key(), Text)) {
+		case Names:
+		case Status:
+			o[it.key()] = QJsonArray::fromStringList(v.split(','));
+			break;
+		case Id:
+		case Bits:
+			o[it.key()] = isInt ? QJsonValue(n) : QJsonValue(v);
+			break;
+		case Bool:
+			o[it.key()] = v == "true" ? QJsonValue(true) :
+				v == "false" ? QJsonValue(false) : QJsonValue(v);
+			break;
+		default:
+			o[it.key()] = v;
+		}
+	}
+	return fromJson(collection, o);
+}
+
 QJsonObject InventoryFilter::toJson() const
 {
 	return fields;

@@ -30,6 +30,7 @@
 
 #include <QJsonObject>
 #include <QList>
+#include <QMap>
 #include <QString>
 #include <QStringList>
 
@@ -43,8 +44,16 @@ class InventoryFilter
 	 * (sorted arrays without duplicates); throws invalid_filter */
 	static InventoryFilter fromJson(const QString &collection,
 					const QJsonObject &o);
-	/* The fields a collection accepts */
+	/* The filter of text values, as query parameters and command line
+	 * options give them (field name -> text): comma lists for status
+	 * and key_type, integers for ca and key_bits_min, true or false for
+	 * used; any other text stays text, so that fromJson refuses it with
+	 * the same invalid_filter for REST and the CLI */
+	static InventoryFilter fromText(const QString &collection,
+					const QMap<QString, QString> &values);
+	/* The fields a collection accepts, and those of all collections */
 	static QStringList fieldsOf(const QString &collection);
+	static QStringList allFields();
 	QJsonObject toJson() const;
 
 	/* The item ids of the collection that match, ascending, the first

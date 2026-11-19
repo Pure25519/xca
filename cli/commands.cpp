@@ -677,29 +677,19 @@ static QString collectionOf(const QString &type)
 	return type;
 }
 
-/* The filter of the options, empty without any */
-static QJsonObject filterJson(const Options &o)
+/* The filter fields of the options (field -> text), empty without any;
+ * --ca is a reference and becomes the item id */
+static QMap<QString, QString> filterText(const Options &o)
 {
-	QJsonObject f;
+	QMap<QString, QString> f;
 	for (const auto &p : filterOptions) {
 		if (!o.has(p.first))
 			continue;
 		QString v = o.value(p.first);
-		bool isInt = false;
-		qlonglong n = v.toLongLong(&isInt);
-		if (p.second == "ca") {
-			pki_x509 *ca = resolveAs<pki_x509>(v, "certificate", "--ca");
-			f["ca"] = ca->getSqlItemId().toLongLong();
-		} else if (p.second == "status" || p.second == "key_type") {
-			f[p.second] = QJsonArray::fromStringList(v.split(','));
-		} else if (p.second == "key_bits_min") {
-			f[p.second] = isInt ? QJsonValue(n) : QJsonValue(v);
-		} else if (p.second == "used") {
-			f[p.second] = v == "true" ? QJsonValue(true) :
-				v == "false" ? QJsonValue(false) : QJsonValue(v);
-		} else {
-			f[p.second] = v;
-		}
+		if (p.second == "ca")
+			v = resolveAs<pki_x509>(v, "certificate", "--ca")
+				->getSqlItemId().toString();
+		f[p.second] = v;
 	}
 	return f;
 }
@@ -707,7 +697,7 @@ static QJsonObject filterJson(const Options &o)
 static void cmdList(CommandContext &ctx)
 {
 	checkType(ctx.opts);
-	QJsonObject filter = filterJson(ctx.opts);
+	QMap<QString, QString> filter = filterText(ctx.opts);
 	QList<pki_base *> items;
 	if (filter.isEmpty()) {
 		for (pki_base *pki : Store.getAll<pki_base>())
@@ -724,7 +714,7 @@ static void cmdList(CommandContext &ctx)
 				"the filter options of list need --type"));
 		InventoryFilter f;
 		try {
-			f = InventoryFilter::fromJson(
+			f = InventoryFilter::fromText(
 				collectionOf(ctx.opts.value("type")), filter);
 		} catch (serviceError &e) {
 			/* a filter value is a usage error here (exit code 2) */
