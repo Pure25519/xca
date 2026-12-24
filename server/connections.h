@@ -11,9 +11,10 @@
  *                  worker_threads + accept_queue_max open connections
  *                  (accept_queue_full), at most connections_per_peer_max
  *                  of one peer address (peer_connections_full). When all
- *                  are open, the oldest connection that has not finished
- *                  its handshake is closed for the new one; if every one
- *                  has, the new one is refused
+ *                  are open, the oldest one that is still in its
+ *                  handshake, or waits without a client certificate
+ *                  (auth.api_keys), is closed for the new one; if there
+ *                  is none, the new one is refused
  *   gate thread    polls every connection that waits for the peer: for the
  *                  handshake, for a request, between two requests
  *   workers        worker_threads of them; a connection gets one when

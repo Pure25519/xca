@@ -1,7 +1,7 @@
 """The checks of server_slow.sh (BTD-304), see there.
 
 slow_clients.py <xca-server> <config> <port> <pki dir> <server stderr file>
-                <config without connections_per_peer_max>
+                <config without connections_per_peer_max> <config with API keys>
 
 The attacking connections come from 127.0.0.2 and up, the valid client from
 127.0.0.1. The config has read_timeout_s 5, worker_threads 2,
@@ -30,12 +30,13 @@ def check(ok, what):
         fails.append(what)
 
 
-def context():
+def context(cert=True):
     c = ssl.create_default_context(cafile=PKI + "/ca.pem")
     c.check_hostname = False
     # the test PKI of openssl has no key identifiers
     c.verify_flags &= ~getattr(ssl, "VERIFY_X509_STRICT", 0)
-    c.load_cert_chain(PKI + "/client.pem", PKI + "/client.key")
+    if cert:
+        c.load_cert_chain(PKI + "/client.pem", PKI + "/client.key")
     return c
 
 
@@ -88,10 +89,10 @@ def closed_after(s, limit):
 class Tls:
     """A TLS client over memory BIOs, to send the records in pieces."""
 
-    def __init__(self, src="127.0.0.1"):
+    def __init__(self, src="127.0.0.1", cert=True):
         self.s = tcp(src)
         self.i, self.o = ssl.MemoryBIO(), ssl.MemoryBIO()
-        self.t = context().wrap_bio(self.i, self.o)
+        self.t = context(cert).wrap_bio(self.i, self.o)
 
     def handshake(self):
         while True:
@@ -316,6 +317,28 @@ try:
     close(silent)
     server.send_signal(signal.SIGTERM)
     check(server.wait(10) == 0, "stop of the second server")
+
+    # 11. API keys: a handshake without a certificate keeps no place
+    server = subprocess.Popen([SERVER, "--config", sys.argv[7]], stderr=open(LOG, "ab"),
+                              stdout=subprocess.DEVNULL)
+    up = False
+    for _ in range(100):
+        if server.poll() is not None or health(2):
+            up = server.poll() is None
+            break
+        time.sleep(0.2)
+    check(up, "start with API keys")
+    anonymous = []
+    for n in range(16):
+        c = Tls("127.0.0.%d" % (2 + n // 6), cert=False)
+        c.handshake()
+        anonymous.append(c.s)
+    time.sleep(0.3)
+    check(health(2), "16 idle connections without a certificate: a client is served")
+    check(closed_after(anonymous[0], 1) is not None, "the oldest of them was closed for it")
+    close(anonymous)
+    server.send_signal(signal.SIGTERM)
+    check(server.wait(10) == 0, "stop of the third server")
 finally:
     if server.poll() is None:
         server.kill()

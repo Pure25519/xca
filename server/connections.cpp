@@ -134,6 +134,8 @@ class TlsServer::Connection
 	short events{ POLLIN };
 	/* the order of the accepts */
 	unsigned long long number{};
+	/* listed as evictable, see Front::evictable */
+	bool evictable{};
 	/* when the gate closes it */
 	Clock::time_point deadline{};
 	size_t served{};
@@ -339,24 +341,25 @@ class TlsServer::Front final : public httplib::TaskQueue
 			if (it != peers.end() && it->second >= server.perPeer) {
 				refused = &peerFull;
 			} else if (open >= server.threads + server.queue &&
-				   handshaking.empty()) {
+				   evictable.empty()) {
 				refused = &full;
 			} else {
-				/* full: the oldest connection that has not
-				 * finished its handshake makes room, so silent
+				/* full: the oldest connection of a peer that
+				 * has proved nothing makes room, so silent
 				 * connections of many peers do not lock the
 				 * others out */
 				if (open >= server.threads + server.queue) {
-					auto oldest = handshaking.begin();
+					auto oldest = evictable.begin();
 					::shutdown(oldest->second.fd, SHUT_RDWR);
 					release(oldest->second.peer);
-					handshaking.erase(oldest);
+					evictable.erase(oldest);
 					evicted = true;
 				}
 				open++;
 				peers[c->peer]++;
 				c->number = ++accepted;
-				handshaking[c->number] = { fd, c->peer };
+				evictable[c->number] = { fd, c->peer };
+				c->evictable = true;
 			}
 		}
 		if (refused) {
@@ -402,11 +405,10 @@ class TlsServer::Front final : public httplib::TaskQueue
 		}
 		{
 			/* before the close: admit() shuts down the fd of a
-			 * handshaking connection under this lock. One that was
+			 * listed connection under this lock. One that was
 			 * evicted is released already */
 			std::lock_guard<std::mutex> lock(mutex);
-			if (handshaking.erase(c->number) ||
-			    c->state != Connection::handshake)
+			if (!c->evictable || evictable.erase(c->number))
 				release(c->peer);
 		}
 		httplib::detail::shutdown_socket(c->fd);
@@ -422,11 +424,31 @@ class TlsServer::Front final : public httplib::TaskQueue
 			peers.erase(it);
 	}
 
-	/* the handshake is done: false if the connection was evicted */
-	bool established(const Connection &c)
+	/* takes a connection off the list of the evictable ones; false if
+	 * it was evicted */
+	bool claim(Connection &c)
 	{
 		std::lock_guard<std::mutex> lock(mutex);
-		return handshaking.erase(c.number) != 0;
+		if (!c.evictable)
+			return true;
+		if (!evictable.erase(c.number))
+			return false;
+		c.evictable = false;
+		return true;
+	}
+
+	/* lists a claimed connection again */
+	void offer(Connection &c)
+	{
+		std::lock_guard<std::mutex> lock(mutex);
+		evictable[c.number] = { c.fd, c.peer };
+		c.evictable = true;
+	}
+
+	/* a client certificate that passed the verification */
+	static bool hasCertificate(const Connection &c)
+	{
+		return SSL_get0_peer_certificate(c.ssl) != nullptr;
 	}
 
 	/* hands a connection that waits for its peer to the gate */
@@ -548,7 +570,9 @@ class TlsServer::Front final : public httplib::TaskQueue
 					drop(std::move(c));
 				return;
 			}
-			if (!established(*c)) {
+			/* without a certificate it stays evictable while it
+			 * waits */
+			if (hasCertificate(*c) && !claim(*c)) {
 				drop(std::move(c));
 				return;
 			}
@@ -585,6 +609,11 @@ class TlsServer::Front final : public httplib::TaskQueue
 
 	void serve(std::unique_ptr<Connection> c)
 	{
+		/* not evicted while a worker has it */
+		if (!claim(*c)) {
+			drop(std::move(c));
+			return;
+		}
 		Stream strm(*c, stopPipe[0], writeTimeout);
 		const size_t max = server.keep_alive_max_count_;
 		Clock::time_point deadline = c->deadline;
@@ -608,6 +637,8 @@ class TlsServer::Front final : public httplib::TaskQueue
 				c->state = Connection::idle;
 				c->events = POLLIN;
 				c->deadline = Clock::now() + idleTimeout;
+				if (!hasCertificate(*c))
+					offer(*c);
 				park(std::move(c));
 				return;
 			}
@@ -632,13 +663,14 @@ class TlsServer::Front final : public httplib::TaskQueue
 	std::map<std::string, size_t> peers{};
 	size_t open{};
 	unsigned long long accepted{};
-	/* the connections before the end of their handshake, oldest first */
+	/* the connections an eviction may close, oldest first: in their
+	 * handshake, or waiting without a client certificate */
 	struct Pending
 	{
 		int fd;
 		std::string peer;
 	};
-	std::map<unsigned long long, Pending> handshaking{};
+	std::map<unsigned long long, Pending> evictable{};
 
 	/* bounded by the admitted connections, one job each */
 	httplib::ThreadPool pool;
