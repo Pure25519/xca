@@ -212,6 +212,11 @@ static QJsonArray extensions(const STACK_OF(X509_EXTENSION) *sk)
 	return list;
 }
 
+QJsonArray JsonReport::extensionList(const STACK_OF(X509_EXTENSION) *sk)
+{
+	return extensions(sk);
+}
+
 static QJsonValue algorithm(const X509_ALGOR *alg)
 {
 	const ASN1_OBJECT *obj = nullptr;

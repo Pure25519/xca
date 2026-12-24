@@ -67,6 +67,8 @@ class JsonReport
 	static QJsonObject crl(const pki_crl *crl);
 	static QJsonObject key(const pki_key *key);
 	static QJsonObject temp(const pki_temp *temp);
+	/* the member "extensions" of the object documents */
+	static QJsonArray extensionList(const STACK_OF(X509_EXTENSION) *sk);
 	/* One of the above by the type of pki; an empty object for a
 	 * type without schema */
 	static QJsonObject object(const pki_base *pki);

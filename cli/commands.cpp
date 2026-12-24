@@ -246,7 +246,15 @@ static void planCertificate(CommandContext &ctx, IssuanceSpec &spec)
 			"The issuer chain ends on %1, not after the start of the "
 			"certificate on %2").arg(end.toPrettyGMT())
 			.arg(spec.notBefore.toPrettyGMT()));
-	ctx.result->plannedCertificate(spec);
+	/* sign: the extensions that would be issued (BTD-369). init has no
+	 * key or issuer to build them with yet */
+	if (spec.request) {
+		const extList built = Database.model<db_x509>()->
+					plannedExtensions(spec);
+		ctx.result->plannedCertificate(spec, &built);
+	} else {
+		ctx.result->plannedCertificate(spec);
+	}
 }
 
 static QList<OptionSpec> keyOptions(const QString &def, bool withFile)

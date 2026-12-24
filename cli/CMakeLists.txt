@@ -77,6 +77,8 @@ if(BUILD_TESTING)
   CliTest(cli_issuer)
   # rules 1 and 5 through the checks of BTD-55
   CliTest(cli_sign_checks)
+  # values of foreign certificates through a template (BTD-369)
+  CliTest(cli_foreign_values)
   # rule 3, key usage by key type for templates (BTD-195)
   CliTest(cli_sign_checks_pending)
   # part 2 (BTD-42): revoke, crl, export, --out, trust lists, files

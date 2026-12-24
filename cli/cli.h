@@ -254,7 +254,9 @@ class ResultCollector
 	/* --plan: an object that would be written; no document, because
 	 * nothing is signed (id and document null) */
 	void planned(const QString &type, const QString &name);
-	void plannedCertificate(const IssuanceSpec &spec);
+	/* extensions: those the certificate would get (BTD-369) */
+	void plannedCertificate(const IssuanceSpec &spec,
+				const extList *extensions = nullptr);
 	/* "type:name" of every object, for the cli.plan audit entry */
 	QStringList plannedObjects() const;
 	QJsonObject document() const;

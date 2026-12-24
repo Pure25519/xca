@@ -265,16 +265,27 @@ bool x509name::search(const QRegularExpression &pattern) const
 	return false;
 }
 
-QString x509name::taggedValues() const
+QString x509name::taggedValues(bool *ok) const
 {
 	int i, max = entryCount();
 	QString ret;
 
 	for (i=0; i<max; i++) {
 		int n = nid(i);
-		ret += QString("%1.%2=%3\n").
-			arg(i).arg(OBJ_nid2sn(n)).arg(getEntry(i));
+		QString value;
+		if (!confEscape(getEntry(i), &value)) {
+			if (ok) {
+				*ok = false;
+				return QString();
+			}
+			throwInvalidString(getEntry(i), n);
+		}
+		/* not in one arg() chain: a "%1" in the value stays */
+		ret += QString("%1.%2=").arg(i).arg(OBJ_nid2sn(n)) + value +
+			"\n";
 	}
+	if (ok)
+		*ok = true;
 	return ret;
 }
 
