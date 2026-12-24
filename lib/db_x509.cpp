@@ -192,7 +192,9 @@ void db_x509::inToCont(pki_base *pki)
 			continue;
 		foreach(pki_base *b, other->getChildItems()) {
 			pki_x509 *child = dynamic_cast<pki_x509*>(b);
-			if (!child)
+			/* one that names the other certificate by issuer
+			 * and serial stays there (BTD-342) */
+			if (!child || !child->verify_only(cert))
 				continue;
 			keep(child);
 			child->delSigner(other);
