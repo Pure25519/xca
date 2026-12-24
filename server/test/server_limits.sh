@@ -1,7 +1,7 @@
 #!/bin/sh
 # The explicit limits of xca-server (BTD-304): with limits.worker_threads 1
-# and limits.accept_queue_max 1, one idle client holds the only thread and a
-# second one the only queue place; a third connection is refused at once
+# and limits.accept_queue_max 1, two connections may be open; two idle
+# clients use them up, a third connection is refused at once
 # (closed without an HTTP answer, not queued without bound), the server
 # logs accept_queue_full, and once the idle clients are gone a request is
 # served again.
@@ -88,8 +88,7 @@ done
 [ "$up" = 1 ] || die "xca-server does not answer /v1/health: $(cat "$WORK/server.err")"
 ok "start with worker_threads 1, accept_queue_max 1"
 
-# two idle clients: one holds the thread (handshake done, no request until
-# the read timeout), one waits in the queue
+# two idle clients: handshake done, no request until the read timeout
 for i in 1 2; do
     sleep 25 | timeout 40 "$OPENSSL" s_client -quiet -connect "127.0.0.1:$PORT" \
         -CAfile "$P/ca.pem" -cert "$P/client.pem" -key "$P/client.key" \

@@ -1,0 +1,72 @@
+/* vi: set sw=4 ts=4:
+ *
+ * The connections of xca-server (BTD-304).
+ *
+ * cpp-httplib runs the TLS handshake and every read on a pool thread and
+ * bounds each wait on the socket, not their sum, so a few silent or slow
+ * clients hold every thread. TlsServer is an httplib::Server that keeps
+ * the routing and the HTTP parser of the library and owns the connections:
+ *
+ *   accept thread  admits the connection or closes it: at most
+ *                  worker_threads + accept_queue_max open connections
+ *                  (accept_queue_full), at most connections_per_peer_max
+ *                  of one peer address (peer_connections_full)
+ *   gate thread    polls every connection that waits for the peer: for the
+ *                  handshake, for a request, between two requests
+ *   workers        worker_threads of them; a connection gets one when
+ *                  bytes have arrived: for one non-blocking handshake step,
+ *                  or to serve its request. A silent peer holds none.
+ *
+ * Deadlines, each over all the bytes, however they are spread:
+ *   TLS handshake                     limits.read_timeout_s
+ *   first byte after the handshake    limits.read_timeout_s
+ *   one request: line, headers, body  limits.read_timeout_s
+ *   one response                      limits.write_timeout_s
+ *   idle between two requests         the keep-alive timeout of the library
+ *
+ * A stop closes every waiting connection at once and ends a read in
+ * progress; a request that is being handled gets its response.
+ */
+
+#ifndef __XCA_SERVER_CONNECTIONS_H
+#define __XCA_SERVER_CONNECTIONS_H
+
+#include <functional>
+
+#include <openssl/ssl.h>
+
+#include <httplib.h>
+
+namespace xcaserver {
+
+class Limits;
+
+class TlsServer : public httplib::Server
+{
+  public:
+	/* setup gets the new TLS context; false makes the server invalid.
+	 * The limits of the requests are set on the server as usual
+	 * (set_read_timeout, ...) before it listens. */
+	TlsServer(const Limits &limits,
+			const std::function<bool(SSL_CTX *)> &setup);
+	~TlsServer() override;
+	bool is_valid() const override;
+
+  private:
+	class Connection;
+	class Stream;
+	class Front;
+
+	bool process_and_close_socket(socket_t sock) override;
+
+	SSL_CTX *ctx{};
+	const size_t threads;
+	const size_t queue;
+	const size_t perPeer;
+	/* the task queue of the running listen, owned by the library */
+	Front *front{};
+};
+
+}
+
+#endif

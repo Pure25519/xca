@@ -73,10 +73,12 @@ FP=$("$OPENSSL" x509 -in "$P/client.pem" -noout -fingerprint -sha256 | cut -d= -
     die "bxc-pki init failed: $(cat "$WORK/init.err")"
 # the base config of the server tests with this test's members (BTD-320)
 . "$SERVER_TEST_DIR/config/lib.sh"
+# the 50 requests of step 5 come from one address at once (BTD-304)
 config() {
     xs_config listen/port "$1" database/path "$(xs_str "$DB")" \
         tls/cert "$(xs_str "$P/server.pem")" tls/key "$(xs_str "$P/server.key")" \
         tls/client_ca "$(xs_str "$P/ca.pem")" \
+        limits/connections_per_peer_max 72 \
         roles "[ $(xs_role reader '"client_certs": [ { "subject": "CN=client", "issuer": "CN=xca-server test CA" } ]') ]"
 }
 config "$PORT" > "$WORK/xca-server.json"
