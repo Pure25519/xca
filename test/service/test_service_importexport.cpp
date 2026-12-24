@@ -115,6 +115,7 @@ class test_service_importexport : public ServiceTestCase
 	static QString publicPem(pki_key *key);
 	pki_x509 *rsaCa();
 	pki_x509 *certFor(pki_key *key, pki_x509 *ca);
+	QList<pki_x509 *> btd341Chain();
 	/* The privateKey content tag of a PKCS#8 file (DER, PEM or
 	 * encrypted PEM with the export password): 0x80 seed, 0x04
 	 * expanded key, 0x30 both (RFC 9881) */
@@ -201,6 +202,8 @@ class test_service_importexport : public ServiceTestCase
 	void tlsAuthFileOwnerOnly();
 	void storedClipboardFormatNotInExports_data();
 	void storedClipboardFormatNotInExports();
+	void storedClipboardFormatNotInWriters_data();
+	void storedClipboardFormatNotInWriters();
 	void vcalendarCaObjects();
 	void vcalendarSkipsRevoked();
 	void jwkChainObjects();
@@ -2974,11 +2977,12 @@ static QByteArray ovpnBlock(const QByteArray &file, const QByteArray &tag)
 	return from < 0 || to < from ? QByteArray() : file.mid(from, to - from);
 }
 
-void test_service_importexport::storedClipboardFormatNotInExports()
+/* a CA, an intermediate CA and a certificate, all with their keys */
+QList<pki_x509 *> test_service_importexport::btd341Chain()
 {
-	QFETCH(int, certFormat);
 	pki_x509 *ca = rsaCa();
-	QVERIFY(ca);
+	if (!ca)
+		return {};
 	IssuanceSpec sub;
 	sub.name = "BTD341 Sub CA";
 	sub.subject.addEntryByNid(NID_commonName, sub.name);
@@ -2990,15 +2994,29 @@ void test_service_importexport::storedClipboardFormatNotInExports()
 	sub.extensions.basicCA = ExtensionSpec::bc_ca;
 	sub.extensions.keyUsage << "keyCertSign" << "cRLSign";
 	pki_x509 *inter = Database.model<db_x509>()->newCert(ctx, sub);
-	QVERIFY(inter);
+	if (!inter)
+		return {};
 	pki_x509 *leaf = certFor(newKey("EC:prime256v1", "vpn"), inter);
-	QVERIFY(leaf);
+	if (!leaf)
+		return {};
+	return { ca, inter, leaf };
+}
 
+void test_service_importexport::storedClipboardFormatNotInWriters_data()
+{
+	storedClipboardFormatNotInExports_data();
+}
+
+/* the writers, asked for no format */
+void test_service_importexport::storedClipboardFormatNotInWriters()
+{
+	QFETCH(int, certFormat);
+	QList<pki_x509 *> chain = btd341Chain();
+	QCOMPARE(chain.size(), 3);
 	Settings["CertFormat"] = QString::number(certFormat);
 	Settings["KeyFormat"] = QString::number(keyPemPrivate);
 
-	/* the writers, asked for no format */
-	for (pki_x509 *c : { ca, inter, leaf }) {
+	for (pki_x509 *c : chain) {
 		BioByteArray b;
 		c->pem(b, ExportOptions());
 		QCOMPARE(b.byteArray().count("BEGIN CERTIFICATE"), 1);
@@ -3008,8 +3026,18 @@ void test_service_importexport::storedClipboardFormatNotInExports()
 		QVERIFY(k.byteArray().contains("BEGIN PUBLIC KEY"));
 		QVERIFY(!k.byteArray().contains("PRIVATE KEY"));
 	}
+}
 
-	/* OpenVPN: the private key in <key> and nowhere else */
+/* OpenVPN: the private key in <key> and nowhere else */
+void test_service_importexport::storedClipboardFormatNotInExports()
+{
+	QFETCH(int, certFormat);
+	QList<pki_x509 *> chain = btd341Chain();
+	QCOMPARE(chain.size(), 3);
+	pki_x509 *leaf = chain.last();
+	Settings["CertFormat"] = QString::number(certFormat);
+	Settings["KeyFormat"] = QString::number(keyPemPrivate);
+
 	QByteArray ovpn = exportTo(Database.model<db_x509>(), leaf,
 			certOpenVpn, file(QString("btd341-%1.ovpn")
 				.arg(certFormat)));
@@ -3029,6 +3057,15 @@ void test_service_importexport::storedClipboardFormatNotInExports()
 	QByteArray text = Database.model<db_x509>()->exportItems(ctx, spec);
 	QCOMPARE(text.count("BEGIN CERTIFICATE"), certFormat == 2 ? 3 : 1);
 	QCOMPARE(text.contains("PRIVATE KEY"), certFormat != 2);
+	/* but never into a file */
+	spec.fileName = file(QString("btd341-clip-%1.pem").arg(certFormat));
+	try {
+		Database.model<db_x509>()->exportItems(ctx, spec);
+		QFAIL("the clipboard text was written to a file");
+	} catch (serviceError &err) {
+		QCOMPARE(err.code, QString("format_not_applicable"));
+	}
+	QVERIFY(!QFile::exists(spec.fileName));
 }
 
 /* The object ids of the object.export entries of the last export */

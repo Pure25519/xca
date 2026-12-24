@@ -131,14 +131,18 @@ static serviceError notOwnerOnly(const QString &path, const QString &why)
  * file is refused, whoever produced the bytes */
 static void refusePrivateKey(const QString &path, const QByteArray &data)
 {
-	static const QRegularExpression key(
-		"^-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----",
-		QRegularExpression::MultilineOption);
-
-	if (key.match(QString::fromLatin1(data)).hasMatch())
-		throw serviceError("write_failed", QObject::tr(
-			"'%1' was not written: it holds a private key and is "
-			"not a key file").arg(native(path)));
+	/* the bytes themselves: no copy of key material is made */
+	for (qsizetype from = data.indexOf("-----BEGIN "); from >= 0;
+	     from = data.indexOf("-----BEGIN ", from + 1)) {
+		if (from > 0 && data[from - 1] != '\n')
+			continue;
+		qsizetype end = data.indexOf('\n', from);
+		qsizetype hit = data.indexOf("PRIVATE KEY-----", from);
+		if (hit >= 0 && (end < 0 || hit < end))
+			throw serviceError("write_failed", QObject::tr(
+				"'%1' was not written: it holds a private key "
+				"and is not a key file").arg(native(path)));
+	}
 }
 
 static serviceError exists(const QString &path)

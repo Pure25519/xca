@@ -478,6 +478,12 @@ void db_base::checkExportSpec(const ExportSpec &spec) const
 	if (spec.items.isEmpty())
 		throw serviceError("nothing_to_export",
 			tr("No item selected"));
+	/* the clipboard format of the user never decides what a file holds
+	 * (BTD-341) */
+	if (spec.clipboard && (!spec.fileName.isEmpty() ||
+			       !spec.publishedFile.isEmpty()))
+		throw serviceError("format_not_applicable",
+			tr("The clipboard text is not written to a file"));
 	foreach(pki_base *pki, spec.items) {
 		if (!pki || !pkitype.contains(pki->getType()))
 			throw serviceError("wrong_object_type",
