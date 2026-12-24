@@ -7,7 +7,8 @@
 # OpenSSL 4.1 from source, the tarball checked against its SHA-256 (BTD-252)
 do_openssl() {
   major="${OSSL#openssl-}"
-  test -f "$INSTALL_DIR/bin/libcrypto-${major%%.*}-x64.dll" && return
+  # an installed OpenSSL of another version is built again (BTD-331)
+  test -f "$INSTALL_DIR/bin/libcrypto-${major%%.*}-x64.dll" && grep -qF "OPENSSL_VERSION_STR \"$major\"" "$INSTALL_DIR/include/openssl/opensslv.h" && return
   test -f "$OSSL".tar.gz || curl -fL -O https://github.com/openssl/openssl/releases/download/"$OSSL"/"$OSSL".tar.gz
   echo "$OSSL_SHA256  $OSSL.tar.gz" | sha256sum -c - || exit 1
   test -d "$OSSL" || tar zxf "$OSSL".tar.gz
