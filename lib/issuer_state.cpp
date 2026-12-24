@@ -994,7 +994,8 @@ QString IssuerState::restoredText(const QStringList &restored)
 
 /* --- the next CRL ------------------------------------------------------- */
 
-QList<x509rev> IssuerState::crlEntries(const pki_x509 *ca)
+QList<x509rev> IssuerState::crlEntries(const pki_x509 *ca,
+		const a1time &issued)
 {
 	QList<pki_x509 *> gens = generations(ca);
 	QList<x509rev> all, list;
@@ -1036,8 +1037,10 @@ QList<x509rev> IssuerState::crlEntries(const pki_x509 *ca)
 	for (const x509rev &rev : all) {
 		QString hex = rev.getSerial().toHex();
 		a1time end = expiry.value(hex);
+		/* expired now and when the CRL is issued */
 		if (!expiry.contains(hex) || end.isUndefined() ||
-		    (QDateTime)end >= (QDateTime)now) {
+		    (QDateTime)end >= (QDateTime)now ||
+		    (QDateTime)end >= (QDateTime)issued) {
 			list << rev;
 			continue;
 		}
@@ -1074,7 +1077,10 @@ QList<x509rev> IssuerState::crlEntries(const pki_x509 *ca)
 		if (!revokedItem.contains(hex) ||
 		    items.contains(revokedItem[hex])) {
 			for (const auto &c : crls) {
-				if (c.first > end && c.second.contains(hex))
+				/* published: a CRL dated ahead is not yet */
+				if (c.first > end &&
+				    (QDateTime)c.first <= (QDateTime)now &&
+				    c.second.contains(hex))
 					listed = true;
 			}
 		}

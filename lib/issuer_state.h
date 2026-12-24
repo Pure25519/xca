@@ -119,7 +119,8 @@ class IssuerState
 	/* The entries of the next CRL of ca: every revocation of the
 	 * issuer but those of expired certificates that may leave (RFC
 	 * 5280 3.3); in doubt an entry stays */
-	static QList<x509rev> crlEntries(const pki_x509 *ca);
+	static QList<x509rev> crlEntries(const pki_x509 *ca,
+			const a1time &issued = a1time());
 	/* A stored CRL that lacks one of crlEntries() */
 	static bool lacksEntries(const pki_x509 *ca, pki_crl *crl);
 

@@ -66,6 +66,10 @@ class test_service_crl_issuer : public ServiceTestCase
 	void importedCaKeepsReleased();
 	void healManyKeepsReleased();
 	void failureLeavesNothing();
+	void entryDropsOnlyWhenPublished_data();
+	void entryDropsOnlyWhenPublished();
+	void takeoverOfRenewedCa_data();
+	void takeoverOfRenewedCa();
 	void bulkAuditEntries_data();
 	void bulkAuditEntries();
 };
@@ -700,6 +704,162 @@ void test_service_crl_issuer::failureLeavesNothing()
 	sql("DROP TRIGGER fail_rev", {});
 	QVERIFY(!none);
 	QCOMPARE(Store.getAll<pki_x509>().size(), certificates);
+}
+
+/* An entry leaves only after a CRL issued after the certificate had
+ * expired has been published (RFC 5280 3.3); days are offsets to now */
+void test_service_crl_issuer::entryDropsOnlyWhenPublished_data()
+{
+	QTest::addColumn<int>("notAfter");
+	QTest::addColumn<int>("listing");	/* thisUpdate, stored CRL */
+	QTest::addColumn<bool>("imported");
+	QTest::addColumn<int>("issued");	/* thisUpdate, new CRL */
+	QTest::addColumn<bool>("listed");
+	QTest::newRow("made in advance") << 90 << 100 << false << 0 << true;
+	QTest::newRow("imported future CRL") << 90 << 100 << true << 0 << true;
+	QTest::newRow("clock ran ahead") << 90 << 400 << false << 0 << true;
+	QTest::newRow("expired, future CRL") << -10 << 30 << false << 0
+		<< true;
+	QTest::newRow("expired, imported future") << -10 << 30 << true << 0
+		<< true;
+	QTest::newRow("new CRL dated before") << -10 << 0 << false << -15
+		<< true;
+	QTest::newRow("published after expiry") << -10 << 0 << false << 0
+		<< false;
+}
+
+void test_service_crl_issuer::entryDropsOnlyWhenPublished()
+{
+	QFETCH(int, notAfter);
+	QFETCH(int, listing);
+	QFETCH(bool, imported);
+	QFETCH(int, issued);
+	QFETCH(bool, listed);
+	pki_x509 *ca = issue("Issuer CA", nullptr, -30, 1825);
+	pki_x509 *a = issue("leaf-a", ca, -20, notAfter);
+	QVERIFY(ca && a);
+	revoke(a);
+	QStringList want { a->getSerial().toHex() };
+	QDateTime now = QDateTime::currentDateTimeUtc();
+	auto crlAt = [&](int days) -> pki_crl * {
+		try {
+			crljob job(ca);
+			job.lastUpdate = a1time(now.addDays(days));
+			job.nextUpdate = a1time(now.addDays(days + 30));
+			return Database.model<db_crl>()->newCrl(ctx, job);
+		} catch (errorEx &err) {
+			qWarning() << "newCrl failed:" << err.getString();
+			return nullptr;
+		}
+	};
+	pki_crl *earlier = crlAt(listing);
+	QVERIFY(earlier);
+	if (imported) {
+		QByteArray der = earlier->i2d();
+		Database.model<db_crl>()->deleteItems(ctx, { earlier });
+		pki_crl *again = new pki_crl();
+		again->d2i(der);
+		again->setIntName("imported");
+		ImportSpec spec;
+		spec.items << again;
+		Database.importItems(ctx, spec);
+	}
+	pki_crl *next = crlAt(issued);
+	QVERIFY(next);
+	QCOMPARE(serials(next), listed ? want : QStringList());
+}
+
+/* A CA with its old and its renewed certificate is taken over; the
+ * leaves name the old one by issuer and serial */
+void test_service_crl_issuer::takeoverOfRenewedCa_data()
+{
+	QTest::addColumn<QString>("order");
+	QTest::newRow("CRL last") << "old,new,leaf,gone,crl";
+	QTest::newRow("CRL after the CAs") << "old,new,crl,leaf,gone";
+	QTest::newRow("leaves first") << "leaf,gone,crl,new,old";
+}
+
+void test_service_crl_issuer::takeoverOfRenewedCa()
+{
+	QFETCH(QString, order);
+	pki_x509 *ca = issue("Issuer CA", nullptr, -1, 1825);
+	QVERIFY(ca);
+	auto leaf = [&](const QString &cn) -> pki_x509 * {
+		try {
+			IssuanceSpec spec;
+			spec.name = cn;
+			spec.subject.addEntryByNid(NID_commonName, cn);
+			spec.key = Database.model<db_key>()->newKey(
+					keyjob("EC:prime256v1"), cn + " key");
+			spec.signer = ca;
+			QDateTime now = QDateTime::currentDateTimeUtc();
+			spec.notBefore = a1time(now.addDays(-1));
+			spec.notAfter = a1time(now.addDays(90));
+			spec.hashAlgo = digest(NID_sha256);
+			spec.extensions.authorityKeyId = true;
+			spec.extensions.authorityKeyIdIssuer = true;
+			return certs()->newCert(ctx, spec);
+		} catch (errorEx &err) {
+			qWarning() << "newCert failed:" << err.getString();
+			return nullptr;
+		}
+	};
+	pki_x509 *a = leaf("leaf-a"), *g = leaf("leaf-gone");
+	QVERIFY(a && g);
+	QString gone = g->getSerial().toHex(), kept = a->getSerial().toHex();
+	QString oldSerial = ca->getSerial().toHex();
+	pki_x509 *nu = renew(ca, "P20Y");
+	QVERIFY(nu);
+	revoke(g);
+	pki_crl *list = crl(nu);
+	QVERIFY(list);
+	qint64 last = number(list);
+	QHash<QString, QByteArray> der { { "old", ca->i2d() },
+		{ "new", nu->i2d() }, { "leaf", a->i2d() },
+		{ "gone", g->i2d() }, { "crl", list->i2d() } };
+	Database.model<db_crl>()->deleteItems(ctx, { list });
+	certs()->deleteItems(ctx, { a, g, ca, nu });
+
+	ImportSpec spec;
+	for (const QString &name : order.split(",")) {
+		QByteArray data = der[name];
+		pki_base *p;
+		if (name == "crl") {
+			pki_crl *c = new pki_crl();
+			c->d2i(data);
+			p = c;
+		} else {
+			pki_x509 *c = new pki_x509();
+			c->d2i(data);
+			p = c;
+		}
+		p->setIntName("taken " + name);
+		spec.items << p;
+	}
+	Database.importItems(ctx, spec);
+	pki_x509 *old = nullptr, *renewed = nullptr, *leafA = nullptr;
+	for (pki_x509 *c : Store.getAll<pki_x509>()) {
+		if (c->getIntName() == "taken old")
+			old = c;
+		if (c->getIntName() == "taken new")
+			renewed = c;
+		if (c->getIntName() == "taken leaf")
+			leafA = c;
+	}
+	QVERIFY(old && renewed && leafA);
+	QCOMPARE(leafA->getSigner()->getSerial().toHex(), oldSerial);
+
+	/* right after the import */
+	QCOMPARE(serials(crl(old)), QStringList{ gone });
+	revoke(leafA);
+	QStringList both { gone, kept };
+	both.sort();
+	pki_crl *fromOld = crl(old);
+	QCOMPARE(serials(fromOld), both);
+	QVERIFY(number(fromOld) > last);
+	pki_crl *fromNew = crl(renewed);
+	QCOMPARE(serials(fromNew), both);
+	QVERIFY(number(fromNew) > number(fromOld));
 }
 
 XCA_SERVICE_TEST_MAIN(test_service_crl_issuer)

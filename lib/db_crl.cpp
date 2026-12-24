@@ -295,7 +295,8 @@ pki_crl *db_crl::newCrl(const ServiceContext &ctx, const crljob &task,
 				crl->pkiSource = generated;
 
 				QStringList listed;
-				foreach(x509rev rev, IssuerState::crlEntries(cert)) {
+				foreach(x509rev rev, IssuerState::crlEntries(cert,
+							task.lastUpdate)) {
 					listed << rev.getSerial().toHex();
 					/* test hook: one entry left out */
 					if (crlBuild::fail("drop_entry")) {
