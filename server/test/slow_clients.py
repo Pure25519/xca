@@ -1,10 +1,12 @@
 """The checks of server_slow.sh (BTD-304), see there.
 
 slow_clients.py <xca-server> <config> <port> <pki dir> <server stderr file>
+                <config without connections_per_peer_max>
 
 The attacking connections come from 127.0.0.2 and up, the valid client from
 127.0.0.1. The config has read_timeout_s 5, worker_threads 2,
-accept_queue_max 14 and connections_per_peer_max 6.
+accept_queue_max 14 and connections_per_peer_max 6; the second one has
+accept_queue_max 64 and leaves connections_per_peer_max to its default.
 """
 import os
 import signal
@@ -86,8 +88,8 @@ def closed_after(s, limit):
 class Tls:
     """A TLS client over memory BIOs, to send the records in pieces."""
 
-    def __init__(self):
-        self.s = tcp()
+    def __init__(self, src="127.0.0.1"):
+        self.s = tcp(src)
         self.i, self.o = ssl.MemoryBIO(), ssl.MemoryBIO()
         self.t = context().wrap_bio(self.i, self.o)
 
@@ -229,13 +231,27 @@ try:
           "peer_connections_full logged at most once a second (%d first, %d for 100 refusals in %.1f s)"
           % (before, lines, seconds))
 
-    # the sum of worker_threads and accept_queue_max bounds all peers
+    # 16 silent connections of three peers fill worker_threads 2 +
+    # accept_queue_max 14: the oldest one makes room for the next
     silent += held(6, "127.0.0.3") + held(4, "127.0.0.4")
     time.sleep(0.3)
-    t = closed_after(tcp("127.0.0.5"), 2)
-    check(t is not None and t < 1, "connection 17 of worker_threads 2 + accept_queue_max 14 is closed at once")
+    check(health(2), "all 16 connections silent in the handshake: a valid client is served")
+    t = closed_after(silent[0], 1)
+    check(t is not None, "the oldest silent connection was closed for it")
     check(log_lines("accept_queue_full") >= 1, "accept_queue_full logged")
     close(silent)
+    time.sleep(0.5)
+
+    # 16 connections past the handshake: nothing makes room, refused
+    done = []
+    for n in range(16):
+        c = Tls("127.0.0.%d" % (2 + n // 6))
+        c.handshake()
+        done.append(c.s)
+    time.sleep(0.3)
+    t = closed_after(tcp("127.0.0.5"), 2)
+    check(t is not None and t < 1, "connection 17 beside 16 established ones is closed at once")
+    close(done)
     time.sleep(0.5)
 
     # 8. keep-alive and pipelining
@@ -281,6 +297,25 @@ try:
     check(rc == 0 and took < 3,
           "stop with 12 silent connections and a half request pending: exit %s after %.1f s" % (rc, took))
     close(silent)
+
+    # 10. the default of connections_per_peer_max
+    server = subprocess.Popen([SERVER, "--config", sys.argv[6]], stderr=open(LOG, "ab"),
+                              stdout=subprocess.DEVNULL)
+    up = False
+    for _ in range(100):
+        if server.poll() is not None or health(2):
+            up = server.poll() is None
+            break
+        time.sleep(0.2)
+    check(up, "start without connections_per_peer_max")
+    silent = held(32, "127.0.0.2")
+    time.sleep(0.3)
+    t = closed_after(tcp("127.0.0.2"), 2)
+    check(t is not None and t < 1, "default connections_per_peer_max: connection 33 of a peer is closed")
+    check(closed_after(silent[31], 1) is None, "default connections_per_peer_max: connection 32 is open")
+    close(silent)
+    server.send_signal(signal.SIGTERM)
+    check(server.wait(10) == 0, "stop of the second server")
 finally:
     if server.poll() is None:
         server.kill()

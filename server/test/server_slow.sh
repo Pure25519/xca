@@ -51,21 +51,29 @@ o x509 -req -in "$P/client.csr" -CA "$P/ca.pem" -CAkey "$P/ca.key" -CAcreateseri
     die "bxc-pki init failed: $(cat "$WORK/init.err")"
 # the base config of the server tests with this test's members (BTD-320)
 . "$SERVER_TEST_DIR/config/lib.sh"
-xs_config listen/port "$PORT" database/path "$(xs_str "$DB")" \
-    tls/cert "$(xs_str "$P/server.pem")" tls/key "$(xs_str "$P/server.key")" \
-    tls/client_ca "$(xs_str "$P/ca.pem")" \
-    limits/read_timeout_s 5 \
-    limits/worker_threads 2 \
-    limits/accept_queue_max 14 \
-    limits/connections_per_peer_max 6 \
-    auth/denied_per_minute 1000 \
-    roles "[ $(xs_role reader '"client_certs": [ { "subject": "CN=client", "issuer": "CN=xca-server slow test CA" } ]') ]" \
-    > "$WORK/xca-server.json" || die "xs_config failed"
+# config <accept_queue_max> [<pointer> <value>]...
+config() {
+    queue=$1
+    shift
+    xs_config listen/port "$PORT" database/path "$(xs_str "$DB")" \
+        tls/cert "$(xs_str "$P/server.pem")" tls/key "$(xs_str "$P/server.key")" \
+        tls/client_ca "$(xs_str "$P/ca.pem")" \
+        limits/read_timeout_s 5 \
+        limits/worker_threads 2 \
+        limits/accept_queue_max "$queue" \
+        auth/denied_per_minute 1000 \
+        roles "[ $(xs_role reader '"client_certs": [ { "subject": "CN=client", "issuer": "CN=xca-server slow test CA" } ]') ]" \
+        "$@"
+}
+config 14 limits/connections_per_peer_max 6 > "$WORK/xca-server.json" ||
+    die "xs_config failed"
+# limits.connections_per_peer_max left to its default
+config 64 > "$WORK/default.json" || die "xs_config failed"
 
 "$PYTHON" "$SERVER_TEST_DIR/slow_clients.py" "$SERVER" "$WORK/xca-server.json" \
-    "$PORT" "$P" "$WORK/server.err" || exit 1
+    "$PORT" "$P" "$WORK/server.err" "$WORK/default.json" || exit 1
 "$SQL_EXEC" "$DB" -c "SELECT action FROM audit_log WHERE action LIKE 'server.%' ORDER BY seq" \
     > "$WORK/server-entries.txt" 2>&1
-[ "$(tr '\n' ' ' < "$WORK/server-entries.txt")" = "server.start server.stop " ] ||
+[ "$(tr '\n' ' ' < "$WORK/server-entries.txt")" = "server.start server.stop server.start server.stop " ] ||
     die "audit entries of the server: $(cat "$WORK/server-entries.txt")"
 echo "ok: slow clients" >&2

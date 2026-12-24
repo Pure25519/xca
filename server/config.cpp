@@ -300,7 +300,10 @@ Config Config::load(const QString &file)
 					"/limits", 1, 86400);
 	c.limits.queueMax = integer(limits, "queue_max", "/limits", 1, max);
 	/* the worker threads, the connections open beside them and the
-	 * share of one peer (BTD-304) */
+	 * share of one peer (BTD-304). worker_threads and accept_queue_max
+	 * are required (8 and 64 are good values), connections_per_peer_max
+	 * is 32 if left out; behind a reverse proxy, where every client has
+	 * the proxy's address, set it to worker_threads + accept_queue_max */
 	c.limits.workerThreads = integer(limits, "worker_threads", "/limits",
 					1, 64);
 	c.limits.acceptQueueMax = integer(limits, "accept_queue_max",
