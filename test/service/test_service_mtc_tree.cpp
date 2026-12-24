@@ -76,6 +76,28 @@ class test_service_mtc_tree : public QObject
 		}
 		return list;
 	}
+	static QJsonArray large(const char *file)
+	{
+		QFile f(QString(SERVICE_TEST_DATA "/mtc/") + file);
+		if (!f.open(QIODevice::ReadOnly))
+			qFatal("cannot read %s", file);
+		return QJsonDocument::fromJson(f.readAll()).array();
+	}
+	static QByteArray base64(const QJsonValue &v)
+	{
+		return QByteArray::fromBase64(v.toString().toLatin1());
+	}
+	/* The hashes of a proof, concatenated in the file */
+	static HashList hashes(const QJsonValue &v)
+	{
+		QByteArray all = base64(v);
+		HashList list;
+		if (all.size() % hashSize)
+			qFatal("broken proof");
+		for (int i = 0; i < all.size(); i += hashSize)
+			list << all.mid(i, hashSize);
+		return list;
+	}
 	static uint64_t number(const QJsonValue &v)
 	{
 		return v.toString().toULongLong();
@@ -199,6 +221,60 @@ class test_service_mtc_tree : public QObject
 			}
 		}
 		QCOMPARE(h.result().toHex(), expected("covering_subtrees"));
+	}
+
+	/* Proofs of trees with up to about 2^48 entries, produced by the
+	 * working group's demo (data/mtc/PROVENANCE.json) */
+	void largeInclusionProofs()
+	{
+		const QJsonArray cases = large("large_inclusion_proofs.json");
+		QCOMPARE(cases.size(), 24);
+		for (const QJsonValue &v : cases) {
+			QJsonObject o = v.toObject();
+			uint64_t index = number(o["Index"]);
+			uint64_t start = number(o["Start"]);
+			uint64_t end = number(o["End"]);
+			QByteArray entry = base64(o["EntryHash"]);
+			QByteArray root = base64(o["SubtreeHash"]);
+			HashList p = hashes(o["Proof"]);
+
+			QVERIFY(verifyInclusionProof(p, index, start, end,
+						entry, root));
+			for (const HashList &bad : mutations(p))
+				QVERIFY(!verifyInclusionProof(bad, index, start,
+						end, entry, root));
+			QVERIFY(!verifyInclusionProof(p, index, start, end,
+						flipped(entry), root));
+			QVERIFY(!verifyInclusionProof(p, index, start, end,
+						entry, flipped(root)));
+		}
+	}
+
+	void largeConsistencyProofs()
+	{
+		const QJsonArray cases =
+				large("large_consistency_proofs.json");
+		QCOMPARE(cases.size(), 21);
+		for (const QJsonValue &v : cases) {
+			QJsonObject o = v.toObject();
+			uint64_t start = number(o["Start"]);
+			uint64_t end = number(o["End"]);
+			uint64_t n = number(o["TreeSize"]);
+			QByteArray node = base64(o["SubtreeHash"]);
+			QByteArray root = base64(o["TreeHash"]);
+			HashList p = hashes(o["Proof"]);
+
+			QVERIFY(verifyConsistencyProof(start, end, n, p,
+						node, root));
+			for (const HashList &bad : mutations(p))
+				QVERIFY(!verifyConsistencyProof(start, end, n,
+						bad, node, root));
+			QVERIFY(!verifyConsistencyProof(start, end, n, p,
+						flipped(node), root));
+			if (start != end)
+				QVERIFY(!verifyConsistencyProof(start, end, n,
+						p, node, flipped(root)));
+		}
 	}
 
 	/* An empty tree has the hash of the empty string as its root;

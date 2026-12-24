@@ -19,6 +19,34 @@
    "content": "Generator of byte-vectors.json",
    "origin": "written for BTD-336",
    "licence": "as the fork (see COPYRIGHT)"
+  },
+  {
+   "file": "large_inclusion_proofs.json",
+   "content": "24 subtree inclusion proofs of trees up to about 2^48 entries",
+   "origin": "demo/large_inclusion_proofs.json of the working group repository, unchanged",
+   "repository": "https://github.com/ietf-plants-wg/merkle-tree-certs",
+   "commit": "ce2998c5f7c0c6577f43a417322239723c1889d6",
+   "licence": "IETF Trust Legal Provisions (BCP 78), code components under the Revised BSD License; see LICENSE.merkle-tree-certs.md and LICENSE-NOTE.md",
+   "size": 57726,
+   "git_blob": "b06e570228075951a7b209739b1c72dc0ee168bf",
+   "sha256": "19ffc377d123613de6cfe3ad98c858da7a0af9abbcd8e9bd69cfa9f225e542c4"
+  },
+  {
+   "file": "large_consistency_proofs.json",
+   "content": "21 subtree consistency proofs of the same kind of trees",
+   "origin": "demo/large_consistency_proofs.json of the working group repository, unchanged",
+   "repository": "https://github.com/ietf-plants-wg/merkle-tree-certs",
+   "commit": "ce2998c5f7c0c6577f43a417322239723c1889d6",
+   "licence": "IETF Trust Legal Provisions (BCP 78), code components under the Revised BSD License; see LICENSE.merkle-tree-certs.md and LICENSE-NOTE.md",
+   "size": 26102,
+   "git_blob": "79b5f0c0296afbc0af186f0f4ce18497de9a91fd",
+   "sha256": "7fcc6d9d0283ecf7d19e221049f477964dfbf048ef43601a640a8c5a62e47d9f"
+  },
+  {
+   "file": "LICENSE.merkle-tree-certs.md",
+   "content": "LICENSE.md of that repository at that commit",
+   "origin": "https://github.com/ietf-plants-wg/merkle-tree-certs",
+   "licence": "-"
   }
  ]
 }
