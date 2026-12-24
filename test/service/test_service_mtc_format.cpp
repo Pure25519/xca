@@ -402,7 +402,7 @@ class test_service_mtc_format : public QObject
 		QCOMPARE(QByteArray(oid), QByteArray(oidAlgMtcProof));
 		QCOMPARE(QByteArray(reinterpret_cast<const char *>(
 				ASN1_STRING_get0_data(sig)),
-				ASN1_STRING_length(sig)), proof);
+				int(ASN1_STRING_get_length(sig))), proof);
 		uint64_t got = 0;
 		QVERIFY(ASN1_INTEGER_get_uint64(&got,
 				X509_get0_serialNumber(x)));
