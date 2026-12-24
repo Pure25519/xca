@@ -70,6 +70,9 @@ class test_service_crl_issuer : public ServiceTestCase
 	void entryDropsOnlyWhenPublished();
 	void takeoverOfRenewedCa_data();
 	void takeoverOfRenewedCa();
+	void staleRowOfAnOlderReason();
+	void crlNewerThanTheRelease();
+	void deleteKeepsMarker();
 	void bulkAuditEntries_data();
 	void bulkAuditEntries();
 };
@@ -860,6 +863,65 @@ void test_service_crl_issuer::takeoverOfRenewedCa()
 	pki_crl *fromNew = crl(renewed);
 	QCOMPARE(serials(fromNew), both);
 	QVERIFY(number(fromNew) > number(fromOld));
+}
+
+/* a stale row of an earlier audited reason is released as well */
+void test_service_crl_issuer::staleRowOfAnOlderReason()
+{
+	pki_x509 *ca = issue("Issuer CA", nullptr, -1, 1825);
+	pki_x509 *a = issue("leaf-a", ca, -1, 90);
+	QVERIFY(ca && a);
+	pki_x509 *nu = renew(ca, "P20Y");
+	QVERIFY(nu);
+	x509rev hold;
+	hold.setReason("Certificate Hold");
+	certs()->revoke(ctx, a, hold);
+	certs()->unrevoke(ctx, a);
+	x509rev superseded;
+	superseded.setReason("Superseded");
+	certs()->revoke(ctx, a, superseded);
+	x509revList none;
+	certs()->setRevocations(ctx, ca, none);
+	sql("INSERT INTO revocations (caId, serial, date, invaldate, crlNo, "
+		"reasonBit) VALUES (?, ?, '20200101000000Z', '', 0, 6)",
+		{ ca->getSqlItemId(), a->getSerial().toHex() });
+	QCOMPARE(serials(crl(nu)), QStringList());
+}
+
+/* revoked again by a program without audit log, only a CRL still has it */
+void test_service_crl_issuer::crlNewerThanTheRelease()
+{
+	pki_x509 *ca = issue("Issuer CA", nullptr, -1, 1825);
+	pki_x509 *a = issue("leaf-a", ca, -1, 90);
+	QVERIFY(ca && a);
+	pki_x509 *nu = renew(ca, "P20Y");
+	QVERIFY(nu);
+	x509rev hold;
+	hold.setReason("Certificate Hold");
+	certs()->revoke(ctx, a, hold);
+	QVERIFY(crl(ca));
+	certs()->unrevoke(ctx, a);
+	sql("INSERT INTO revocations (caId, serial, date, invaldate, crlNo, "
+		"reasonBit) VALUES (?, ?, '20990101000000Z', '', 0, 1)",
+		{ ca->getSqlItemId(), a->getSerial().toHex() });
+	QVERIFY(crl(ca));
+	sql("DELETE FROM revocations WHERE serial=?",
+		{ a->getSerial().toHex() });
+	sql("DELETE FROM settings WHERE key_=?", { "bxc_issuer_heal" });
+	IssuerState::heal(ctx);
+	QCOMPARE(serials(crl(nu)), QStringList{ a->getSerial().toHex() });
+}
+
+void test_service_crl_issuer::deleteKeepsMarker()
+{
+	pki_x509 *ca = issue("Issuer CA", nullptr, -1, 1825);
+	QVERIFY(ca);
+	pki_x509 *nu = renew(ca, "P20Y");
+	QVERIFY(nu);
+	IssuerState::heal(ctx);
+	QVERIFY(IssuerState::markerCurrent());
+	certs()->deleteItems(ctx, { nu });
+	QVERIFY(IssuerState::markerCurrent());
 }
 
 XCA_SERVICE_TEST_MAIN(test_service_crl_issuer)
