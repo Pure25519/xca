@@ -59,6 +59,7 @@ class test_service_staged_file : public ServiceTestCase
 	void unsupportedFileSystemMessage();
 	void staleCleanupSparesLiveRun();
 	void staleCleanupRemovesDeadRun();
+	void privateKeyNeedsSecretFile();
 };
 
 void test_service_staged_file::cleanup()
@@ -218,6 +219,37 @@ void test_service_staged_file::staleCleanupRemovesDeadRun()
 		reported |= w.first == "stale_temp_removed";
 	QVERIFY(reported);
 	next.publish();
+}
+
+/* BTD-341: a file that is not secret gets mode 0644 and is reported as
+ * "secret": false; it never takes a private key, whatever wrote the bytes */
+void test_service_staged_file::privateKeyNeedsSecretFile()
+{
+	const QByteArray cert("-----BEGIN CERTIFICATE-----\nAA\n"
+			"-----END CERTIFICATE-----\n");
+	const QList<QByteArray> keys {
+		"-----BEGIN PRIVATE KEY-----\nAA\n",
+		cert + "-----BEGIN EC PRIVATE KEY-----\nAA\n",
+		cert + "<key>\n-----BEGIN ENCRYPTED PRIVATE KEY-----\nAA\n",
+	};
+	int n = 0;
+	for (const QByteArray &data : keys) {
+		QString name = dir.filePath(QString("key-%1.pem").arg(n++));
+		try {
+			StagedFile::writeFile(name, data, false, false);
+			QFAIL("a private key in a file that is not secret");
+		} catch (serviceError &err) {
+			QCOMPARE(err.code, QString("write_failed"));
+		}
+		QVERIFY(!QFileInfo::exists(name));
+		StagedFile::writeFile(name, data, true, false);
+		QVERIFY(QFileInfo::exists(name));
+	}
+	/* the words inside a line are no key, e.g. a comment in JSON */
+	StagedFile::writeFile(dir.filePath("doc.json"),
+		"{\"comment\":\"-----BEGIN PRIVATE KEY-----\"}\n",
+		false, false);
+	StagedFile::writeFile(dir.filePath("cert.pem"), cert, false, false);
 }
 
 XCA_SERVICE_TEST_MAIN(test_service_staged_file)
