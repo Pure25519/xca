@@ -19,7 +19,12 @@
  *                  handshake, for a request, between two requests
  *   workers        worker_threads of them; a connection gets one when
  *                  bytes have arrived: for one non-blocking handshake step,
- *                  or to serve its request. A silent peer holds none.
+ *                  or to read what is there of a request. It is handled
+ *                  once its whole header has arrived; until then it waits
+ *                  at the gate. A silent peer, or one that drips the
+ *                  request line or the headers, holds no worker. A worker
+ *                  waits only for a body, which the access check of the
+ *                  routes precedes, and for the peer to take the response.
  *
  * Deadlines, each over all the bytes, however they are spread:
  *   TLS handshake                     limits.read_timeout_s
@@ -67,6 +72,7 @@ class TlsServer : public httplib::Server
 	const size_t threads;
 	const size_t queue;
 	const size_t perPeer;
+	const size_t headerMax;
 	/* the task queue of the running listen, owned by the library */
 	Front *front{};
 };

@@ -139,6 +139,11 @@ class TlsServer::Connection
 	/* when the gate closes it */
 	Clock::time_point deadline{};
 	size_t served{};
+	/* plaintext read ahead of the parser, from offset on */
+	std::string buffer{};
+	size_t offset{};
+
+	bool hasBuffered() const { return offset < buffer.size(); }
 };
 
 /* The stream of one request and its response over the non-blocking
@@ -162,7 +167,7 @@ class TlsServer::Stream final : public httplib::Stream
 
 	bool is_readable() const override
 	{
-		return SSL_pending(c.ssl) > 0;
+		return c.hasBuffered() || SSL_pending(c.ssl) > 0;
 	}
 	bool wait_readable() const override
 	{
@@ -182,6 +187,13 @@ class TlsServer::Stream final : public httplib::Stream
 	ssize_t read(char *ptr, size_t size) override
 	{
 		int len = int(std::min<size_t>(size, 1 << 20));
+		if (c.hasBuffered()) {
+			size_t n = std::min(size_t(len),
+					c.buffer.size() - c.offset);
+			c.buffer.copy(ptr, n, c.offset);
+			c.offset += n;
+			return ssize_t(n);
+		}
 		for (;;) {
 			ERR_clear_error();
 			int n = SSL_read(c.ssl, ptr, len);
@@ -271,6 +283,7 @@ class TlsServer::Front final : public httplib::TaskQueue
   public:
 	explicit Front(TlsServer &s)
 		: server(s),
+		  headerCap(std::max<size_t>(2 * s.headerMax, 65536)),
 		  readTimeout(s.read_timeout_sec_),
 		  writeTimeout(s.write_timeout_sec_),
 		  idleTimeout(s.keep_alive_timeout_sec_),
@@ -536,7 +549,11 @@ class TlsServer::Front final : public httplib::TaskQueue
 		/* a std::function is copied, so not a unique_ptr; the pool
 		 * runs every job, also at its shutdown */
 		Connection *p = c.release();
-		if (!pool.enqueue([this, p]() {
+		Clock::time_point queued = Clock::now();
+		if (!pool.enqueue([this, p, queued]() {
+			    /* the wait for a worker is the server's time,
+			     * not the peer's */
+			    p->deadline += Clock::now() - queued;
 			    run(std::unique_ptr<Connection>(p));
 		    }))
 			drop(std::unique_ptr<Connection>(p));
@@ -589,36 +606,57 @@ class TlsServer::Front final : public httplib::TaskQueue
 			c->state = Connection::request;
 			c->deadline = Clock::now() + readTimeout;
 		}
-		/* no thread before a first part of it can be read */
-		char byte;
-		int n = SSL_peek(c->ssl, &byte, 1);
-		if (n <= 0) {
-			int err = SSL_get_error(c->ssl, n);
-			ERR_clear_error();
-			c->events = err == SSL_ERROR_WANT_WRITE ? POLLOUT :
-						POLLIN;
-			if (err == SSL_ERROR_WANT_READ ||
-			    err == SSL_ERROR_WANT_WRITE)
-				park(std::move(c));
-			else
-				drop(std::move(c));
-			return;
-		}
 		serve(std::move(c));
 	}
 
+	enum Collected { ready, incomplete, gone };
+
+	/* Reads what has arrived, without waiting: a request goes to the
+	 * parser only with its whole header, so a peer that stops or drips
+	 * in the request line or the headers holds no thread */
+	Collected collect(Connection &c)
+	{
+		c.buffer.erase(0, c.offset);
+		c.offset = 0;
+		for (;;) {
+			if (c.buffer.find("\r\n\r\n") != std::string::npos)
+				return ready;
+			if (c.buffer.size() > headerCap)
+				return gone;
+			char data[4096];
+			ERR_clear_error();
+			int n = SSL_read(c.ssl, data, sizeof data);
+			if (n > 0) {
+				c.buffer.append(data, size_t(n));
+				continue;
+			}
+			int err = SSL_get_error(c.ssl, n);
+			ERR_clear_error();
+			c.events = err == SSL_ERROR_WANT_WRITE ? POLLOUT :
+						POLLIN;
+			return err == SSL_ERROR_WANT_READ ||
+				err == SSL_ERROR_WANT_WRITE ?
+				incomplete : gone;
+		}
+	}
+
+	/* on a worker, in the state request */
 	void serve(std::unique_ptr<Connection> c)
 	{
-		/* not evicted while a worker has it */
-		if (!claim(*c)) {
-			drop(std::move(c));
-			return;
-		}
 		Stream strm(*c, stopPipe[0], writeTimeout);
 		const size_t max = server.keep_alive_max_count_;
-		Clock::time_point deadline = c->deadline;
 		for (;;) {
-			strm.begin(deadline);
+			Collected got = collect(*c);
+			if (got == incomplete) {
+				if (!hasCertificate(*c) && !c->evictable)
+					offer(*c);
+				park(std::move(c));
+				return;
+			}
+			/* not evicted while the request is handled */
+			if (got == gone || !claim(*c))
+				break;
+			strm.begin(c->deadline);
 			bool last = max && c->served + 1 >= max;
 			bool closed = false;
 			bool ok = server.serve_guarded([&]() {
@@ -632,8 +670,9 @@ class TlsServer::Front final : public httplib::TaskQueue
 			c->served++;
 			if (!ok || closed || last || isStopping())
 				break;
-			/* a pipelined request is in the TLS layer already */
-			if (!SSL_has_pending(c->ssl)) {
+			c->deadline = Clock::now() + readTimeout;
+			/* a pipelined request is read already */
+			if (!c->hasBuffered() && !SSL_has_pending(c->ssl)) {
 				c->state = Connection::idle;
 				c->events = POLLIN;
 				c->deadline = Clock::now() + idleTimeout;
@@ -642,12 +681,13 @@ class TlsServer::Front final : public httplib::TaskQueue
 				park(std::move(c));
 				return;
 			}
-			deadline = Clock::now() + readTimeout;
 		}
 		drop(std::move(c));
 	}
 
 	TlsServer &server;
+	/* more without the end of a header is not a request */
+	const size_t headerCap;
 	const std::chrono::seconds readTimeout;
 	const std::chrono::seconds writeTimeout;
 	const std::chrono::seconds idleTimeout;
@@ -681,7 +721,8 @@ TlsServer::TlsServer(const Limits &limits,
 		const std::function<bool(SSL_CTX *)> &setup)
 	: threads(size_t(limits.workerThreads)),
 	  queue(size_t(limits.acceptQueueMax)),
-	  perPeer(size_t(limits.connectionsPerPeerMax))
+	  perPeer(size_t(limits.connectionsPerPeerMax)),
+	  headerMax(size_t(limits.headerMaxBytes))
 {
 	ctx = static_cast<SSL_CTX *>(httplib::tls::create_server_context());
 	if (ctx && !setup(ctx)) {

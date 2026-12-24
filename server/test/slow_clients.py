@@ -282,6 +282,26 @@ try:
         c.sendall(one)
         check(answers(b"", 2) == 2, "two requests in two records sent at once")
 
+    # the time a connection waits for a worker is not the peer's: both
+    # workers wait for bodies twice, longer than read_timeout_s
+    blockers = []
+    for n in range(4):
+        c = Tls("127.0.0.2")
+        c.handshake()
+        blockers.append(c)
+    for c in blockers:
+        c.s.sendall(c.record(b"POST /v1/reload HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                             b"Content-Length: 100\r\n\r\n"))
+    time.sleep(0.3)
+    start = time.time()
+    ok = health(3 * READ_TIMEOUT)
+    took = time.time() - start
+    check(ok and took > READ_TIMEOUT,
+          "a handshake that waits for a worker longer than read_timeout_s is served (%s after %.1f s)"
+          % (ok, took))
+    close([c.s for c in blockers])
+    time.sleep(0.5)
+
     # 9. stop with silent connections and a dripping one pending
     silent = held(6, "127.0.0.2") + held(6, "127.0.0.3")
     stalled = Tls()
@@ -337,6 +357,31 @@ try:
     check(health(2), "16 idle connections without a certificate: a client is served")
     check(closed_after(anonymous[0], 1) is not None, "the oldest of them was closed for it")
     close(anonymous)
+    time.sleep(0.5)
+
+    # ... also not with a started request: no worker waits for its header
+    half = []
+    for n in range(16):
+        c = Tls("127.0.0.%d" % (2 + n // 6), cert=False)
+        c.handshake()
+        c.s.sendall(c.record(REQUEST))
+        half.append(c.s)
+    time.sleep(0.3)
+    check(health(2), "16 half requests without a certificate: a client is served")
+    close(half)
+    time.sleep(0.5)
+
+    # ... and no worker waits for the body of an unauthenticated request
+    bodies = []
+    for n in range(4):
+        c = Tls("127.0.0.%d" % (2 + n), cert=False)
+        c.handshake()
+        c.s.sendall(c.record(b"POST /v1/reload HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                             b"Content-Length: 100\r\n\r\n"))
+        bodies.append(c)
+    time.sleep(0.3)
+    check(health(2), "4 unauthenticated requests without their body: a client is served")
+    close([c.s for c in bodies])
     server.send_signal(signal.SIGTERM)
     check(server.wait(10) == 0, "stop of the third server")
 finally:
