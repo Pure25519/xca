@@ -16,6 +16,8 @@
 
 #ifdef BXC_PKI_TEST_SEAMS
 
+#include <QByteArray>
+
 namespace TestSeams
 {
 	/* DbTransaction (BTD-142): the nested commit after the next skip
@@ -44,6 +46,23 @@ namespace TestSeams
 	/* Called by pki_scard::load_pubkey(): the return value set by
 	 * failNextEcParamsRead() once, else 0 */
 	unsigned long ecParamsReadFailure();
+	/* pki_scard (BTD-334): the token refuses the next private key object
+	 * that store_token() creates */
+	void failNextPrivateKeyCreate();
+	/* Called by pki_scard::store_token(): true once after
+	 * failNextPrivateKeyCreate() */
+	bool privateKeyCreateFails();
+	/* pki_scard (BTD-334): while fail is true, the token signs no probe
+	 * with a private key object */
+	void failTokenSignatures(bool fail);
+	/* Called for each probe signature */
+	bool tokenSignatureFails();
+	/* pki_scard (BTD-334): the next key stored on a token gets this
+	 * CKA_ID, as a token with fixed key slots gives it */
+	void forceNextKeyId(const QByteArray &id);
+	/* Called by pki_scard::select_id(): the ID set by
+	 * forceNextKeyId() once, else empty */
+	QByteArray forcedKeyId();
 }
 
 #endif
