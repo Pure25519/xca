@@ -6,7 +6,9 @@
 
 #include "mtc_format.h"
 
+#include <openssl/err.h>
 #include <openssl/evp.h>
+#include <openssl/x509.h>
 
 #include <QStringList>
 
@@ -19,11 +21,14 @@ namespace
 {
 
 /* DER tags used here */
+constexpr uint8_t tagBoolean = 0x01;
 constexpr uint8_t tagInteger = 0x02;
 constexpr uint8_t tagBitString = 0x03;
 constexpr uint8_t tagOctetString = 0x04;
 constexpr uint8_t tagOid = 0x06;
 constexpr uint8_t tagRelativeOid = 0x0d;
+constexpr uint8_t tagUtcTime = 0x17;
+constexpr uint8_t tagGeneralizedTime = 0x18;
 constexpr uint8_t tagSequence = 0x30;
 constexpr uint8_t tagSet = 0x31;
 constexpr uint8_t tagVersion = 0xa0;
@@ -104,7 +109,10 @@ class Reader
 		int begin = pos;
 		uint64_t t, first, length;
 
-		if (!number(1, t) || t != tag || !number(1, first))
+		/* no end-of-contents and no high tag number: neither
+		 * occurs in a certificate */
+		if (!number(1, t) || t != tag || !t || (t & 0x1f) == 0x1f ||
+		    !number(1, first))
 			return false;
 		if (first < 0x80) {
 			length = first;
@@ -281,18 +289,6 @@ QByteArray mtcProofAlgorithm()
 			element(tagOid, literal(oidAlgMtcProofDer, 8)));
 }
 
-/* SubjectPublicKeyInfo ::= SEQUENCE { algorithm, subjectPublicKey } */
-bool splitSpki(const QByteArray &spki, QByteArray &algorithm)
-{
-	QByteArray body, contents, key;
-
-	if (!single(spki, tagSequence, body))
-		return false;
-	Reader r(body);
-	return r.element(tagSequence, contents, &algorithm) &&
-		r.element(tagBitString, key) && r.atEnd();
-}
-
 /* An optional field of TBSCertificateLogEntry */
 bool optionalElement(Reader &r, uint8_t tag, QByteArray &tlv)
 {
@@ -301,10 +297,18 @@ bool optionalElement(Reader &r, uint8_t tag, QByteArray &tlv)
 	return r.peek() != tag || r.element(tag, contents, &tlv);
 }
 
-bool isElement(const QByteArray &tlv, uint8_t tag)
+/* The contents of an OBJECT IDENTIFIER: complete, minimal subidentifiers */
+bool oidOk(const QByteArray &oid)
 {
-	QByteArray contents;
-	return single(tlv, tag, contents);
+	bool inArc = false;
+
+	for (char c : oid) {
+		uint8_t b = c;
+		if (!inArc && b == 0x80)
+			return false;
+		inArc = b & 0x80;
+	}
+	return !oid.isEmpty() && !inArc;
 }
 
 /* AlgorithmIdentifier: an OID and at most one element of parameters */
@@ -314,10 +318,117 @@ bool algorithmOk(const QByteArray &tlv)
 	if (!single(tlv, tagSequence, body))
 		return false;
 	Reader r(body);
-	if (!r.element(tagOid, oid) || oid.isEmpty())
+	if (!r.element(tagOid, oid) || !oidOk(oid))
 		return false;
 	return r.atEnd() ||
 		(r.element(r.peek(), parameters) && r.atEnd());
+}
+
+/* The contents of a DER BIT STRING: unused bits count, zero padding */
+bool bitStringOk(const QByteArray &contents)
+{
+	if (contents.isEmpty())
+		return false;
+	int unused = static_cast<uint8_t>(contents.at(0));
+	if (unused > 7 || (contents.size() == 1 && unused))
+		return false;
+	return !(static_cast<uint8_t>(contents.back()) &
+			((1 << unused) - 1));
+}
+
+/* Name ::= SEQUENCE OF SET OF SEQUENCE { type OID, value ANY } */
+bool nameOk(const QByteArray &tlv)
+{
+	QByteArray body, set, attribute, oid, value;
+
+	if (!single(tlv, tagSequence, body))
+		return false;
+	Reader name(body);
+	while (!name.atEnd()) {
+		if (!name.element(tagSet, set) || set.isEmpty())
+			return false;
+		Reader rdn(set);
+		while (!rdn.atEnd()) {
+			if (!rdn.element(tagSequence, attribute))
+				return false;
+			Reader r(attribute);
+			if (!r.element(tagOid, oid) || !oidOk(oid) ||
+			    !r.element(r.peek(), value) || !r.atEnd())
+				return false;
+		}
+	}
+	return true;
+}
+
+/* Validity ::= SEQUENCE { notBefore Time, notAfter Time } */
+bool validityOk(const QByteArray &tlv)
+{
+	QByteArray body, time;
+
+	if (!single(tlv, tagSequence, body))
+		return false;
+	Reader r(body);
+	for (int i = 0; i < 2; i++) {
+		int tag = r.peek();
+		/* YYMMDDHHMMSSZ or YYYYMMDDHHMMSSZ (RFC 5280) */
+		int size = tag == tagUtcTime ? 13 : 15;
+		if ((tag != tagUtcTime && tag != tagGeneralizedTime) ||
+		    !r.element(tag, time) || time.size() != size ||
+		    time.back() != 'Z')
+			return false;
+		for (int k = 0; k < size - 1; k++) {
+			if (time.at(k) < '0' || time.at(k) > '9')
+				return false;
+		}
+	}
+	return r.atEnd();
+}
+
+/* [3] EXPLICIT SEQUENCE SIZE (1..MAX) OF Extension */
+bool extensionsOk(const QByteArray &tlv)
+{
+	QByteArray explicitTag, list, extension, oid, critical, value;
+
+	if (!single(tlv, tagExtensions, explicitTag) ||
+	    !single(explicitTag, tagSequence, list) || list.isEmpty())
+		return false;
+	Reader all(list);
+	while (!all.atEnd()) {
+		if (!all.element(tagSequence, extension))
+			return false;
+		Reader r(extension);
+		if (!r.element(tagOid, oid) || !oidOk(oid))
+			return false;
+		/* DER leaves the default FALSE out */
+		if (r.peek() == tagBoolean &&
+		    (!r.element(tagBoolean, critical) ||
+		     critical != QByteArray(1, '\xff')))
+			return false;
+		if (!r.element(tagOctetString, value) || !r.atEnd())
+			return false;
+	}
+	return true;
+}
+
+/* An absent unique identifier, or an IMPLICIT BIT STRING */
+bool uniqueIdOk(const QByteArray &tlv, uint8_t tag)
+{
+	QByteArray contents;
+	return tlv.isEmpty() ||
+		(single(tlv, tag, contents) && bitStringOk(contents));
+}
+
+/* SubjectPublicKeyInfo ::= SEQUENCE { algorithm, subjectPublicKey } */
+bool splitSpki(const QByteArray &spki, QByteArray &algorithm)
+{
+	QByteArray body, contents, key;
+
+	if (!single(spki, tagSequence, body))
+		return false;
+	Reader r(body);
+	return r.element(tagSequence, contents, &algorithm) &&
+		algorithmOk(algorithm) && r.element(tagBitString, key) &&
+		bitStringOk(key) && r.atEnd();
 }
 
 /* [0] EXPLICIT Version: v2 or v3, DER omits the default v1 */
@@ -497,24 +608,26 @@ bool setSubjectPublicKey(TbsCertEntry &entry, const QByteArray &spki,
 
 static bool checkTbsCertEntry(const TbsCertEntry &e, QString *error)
 {
-	QByteArray hash;
+	QByteArray hash, caId;
 
 	if (!versionOk(e.version))
 		return fail(error, "invalid version");
-	if (!isElement(e.issuer, tagSequence) ||
-	    !isElement(e.validity, tagSequence) ||
-	    !isElement(e.subject, tagSequence) ||
+	if (!parseCaIdName(e.issuer, caId))
+		return fail(error, "the issuer is no CA ID");
+	if (!validityOk(e.validity) || !nameOk(e.subject) ||
 	    !algorithmOk(e.subjectPublicKeyAlgorithm))
 		return fail(error, "missing or invalid field");
 	if (!single(e.subjectPublicKeyInfoHash, tagOctetString, hash) ||
 	    hash.size() != hashSize)
 		return fail(error, "invalid public key hash");
-	if ((!e.issuerUniqueId.isEmpty() &&
-	     !isElement(e.issuerUniqueId, tagIssuerUniqueId)) ||
-	    (!e.subjectUniqueId.isEmpty() &&
-	     !isElement(e.subjectUniqueId, tagSubjectUniqueId)) ||
+	/* RFC 5280 4.1.2: unique IDs from v2 on, extensions in v3 */
+	const bool v1 = e.version.isEmpty();
+	const bool v3 = !v1 && e.version.back() == 2;
+	if ((v1 && !(e.issuerUniqueId + e.subjectUniqueId).isEmpty()) ||
+	    !uniqueIdOk(e.issuerUniqueId, tagIssuerUniqueId) ||
+	    !uniqueIdOk(e.subjectUniqueId, tagSubjectUniqueId) ||
 	    (!e.extensions.isEmpty() &&
-	     !isElement(e.extensions, tagExtensions)))
+	     (!v3 || !extensionsOk(e.extensions))))
 		return fail(error, "invalid optional field");
 	return true;
 }
@@ -569,8 +682,18 @@ bool buildCertificate(const QByteArray &entryData, const QByteArray &spki,
 			entry.issuer + entry.validity + entry.subject + spki +
 			entry.issuerUniqueId + entry.subjectUniqueId +
 			entry.extensions);
-	certificate = element(tagSequence, tbs + mtcProofAlgorithm() +
+	QByteArray built = element(tagSequence, tbs + mtcProofAlgorithm() +
 			element(tagBitString, QByteArray(1, '\0') + proof));
+	/* never hand out what the certificate parser refuses, e.g. a
+	 * name with a broken string */
+	const unsigned char *p = reinterpret_cast<const unsigned char *>(
+						built.constData());
+	X509 *x509 = d2i_X509(nullptr, &p, built.size());
+	X509_free(x509);
+	ERR_clear_error();
+	if (!x509)
+		return fail(error, "the entry gives no parsable certificate");
+	certificate = built;
 	return true;
 }
 
