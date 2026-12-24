@@ -382,6 +382,8 @@ class test_service_softhsm : public ServiceTestCase
 	void deleteRemovesOnlyThisKey();
 	void renameRefusesWhenNotUnique_data();
 	void renameRefusesWhenNotUnique();
+	void failedPrivateStoreLeavesNothing_data();
+	void failedPrivateStoreLeavesNothing();
 };
 
 void test_service_softhsm::initTestCase()
@@ -1029,6 +1031,34 @@ void test_service_softhsm::renameRefusesWhenNotUnique()
 	QCOMPARE(e.action, QString("object.rename"));
 	QCOMPARE(e.result, QString("failure"));
 	QCOMPARE(e.errorCode, QString("token_key_ambiguous"));
+}
+
+void test_service_softhsm::failedPrivateStoreLeavesNothing_data()
+{
+	QTest::addColumn<QString>("type");
+	QTest::newRow("EC") << "EC:prime256v1";
+	QTest::newRow("RSA") << "RSA:2048";
+}
+
+/* The token refuses the private key object after it took the public one:
+ * the second attempt stores the private key, it does not take the remains
+ * for the key, and nothing of the first attempt stays (audit VD3P11-1) */
+void test_service_softhsm::failedPrivateStoreLeavesNothing()
+{
+	QFETCH(QString, type);
+	emptyToken();
+	pki_key *soft = keys()->newKey(ctx, keyjob(type), "BTD-334 refused");
+	QVERIFY(soft);
+
+	TestSeams::failNextPrivateKeyCreate();
+	QVERIFY(!moveToToken(soft).isEmpty());
+	QVERIFY(keys()->isStored(soft));
+	QStringList leftover = token.labels(CKO_PUBLIC_KEY);
+
+	QCOMPARE(moveToToken(soft), QString());
+	QCOMPARE(token.labels(CKO_PRIVATE_KEY),
+		 QStringList({ "BTD-334 refused" }));
+	QCOMPARE(leftover, QStringList());
 }
 
 XCA_SERVICE_TEST_MAIN(test_service_softhsm)

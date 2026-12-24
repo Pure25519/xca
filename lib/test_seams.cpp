@@ -66,4 +66,18 @@ unsigned long TestSeams::ecParamsReadFailure()
 	return rv;
 }
 
+static bool privateKeyCreateFailure;
+
+void TestSeams::failNextPrivateKeyCreate()
+{
+	privateKeyCreateFailure = true;
+}
+
+bool TestSeams::privateKeyCreateFails()
+{
+	bool fail = privateKeyCreateFailure;
+	privateKeyCreateFailure = false;
+	return fail;
+}
+
 #endif

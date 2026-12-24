@@ -722,6 +722,10 @@ void pki_scard::store_token(const slotid &slot, EVP_PKEY *pkey)
 	} catch (errorEx &e) {
 		XCA_ERROR(e);
 	}
+#ifdef BXC_PKI_TEST_SEAMS
+	if (TestSeams::privateKeyCreateFails())
+		pk11error("C_CreateObject", CKR_ATTRIBUTE_VALUE_INVALID);
+#endif
 	p11.createObject(priv_atts);
 
 	pub_atts.reset();

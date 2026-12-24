@@ -44,6 +44,12 @@ namespace TestSeams
 	/* Called by pki_scard::load_pubkey(): the return value set by
 	 * failNextEcParamsRead() once, else 0 */
 	unsigned long ecParamsReadFailure();
+	/* pki_scard (BTD-334): the token refuses the next private key object
+	 * that store_token() creates */
+	void failNextPrivateKeyCreate();
+	/* Called by pki_scard::store_token(): true once after
+	 * failNextPrivateKeyCreate() */
+	bool privateKeyCreateFails();
 }
 
 #endif
