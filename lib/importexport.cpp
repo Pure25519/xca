@@ -603,6 +603,10 @@ QByteArray db_base::exportItems(const ServiceContext &ctx,
 		/* Resolved once for this export and passed to its writers,
 		 * never through static state (BTD-183) */
 		ExportOptions opts;
+		/* only the clipboard text follows the stored format of the
+		 * user (BTD-341) */
+		if (spec.clipboard)
+			opts.clipboardFormat = xport;
 		opts.pkcs12Algorithm = (spec.pkcs12Algorithm.isEmpty() ?
 			encAlgo::forExport() : encAlgo(spec.pkcs12Algorithm))
 			.getEncAlgoNid();

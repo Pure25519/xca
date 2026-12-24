@@ -126,6 +126,21 @@ static serviceError notOwnerOnly(const QString &path, const QString &why)
 		.arg(native(path), why));
 }
 
+/* BTD-341: a file that is not secret is readable by others and reported as
+ * "secret": false. A PEM private key in it is a defect of its writer: the
+ * file is refused, whoever produced the bytes */
+static void refusePrivateKey(const QString &path, const QByteArray &data)
+{
+	static const QRegularExpression key(
+		"^-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----",
+		QRegularExpression::MultilineOption);
+
+	if (key.match(QString::fromLatin1(data)).hasMatch())
+		throw serviceError("write_failed", QObject::tr(
+			"'%1' was not written: it holds a private key and is "
+			"not a key file").arg(native(path)));
+}
+
 static serviceError exists(const QString &path)
 {
 	return serviceError("file_exists", QObject::tr(
@@ -553,6 +568,8 @@ void StagedFile::stage(const QByteArray &data)
 	if (staged || published)
 		throw errorEx(QObject::tr("StagedFile: '%1' staged twice")
 			.arg(targetPath));
+	if (!secret)
+		refusePrivateKey(targetPath, data);
 	checkTarget(targetPath, replace);
 	fault(opendir);
 	openDirectory();
@@ -796,6 +813,8 @@ void StagedFile::stage(const QByteArray &data)
 	if (staged || published)
 		throw errorEx(QObject::tr("StagedFile: '%1' staged twice")
 			.arg(targetPath));
+	if (!secret)
+		refusePrivateKey(targetPath, data);
 	checkTarget(targetPath, replace);
 	dirPath = QFileInfo(targetPath).absolutePath();
 

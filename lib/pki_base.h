@@ -234,8 +234,9 @@ class pki_base : public QObject
 				const QString &name);
 
 		/* Import / Export management */
-		/* The clipboard text; a private key with the ML-DSA encoding of
-		 * the options, which record it (BTD-183) */
+		/* The text form in opts.clipboardFormat, without it the public
+		 * part alone (BTD-341); a private key with the ML-DSA encoding
+		 * of the options, which record it (BTD-183) */
 		virtual bool pem(BioByteArray &b, const ExportOptions &opts);
 		virtual void fromPEM_BIO(BIO *, const QString &);
 		virtual void fromPEMbyteArray(const QByteArray &, const QString &);

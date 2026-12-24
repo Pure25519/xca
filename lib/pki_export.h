@@ -101,6 +101,11 @@ class ExportOptions
 	/* ML-DSA private key encoding, one of pki_evp::mlDsaFormats;
 	 * empty: both, or the expanded key of a key without seed */
 	QString mlDsaFormat{};
+	/* The form pki_base::pem() writes of a certificate or a key. The
+	 * clipboard export alone sets it, to the clipboard format the user
+	 * chose; nullptr: the public part alone, in PEM. pem() reads no
+	 * setting itself (BTD-341) */
+	const pki_export *clipboardFormat{};
 	/* Out: the ML-DSA encoding written per key, for the audit */
 	mutable QMap<const pki_base *, QString> mlDsaWritten{};
 };
