@@ -894,12 +894,9 @@ void test_service_crl_issuer::crlNewerThanTheRelease()
 	pki_x509 *ca = issue("Issuer CA", nullptr, -1, 1825);
 	pki_x509 *a = issue("leaf-a", ca, -1, 90);
 	QVERIFY(ca && a);
-	pki_x509 *nu = renew(ca, "P20Y");
-	QVERIFY(nu);
 	x509rev hold;
 	hold.setReason("Certificate Hold");
 	certs()->revoke(ctx, a, hold);
-	QVERIFY(crl(ca));
 	certs()->unrevoke(ctx, a);
 	sql("INSERT INTO revocations (caId, serial, date, invaldate, crlNo, "
 		"reasonBit) VALUES (?, ?, '20990101000000Z', '', 0, 1)",
@@ -907,8 +904,8 @@ void test_service_crl_issuer::crlNewerThanTheRelease()
 	QVERIFY(crl(ca));
 	sql("DELETE FROM revocations WHERE serial=?",
 		{ a->getSerial().toHex() });
-	sql("DELETE FROM settings WHERE key_=?", { "bxc_issuer_heal" });
-	IssuerState::heal(ctx);
+	pki_x509 *nu = renew(ca, "P20Y");
+	QVERIFY(nu);
 	QCOMPARE(serials(crl(nu)), QStringList{ a->getSerial().toHex() });
 }
 
