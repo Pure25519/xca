@@ -9,17 +9,21 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
+#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 #include <fcntl.h>
 #include <poll.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -30,6 +34,7 @@
 #include "lib/json_report.h"
 
 #include "config.h"
+#include "peer_group.h"
 
 namespace xcaserver {
 
@@ -117,8 +122,30 @@ bool waitFor(int fd, short events, Clock::time_point deadline, int stopFd)
 
 }
 
-/* One accepted connection, owned by one thread at a time: the gate while it
- * waits for the peer, else a worker */
+bool reserveDescriptors(const Limits &limits, QString *why)
+{
+	/* one per connection, and the listener, the database with its
+	 * journal, the pipes and the log */
+	const rlim_t need = rlim_t(limits.workerThreads +
+				limits.acceptQueueMax + 64);
+	rlimit r{};
+	if (getrlimit(RLIMIT_NOFILE, &r) == 0) {
+		if (r.rlim_cur >= need)
+			return true;
+		r.rlim_cur = need;
+		if (setrlimit(RLIMIT_NOFILE, &r) == 0)
+			return true;
+		getrlimit(RLIMIT_NOFILE, &r);
+	}
+	*why = QObject::tr("worker_threads + accept_queue_max connections "
+		"need %1 file descriptors, the limit of this process is %2 "
+		"and cannot be raised (ulimit -n)")
+		.arg(qulonglong(need)).arg(qulonglong(r.rlim_max));
+	return false;
+}
+
+/* One accepted connection. It waits for the peer (at the gate) or for a
+ * worker, or a worker has it */
 class TlsServer::Connection
 {
   public:
@@ -127,19 +154,24 @@ class TlsServer::Connection
 	int fd{ -1 };
 	SSL *ssl{};
 	std::string peer{};
+	/* what it is counted under, see peerGroup() */
+	std::string group{};
 	int peerPort{};
 	std::string local{};
 	int localPort{};
 	State state{ handshake };
 	short events{ POLLIN };
-	/* the order of the accepts */
+	/* older ones have smaller ones: the order of the accepts, and a new
+	 * one after each request */
 	unsigned long long number{};
-	/* listed as evictable, see Front::evictable */
-	bool evictable{};
+	/* it showed a client certificate that passed the verification */
+	bool certificate{};
 	/* when the gate closes it, set by expire() */
 	Clock::time_point deadline{};
 	/* how much later than that the waits for a worker may make it */
 	Clock::duration credit{};
+	/* since when it waits for a worker */
+	Clock::time_point queued{};
 	size_t served{};
 	/* plaintext read ahead of the parser, from offset on */
 	std::string buffer{};
@@ -155,8 +187,10 @@ class TlsServer::Connection
 class TlsServer::Stream final : public httplib::Stream
 {
   public:
-	Stream(Connection &conn, int stop, std::chrono::seconds write)
-		: c(conn), stopFd(stop), writeTimeout(write)
+	Stream(Connection &conn, int stop, const std::atomic<bool> &isStopping,
+			std::chrono::seconds write)
+		: c(conn), stopFd(stop), stopping(isStopping),
+		  writeTimeout(write)
 	{
 	}
 	using httplib::Stream::write;
@@ -164,6 +198,7 @@ class TlsServer::Stream final : public httplib::Stream
 	void begin(Clock::time_point deadline)
 	{
 		start = Clock::now();
+		left = start;
 		readDeadline = deadline;
 		writeDeadline = Clock::time_point();
 		error_ = httplib::Error::Success;
@@ -190,6 +225,20 @@ class TlsServer::Stream final : public httplib::Stream
 
 	ssize_t read(char *ptr, size_t size) override
 	{
+		/* what the server did since the last read, such as writing
+		 * auth.login, is not the peer's time */
+		readDeadline += Clock::now() - left;
+		/* a response starts after the last read: "100 Continue" does
+		 * not start its deadline */
+		writeDeadline = Clock::time_point();
+		ssize_t n = receive(ptr, size);
+		left = Clock::now();
+		return n;
+	}
+
+  private:
+	ssize_t receive(char *ptr, size_t size)
+	{
 		int len = int(std::min<size_t>(size, 1 << 20));
 		if (c.hasBuffered()) {
 			size_t n = std::min(size_t(len),
@@ -199,6 +248,11 @@ class TlsServer::Stream final : public httplib::Stream
 			return ssize_t(n);
 		}
 		for (;;) {
+			/* also when there is always something to read */
+			if (stopping || Clock::now() >= readDeadline) {
+				error_ = httplib::Error::Timeout;
+				return -1;
+			}
 			ERR_clear_error();
 			int n = SSL_read(c.ssl, ptr, len);
 			if (n > 0)
@@ -214,8 +268,6 @@ class TlsServer::Stream final : public httplib::Stream
 				error_ = httplib::Error::Read;
 				return -1;
 			}
-			/* the deadline is checked before every wait, so it
-			 * ends a peer that sends a byte at a time */
 			if (!waitFor(c.fd, want, readDeadline, stopFd)) {
 				error_ = httplib::Error::Timeout;
 				return -1;
@@ -223,6 +275,7 @@ class TlsServer::Stream final : public httplib::Stream
 		}
 	}
 
+  public:
 	ssize_t write(const char *ptr, size_t size) override
 	{
 		Clock::time_point end = writeEnd();
@@ -273,15 +326,19 @@ class TlsServer::Stream final : public httplib::Stream
 
 	Connection &c;
 	const int stopFd;
+	const std::atomic<bool> &stopping;
 	const std::chrono::seconds writeTimeout;
 	Clock::time_point start{};
+	/* the return of the last read */
+	Clock::time_point left{};
 	Clock::time_point readDeadline{};
 	mutable Clock::time_point writeDeadline{};
 };
 
 /* The task queue the library's accept loop sees: its job (the call of
  * process_and_close_socket) runs on the accept thread and only admits the
- * connection; the workers and the gate are here */
+ * connection; the workers and the gate are here. A connection is counted
+ * until its descriptor is closed, and drop() is what closes it */
 class TlsServer::Front final : public httplib::TaskQueue
 {
   public:
@@ -301,12 +358,13 @@ class TlsServer::Front final : public httplib::TaskQueue
 		  peerFull("peer_connections_full", QObject::tr(
 			"{n} connection(s) closed: the peer {peer} has %1 open "
 			"connections (limits.connections_per_peer_max)")
-			.arg(s.perPeer)),
-		  pool(s.threads, s.threads)
+			.arg(s.perPeer))
 	{
 		if (!makePipe(wakePipe) || !makePipe(stopPipe))
 			throw std::runtime_error("pipe");
 		gate = std::thread([this]() { loop(); });
+		for (size_t i = 0; i < s.threads; i++)
+			workers.emplace_back([this]() { work(); });
 		server.front = this;
 	}
 	~Front() override
@@ -334,14 +392,22 @@ class TlsServer::Front final : public httplib::TaskQueue
 		/* never read: every wait that watches it ends */
 		signal(stopPipe[1]);
 		signal(wakePipe[1]);
+		cv.notify_all();
 		gate.join();
-		pool.shutdown();
+		for (std::thread &w : workers)
+			w.join();
+		/* nothing else has a connection now */
+		for (Held *held : { &waiting, &ready }) {
+			for (auto &c : *held)
+				drop(std::move(c));
+			held->clear();
+		}
 		full.flush(true);
 		peerFull.flush(true);
 		server.front = nullptr;
 	}
 
-	/* on the accept thread */
+	/* on the accept thread, the only one that adds connections */
 	void admit(int fd)
 	{
 		auto c = std::make_unique<Connection>();
@@ -353,44 +419,36 @@ class TlsServer::Front final : public httplib::TaskQueue
 			httplib::detail::close_socket(fd);
 			return;
 		}
-		Throttled *refused = nullptr;
-		bool evicted = false;
+		c->group = peerGroup(c->peer);
+		std::unique_ptr<Connection> victim;
+		Throttled *over = nullptr;
 		{
 			std::lock_guard<std::mutex> lock(mutex);
-			auto it = peers.find(c->peer);
-			if (it != peers.end() && it->second >= server.perPeer) {
-				refused = &peerFull;
-			} else if (open >= server.threads + server.queue &&
-				   evictable.empty()) {
-				refused = &full;
-			} else {
-				/* full: the oldest connection of a peer that
-				 * has proved nothing makes room, so silent
-				 * connections of many peers do not lock the
-				 * others out */
-				if (open >= server.threads + server.queue) {
-					auto oldest = evictable.begin();
-					::shutdown(oldest->second.fd, SHUT_RDWR);
-					release(oldest->second.peer);
-					evictable.erase(oldest);
-					evicted = true;
-				}
-				open++;
-				peers[c->peer]++;
-				c->number = ++accepted;
-				evictable[c->number] = { fd, c->peer };
-				c->evictable = true;
-			}
+			auto it = peers.find(c->group);
+			if (it != peers.end() && it->second >= server.perPeer)
+				over = &peerFull;
+			else if (open >= server.threads + server.queue)
+				over = &full;
+			if (over)
+				victim = evict(over == &peerFull ?
+						c->group : std::string());
 		}
-		if (refused) {
-			refused->hit(refused == &peerFull ?
+		if (over)
+			over->hit(over == &peerFull ?
 				QString::fromStdString(c->peer) : QString());
+		if (victim)
+			drop(std::move(victim));
+		else if (over) {
 			httplib::detail::shutdown_socket(fd);
 			httplib::detail::close_socket(fd);
 			return;
 		}
-		if (evicted)
-			full.hit();
+		{
+			std::lock_guard<std::mutex> lock(mutex);
+			open++;
+			peers[c->group]++;
+			c->number = ++numbers;
+		}
 		httplib::detail::get_local_ip_and_port(fd, c->local,
 							c->localPort);
 		httplib::detail::set_nonblocking(fd, true);
@@ -406,6 +464,43 @@ class TlsServer::Front final : public httplib::TaskQueue
 	}
 
   private:
+	using Held = std::list<std::unique_ptr<Connection>>;
+
+	/* Takes out the connection that makes room, if any; the mutex is
+	 * held. One that has proved nothing: it waits without a client
+	 * certificate, for the peer, or for a worker to go on with its
+	 * handshake. Of the peer group, or else of the group with the most
+	 * connections, so that a peer with one is the last to lose it; there
+	 * the oldest */
+	std::unique_ptr<Connection> evict(const std::string &group)
+	{
+		Held *from = nullptr;
+		Held::iterator best;
+		size_t most = 0;
+		for (Held *held : { &waiting, &ready }) {
+			for (auto it = held->begin(); it != held->end(); ++it) {
+				const Connection &c = **it;
+				if (c.certificate ||
+				    (held == &ready &&
+				     c.state != Connection::handshake) ||
+				    (!group.empty() && c.group != group))
+					continue;
+				size_t n = peers[c.group];
+				if (from && (n < most || (n == most &&
+					    c.number > (*best)->number)))
+					continue;
+				from = held;
+				best = it;
+				most = n;
+			}
+		}
+		if (!from)
+			return nullptr;
+		std::unique_ptr<Connection> c = std::move(*best);
+		from->erase(best);
+		return c;
+	}
+
 	static void signal(int fd)
 	{
 		/* a full pipe is signalled already */
@@ -423,52 +518,13 @@ class TlsServer::Front final : public httplib::TaskQueue
 			}
 			httplib::tls::free_session(c->ssl);
 		}
-		{
-			/* before the close: admit() shuts down the fd of a
-			 * listed connection under this lock. One that was
-			 * evicted is released already */
-			std::lock_guard<std::mutex> lock(mutex);
-			if (!c->evictable || evictable.erase(c->number))
-				release(c->peer);
-		}
 		httplib::detail::shutdown_socket(c->fd);
 		httplib::detail::close_socket(c->fd);
-	}
-
-	/* one connection less; the mutex is held */
-	void release(const std::string &peer)
-	{
+		std::lock_guard<std::mutex> lock(mutex);
 		open--;
-		auto it = peers.find(peer);
+		auto it = peers.find(c->group);
 		if (it != peers.end() && !--it->second)
 			peers.erase(it);
-	}
-
-	/* takes a connection off the list of the evictable ones; false if
-	 * it was evicted */
-	bool claim(Connection &c)
-	{
-		std::lock_guard<std::mutex> lock(mutex);
-		if (!c.evictable)
-			return true;
-		if (!evictable.erase(c.number))
-			return false;
-		c.evictable = false;
-		return true;
-	}
-
-	/* lists a claimed connection again */
-	void offer(Connection &c)
-	{
-		std::lock_guard<std::mutex> lock(mutex);
-		evictable[c.number] = { c.fd, c.peer };
-		c.evictable = true;
-	}
-
-	/* a client certificate that passed the verification */
-	static bool hasCertificate(const Connection &c)
-	{
-		return SSL_get0_peer_certificate(c.ssl) != nullptr;
 	}
 
 	/* hands a connection that waits for its peer to the gate */
@@ -477,7 +533,7 @@ class TlsServer::Front final : public httplib::TaskQueue
 		{
 			std::lock_guard<std::mutex> lock(mutex);
 			if (!stopping) {
-				inbox.push_back(std::move(c));
+				waiting.push_back(std::move(c));
 				signal(wakePipe[1]);
 				return;
 			}
@@ -485,29 +541,39 @@ class TlsServer::Front final : public httplib::TaskQueue
 		drop(std::move(c));
 	}
 
+	/* puts a connection behind those that wait for a worker; the mutex
+	 * is held */
+	void queueLocked(std::unique_ptr<Connection> c)
+	{
+		c->queued = Clock::now();
+		ready.push_back(std::move(c));
+		cv.notify_one();
+	}
+
 	/* the gate thread */
 	void loop()
 	{
-		std::vector<std::unique_ptr<Connection>> waiting;
 		std::vector<pollfd> fds;
+		std::vector<unsigned long long> polled;
+		std::unordered_set<unsigned long long> signalled;
 		for (;;) {
-			{
-				std::lock_guard<std::mutex> lock(mutex);
-				if (stopping)
-					break;
-				for (auto &c : inbox)
-					waiting.push_back(std::move(c));
-				inbox.clear();
-			}
 			full.flush(false);
 			peerFull.flush(false);
 
 			Clock::time_point now = Clock::now();
 			Clock::time_point next = now + std::chrono::seconds(1);
 			fds.assign(1, pollfd{ wakePipe[0], POLLIN, 0 });
-			for (const auto &c : waiting) {
-				fds.push_back(pollfd{ c->fd, c->events, 0 });
-				next = std::min(next, c->deadline);
+			polled.clear();
+			{
+				std::lock_guard<std::mutex> lock(mutex);
+				if (stopping)
+					break;
+				for (const auto &c : waiting) {
+					fds.push_back(pollfd{ c->fd,
+							c->events, 0 });
+					polled.push_back(c->number);
+					next = std::min(next, c->deadline);
+				}
 			}
 			auto ms = std::chrono::duration_cast<
 				std::chrono::milliseconds>(next - now).count();
@@ -525,30 +591,61 @@ class TlsServer::Front final : public httplib::TaskQueue
 				while (::read(wakePipe[0], buf, sizeof buf) > 0)
 					;
 			}
+			/* by number, not by fd: admit() may have closed one
+			 * meanwhile and the fd may be another one's */
+			signalled.clear();
+			for (size_t i = 0; i < polled.size(); i++)
+				if (fds[i + 1].revents)
+					signalled.insert(polled[i]);
 
 			now = Clock::now();
-			size_t kept = 0;
-			for (size_t i = 0; i < waiting.size(); i++) {
-				std::unique_ptr<Connection> &c = waiting[i];
-				/* the deadline first: bytes do not extend it */
-				if (now >= c->deadline)
-					drop(std::move(c));
-				else if (fds[i + 1].revents)
-					dispatch(std::move(c));
-				else if (kept++ != i)
-					waiting[kept - 1] = std::move(c);
+			Held expired;
+			{
+				std::lock_guard<std::mutex> lock(mutex);
+				for (auto it = waiting.begin();
+						it != waiting.end();) {
+					auto c = it++;
+					/* the deadline first: bytes do not
+					 * extend it */
+					if (now >= (*c)->deadline) {
+						expired.splice(expired.end(),
+								waiting, c);
+					} else if (signalled.count(
+							(*c)->number)) {
+						queueLocked(std::move(*c));
+						waiting.erase(c);
+					}
+				}
 			}
-			waiting.resize(kept);
+			for (auto &c : expired)
+				drop(std::move(c));
 		}
-		for (auto &c : waiting)
-			drop(std::move(c));
-		std::vector<std::unique_ptr<Connection>> left;
-		{
-			std::lock_guard<std::mutex> lock(mutex);
-			left.swap(inbox);
+	}
+
+	/* a worker thread */
+	void work()
+	{
+		for (;;) {
+			std::unique_ptr<Connection> c;
+			{
+				std::unique_lock<std::mutex> lock(mutex);
+				cv.wait(lock, [this]() {
+					return stopping || !ready.empty();
+				});
+				if (stopping)
+					return;
+				c = std::move(ready.front());
+				ready.pop_front();
+			}
+			/* the wait for a worker is the server's time, not the
+			 * peer's. Limited: a peer that sends a byte at a time
+			 * is queued for each one */
+			Clock::duration wait = std::min(c->credit,
+					Clock::now() - c->queued);
+			c->deadline += wait;
+			c->credit -= wait;
+			run(std::move(c));
 		}
-		for (auto &c : left)
-			drop(std::move(c));
 	}
 
 	/* a new deadline; a full queue ahead, each entry a read_timeout_s
@@ -559,38 +656,9 @@ class TlsServer::Front final : public httplib::TaskQueue
 		c.credit = maxCredit;
 	}
 
-	void dispatch(std::unique_ptr<Connection> c)
-	{
-		/* a std::function is copied, so not a unique_ptr; the pool
-		 * runs every job, also at its shutdown */
-		Connection *p = c.release();
-		Clock::time_point queued = Clock::now();
-		if (!pool.enqueue([this, p, queued]() {
-			    /* the wait for a worker is the server's time,
-			     * not the peer's. Limited: a peer that sends a
-			     * byte at a time is queued for each one */
-			    Clock::duration wait = std::min(p->credit,
-					    Clock::now() - queued);
-			    p->deadline += wait;
-			    p->credit -= wait;
-			    run(std::unique_ptr<Connection>(p));
-		    }))
-			drop(std::unique_ptr<Connection>(p));
-	}
-
-	bool isStopping()
-	{
-		std::lock_guard<std::mutex> lock(mutex);
-		return stopping;
-	}
-
 	/* on a worker: bytes have arrived (or room to send) */
 	void run(std::unique_ptr<Connection> c)
 	{
-		if (isStopping()) {
-			drop(std::move(c));
-			return;
-		}
 		ERR_clear_error();
 		if (c->state == Connection::handshake) {
 			int r = SSL_accept(c->ssl);
@@ -608,10 +676,8 @@ class TlsServer::Front final : public httplib::TaskQueue
 			}
 			/* without a certificate it stays evictable while it
 			 * waits */
-			if (hasCertificate(*c) && !claim(*c)) {
-				drop(std::move(c));
-				return;
-			}
+			c->certificate =
+				SSL_get0_peer_certificate(c->ssl) != nullptr;
 			c->state = Connection::idle;
 			c->events = POLLIN;
 			expire(*c, readTimeout);
@@ -628,7 +694,7 @@ class TlsServer::Front final : public httplib::TaskQueue
 		serve(std::move(c));
 	}
 
-	enum Collected { ready, incomplete, gone };
+	enum Collected { complete, incomplete, gone };
 
 	/* Reads what has arrived, without waiting: a request goes to the
 	 * parser only with its whole header, so a peer that stops or drips
@@ -644,7 +710,7 @@ class TlsServer::Front final : public httplib::TaskQueue
 			/* only what is new, so dripped bytes cost little */
 			if (c.buffer.find("\r\n\r\n", c.scanned) !=
 					std::string::npos)
-				return ready;
+				return complete;
 			c.scanned = c.buffer.size() < 3 ? 0 :
 					c.buffer.size() - 3;
 			if (c.buffer.size() > headerCap)
@@ -666,49 +732,52 @@ class TlsServer::Front final : public httplib::TaskQueue
 		}
 	}
 
-	/* on a worker, in the state request */
+	/* on a worker, in the state request: one request */
 	void serve(std::unique_ptr<Connection> c)
 	{
-		Stream strm(*c, stopPipe[0], writeTimeout);
+		Collected got = collect(*c);
+		if (got == incomplete) {
+			park(std::move(c));
+			return;
+		}
+		if (got == gone) {
+			drop(std::move(c));
+			return;
+		}
+		Stream strm(*c, stopPipe[0], stopping, writeTimeout);
+		strm.begin(c->deadline);
 		const size_t max = server.keep_alive_max_count_;
-		for (;;) {
-			Collected got = collect(*c);
-			if (got == incomplete) {
-				if (!hasCertificate(*c) && !c->evictable)
-					offer(*c);
-				park(std::move(c));
-				return;
-			}
-			/* not evicted while the request is handled */
-			if (got == gone || !claim(*c))
-				break;
-			strm.begin(c->deadline);
-			bool last = max && c->served + 1 >= max;
-			bool closed = false;
-			bool ok = server.serve_guarded([&]() {
-				return server.process_request(strm, c->peer,
-					c->peerPort, c->local, c->localPort,
-					last, closed,
-					[&](httplib::Request &req) {
-						req.ssl = c->ssl;
-					});
-			});
-			c->served++;
-			if (!ok || closed || last || isStopping())
-				break;
-			expire(*c, readTimeout);
-			/* a pipelined request is read already */
-			if (!c->hasBuffered() && !SSL_has_pending(c->ssl)) {
-				c->state = Connection::idle;
-				c->events = POLLIN;
-				expire(*c, idleTimeout);
-				if (!hasCertificate(*c))
-					offer(*c);
-				park(std::move(c));
+		bool last = max && c->served + 1 >= max;
+		bool closed = false;
+		bool ok = server.serve_guarded([&]() {
+			return server.process_request(strm, c->peer,
+				c->peerPort, c->local, c->localPort, last,
+				closed, [&](httplib::Request &req) {
+					req.ssl = c->ssl;
+				});
+		});
+		c->served++;
+		if (!ok || closed || last || stopping) {
+			drop(std::move(c));
+			return;
+		}
+		/* a pipelined request is read already */
+		bool more = c->hasBuffered() || SSL_has_pending(c->ssl);
+		if (!more) {
+			c->state = Connection::idle;
+			c->events = POLLIN;
+		}
+		expire(*c, more ? readTimeout : idleTimeout);
+		{
+			std::lock_guard<std::mutex> lock(mutex);
+			c->number = ++numbers;
+			if (more && !stopping) {
+				/* behind those that wait */
+				queueLocked(std::move(c));
 				return;
 			}
 		}
-		drop(std::move(c));
+		park(std::move(c));
 	}
 
 	TlsServer &server;
@@ -723,25 +792,21 @@ class TlsServer::Front final : public httplib::TaskQueue
 	int wakePipe[2]{ -1, -1 };
 	int stopPipe[2]{ -1, -1 };
 
-	/* guards what follows */
+	/* guards what follows; stopping is also read without it */
 	std::mutex mutex{};
-	bool stopping{};
-	std::vector<std::unique_ptr<Connection>> inbox{};
+	std::condition_variable cv{};
+	std::atomic<bool> stopping{};
+	/* the connections no worker has: at the gate, and waiting for a
+	 * worker, first come first served */
+	Held waiting{};
+	Held ready{};
+	/* by peerGroup(), and all of them */
 	std::map<std::string, size_t> peers{};
 	size_t open{};
-	unsigned long long accepted{};
-	/* the connections an eviction may close, oldest first: in their
-	 * handshake, or waiting without a client certificate */
-	struct Pending
-	{
-		int fd;
-		std::string peer;
-	};
-	std::map<unsigned long long, Pending> evictable{};
+	unsigned long long numbers{};
 
-	/* bounded by the admitted connections, one job each */
-	httplib::ThreadPool pool;
 	std::thread gate{};
+	std::vector<std::thread> workers{};
 };
 
 TlsServer::TlsServer(const Limits &limits,

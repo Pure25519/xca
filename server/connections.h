@@ -10,11 +10,14 @@
  *   accept thread  admits the connection or closes it: at most
  *                  worker_threads + accept_queue_max open connections
  *                  (accept_queue_full), at most connections_per_peer_max
- *                  of one peer address (peer_connections_full). When all
- *                  are open, the oldest one that is still in its
- *                  handshake, or waits without a client certificate
- *                  (auth.api_keys), is closed for the new one; if there
- *                  is none, the new one is refused
+ *                  of one peer (peer_connections_full), where a peer is an
+ *                  IPv4 address or an IPv6 /64. At a limit a connection
+ *                  that has proved nothing is closed for the new one: one
+ *                  that waits without a client certificate, for its peer
+ *                  or to go on with its handshake; of the same peer at its
+ *                  limit, else of the peer with the most connections, there
+ *                  the oldest. If there is none, the new one is refused.
+ *                  A connection counts until its descriptor is closed
  *   gate thread    polls every connection that waits for the peer: for the
  *                  handshake, for a request, between two requests
  *   workers        worker_threads of them; a connection gets one when
@@ -25,7 +28,10 @@
  *                  request line or the headers, holds no worker. A worker
  *                  waits only for the body of an authenticated request (a
  *                  refused one is answered without it, the role check comes
- *                  after it), and for the peer to take the response.
+ *                  after it), and for the peer to take the response. After
+ *                  each request the connection goes behind those that wait.
+ *                  A refused handshake also waits for the DB worker, which
+ *                  writes its auth.denied entry
  *
  * Deadlines, each over all the bytes, however they are spread:
  *   TLS handshake                     limits.read_timeout_s
@@ -34,7 +40,8 @@
  *   one response                      limits.write_timeout_s
  *   idle between two requests         the keep-alive timeout of the library
  * The time a connection waits for a worker is added to its deadline, up to
- * read_timeout_s for each full round of the queue ahead of it.
+ * read_timeout_s for each full round of the queue ahead of it; so is the
+ * time the server takes itself between two reads (auth.login).
  *
  * A stop closes every waiting connection at once and ends a read in
  * progress; a request that is being handled gets its response.
@@ -49,9 +56,15 @@
 
 #include <httplib.h>
 
+#include <QString>
+
 namespace xcaserver {
 
 class Limits;
+
+/* Raises the soft limit of file descriptors to what the connections of
+ * limits need; false with the reason if the hard limit does not allow it */
+bool reserveDescriptors(const Limits &limits, QString *why);
 
 class TlsServer : public httplib::Server
 {

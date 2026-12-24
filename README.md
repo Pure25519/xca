@@ -60,7 +60,8 @@ To build XCA you need:
    on Linux and macOS (`-DXCA_BUILD_SERVER=ON`). A build of the GUI and the
    command line only, or a distribution package without the server, sets
    `-DXCA_BUILD_SERVER=OFF`. On Windows the server is not set up and the
-   option is OFF.
+   option is OFF. The test of slow and
+   silent clients (`test_server_slow`) runs on Linux only.
 
 ### Apple macos
 

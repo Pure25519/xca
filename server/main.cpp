@@ -261,6 +261,10 @@ int run(const QStringList &args)
 	} catch (ConfigError &e) {
 		return configError(e);
 	}
+	/* also for --check-config: the start would fail */
+	if (!reserveDescriptors(config.limits, &error))
+		return configError(ConfigError("/limits/accept_queue_max",
+					error));
 	if (check)
 		return exitOk;
 	return serve(config, operations);

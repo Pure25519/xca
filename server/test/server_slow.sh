@@ -4,8 +4,9 @@
 #   - the TLS handshake and a request (line, headers, body) have a total
 #     deadline (limits.read_timeout_s), however the bytes are spread
 #   - limits.connections_per_peer_max and the sum of worker_threads and
-#     accept_queue_max bound the open connections; the refusals are logged
-#     at most once a second
+#     accept_queue_max bound the open connections and their descriptors;
+#     at a limit a silent one makes room; logged at most once a second
+#   - the descriptor limit fits the connections, or the config is refused
 #   - a stop closes the waiting connections at once, server.stop is written
 #   - keep-alive and pipelined requests are served
 # The checks are in slow_clients.py; this script sets up the PKI, the
@@ -74,10 +75,22 @@ config 64 > "$WORK/default.json" || die "xs_config failed"
 # a read timeout far longer than a stop takes, so that the stop check does
 # not depend on the speed of the host
 config 14 limits/connections_per_peer_max 6 limits/read_timeout_s 60 \
-    > "$WORK/stop.json" || die "xs_config failed"
+    limits/payload_max_bytes 3000000 > "$WORK/stop.json" || die "xs_config failed"
 # one worker, for the limit of the credit for waits in its queue
 config 5 limits/worker_threads 1 limits/read_timeout_s 2 \
     > "$WORK/credit.json" || die "xs_config failed"
+# behind a proxy, and for bodies that come late
+config 14 limits/connections_per_peer_max 16 > "$WORK/proxy.json" ||
+    die "xs_config failed"
+config 14 limits/write_timeout_s 1 > "$WORK/late.json" || die "xs_config failed"
+# 1026 connections do not fit 256 descriptors; a soft limit is raised
+config 1024 > "$WORK/big.json" || die "xs_config failed"
+(ulimit -n 256 && "$SERVER" --config "$WORK/big.json" --check-config) \
+    2> "$WORK/big.err"
+[ $? -eq 2 ] && grep -q '"invalid_config".*/limits/accept_queue_max.*file descriptors' "$WORK/big.err" ||
+    die "a hard descriptor limit of 256 is not refused: $(cat "$WORK/big.err")"
+(ulimit -S -n 256 && "$SERVER" --config "$WORK/big.json" --check-config) ||
+    die "a soft descriptor limit of 256 is not raised"
 # with API keys a handshake needs no certificate
 export SLOW_API_KEY
 SLOW_API_KEY=$("$OPENSSL" rand -hex 32) || die "openssl rand failed"
@@ -88,9 +101,12 @@ config 14 limits/connections_per_peer_max 6 auth/api_keys true \
 "$PYTHON" "$SERVER_TEST_DIR/slow_clients.py" "$SERVER" "$WORK/xca-server.json" \
     "$PORT" "$P" "$WORK/server.err" "$WORK/default.json" \
     "$WORK/apikeys.json" "$WORK/stop.json" \
-    "$WORK/credit.json" || exit 1
+    "$WORK/credit.json" "$WORK/proxy.json" "$WORK/late.json" "$DB" || exit 1
 "$SQL_EXEC" "$DB" -c "SELECT action FROM audit_log WHERE action LIKE 'server.%' ORDER BY seq" \
     > "$WORK/server-entries.txt" 2>&1
-[ "$(tr '\n' ' ' < "$WORK/server-entries.txt")" = "server.start server.stop server.start server.stop server.start server.stop server.start server.stop server.start server.stop " ] ||
+# one pair per server the checks start
+expected=""
+for _ in 1 2 3 4 5 6 7 8 9; do expected="${expected}server.start server.stop "; done
+[ "$(tr '\n' ' ' < "$WORK/server-entries.txt")" = "$expected" ] ||
     die "audit entries of the server: $(cat "$WORK/server-entries.txt")"
 echo "ok: slow clients" >&2
