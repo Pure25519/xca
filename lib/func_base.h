@@ -100,11 +100,12 @@ QString toHexBlock(const QByteArray &ba);
  * variable (BTD-369). False for a character no escape can express. */
 bool confEscape(const QString &value, QString *escaped);
 
-/* Refuses with serviceError("invalid_extension") configuration text that
- * OpenSSL would not just read: a variable ($ENV::NAME and all others),
- * .include, .pragma and control characters (BTD-369). Every text given to
- * NCONF_load_bio() passes here first. */
-void checkConfText(const QString &text);
+/* The bytes of configuration text for NCONF_load_bio(), the only thing a
+ * caller may load: CRLF is made LF, and serviceError("invalid_extension")
+ * refuses a variable ($ENV::NAME and all others), .include, .pragma,
+ * control characters and, with latin1, a character Latin-1 does not have
+ * (BTD-369). Without latin1 the local 8 bit encoding is used. */
+QByteArray confBytes(const QString &text, bool latin1);
 
 /* from version.cpp */
 const char *version_str(bool html);

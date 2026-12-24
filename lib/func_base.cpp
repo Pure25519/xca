@@ -443,38 +443,53 @@ static void checkConfLine(const QString &line, int number)
 	}
 }
 
-void checkConfText(const QString &text)
+QByteArray confBytes(const QString &text, bool latin1)
 {
-	for (int i = 0; i < text.size(); i++) {
-		const ushort c = text.at(i).unicode();
-		/* a NUL ends a line early, a lone CR may end one */
-		if (c >= 0x20 || c == '\t' || c == '\n' ||
-		    (c == '\r' && i + 1 < text.size() && text.at(i + 1) == '\n'))
-			continue;
-		throw serviceError("invalid_extension", QObject::tr(
-			"The advanced extensions contain the control "
-			"character 0x%1").arg(c, 2, 16, QChar('0')));
+	for (const QChar &c : text) {
+		if (latin1 && c.unicode() > 0xff)
+			throw serviceError("invalid_extension", QObject::tr(
+				"The advanced extensions contain the character "
+				"U+%1, which is not in Latin-1")
+				.arg(c.unicode(), 4, 16, QChar('0')));
 	}
+	QByteArray bytes = latin1 ? text.toLatin1() : text.toLocal8Bit();
+	/* OpenSSL reads lines in chunks: a CR LF that a chunk splits ends
+	 * the line differently. With LF only, what is checked here is what
+	 * is parsed. */
+	bytes.replace("\r\n", "\n");
+	for (const char b : bytes) {
+		const unsigned char c = b;
+		/* a NUL ends a line early, a lone CR may end one */
+		if (c < 0x20 && c != '\t' && c != '\n')
+			throw serviceError("invalid_extension", QObject::tr(
+				"The advanced extensions contain the control "
+				"character 0x%1").arg(c, 2, 16, QChar('0')));
+	}
+	QList<QByteArray> physical = bytes.split('\n');
+	/* OpenSSL drops a UTF-8 byte order mark before the first line */
+	if (physical.first().startsWith("\xef\xbb\xbf"))
+		physical.first().remove(0, 3);
 	QString line;
 	int number = 0;
-	QStringList physical = text.split('\n');
-	/* OpenSSL drops a UTF-8 byte order mark before the first line */
-	if (physical.first().startsWith(QString::fromLatin1("\xef\xbb\xbf")))
-		physical.first().remove(0, 3);
-	for (QString p : physical) {
+	for (const QByteArray &p : physical) {
 		number++;
-		if (p.endsWith('\r'))
-			p.chop(1);
-		line += p;
+		const bool continuation = !line.isEmpty();
+		line += QString::fromLatin1(p);
 		const int n = line.size();
 		/* a single backslash at the end joins the next line */
-		if (n && line.at(n - 1) == '\\' &&
-		    (n == 1 || line.at(n - 2) != '\\')) {
+		const bool joins = n && line.at(n - 1) == '\\' &&
+				(n == 1 || line.at(n - 2) != '\\');
+		if (joins)
 			line.chop(1);
+		/* a continued line is also checked on its own: nothing
+		 * hides behind a comment that ends in a backslash */
+		if (continuation)
+			checkConfLine(QString::fromLatin1(p), number);
+		if (joins)
 			continue;
-		}
 		checkConfLine(line, number);
 		line.clear();
 	}
 	checkConfLine(line, number);
+	return bytes;
 }

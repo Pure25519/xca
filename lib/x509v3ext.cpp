@@ -93,10 +93,9 @@ static X509_EXTENSION *createExtBySection(int nid, bool critical,
 		confText += QString("%1.%2=%3\n").arg(type).arg(idx++).arg(value);
 	}
 
-	checkConfText(confText);
+	const QByteArray confBa = confBytes(confText, false);
 	CONF *conf = NCONF_new(NULL);
 	long err_line = 0;
-	QByteArray confBa = confText.toLocal8Bit();
 	if (NCONF_load_bio(conf, BioByteArray(confBa).ro(), &err_line) != 1) {
 		NCONF_free(conf);
 		return nullptr;

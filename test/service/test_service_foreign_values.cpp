@@ -102,6 +102,10 @@ class test_service_foreign_values : public ServiceTestCase
 	void configRefused();
 	void configAccepted_data();
 	void configAccepted();
+	void hiddenLine_data();
+	void hiddenLine();
+	void requestCa_data();
+	void requestCa();
 	void caOnlyWhenAsked_data();
 	void caOnlyWhenAsked();
 	void planned();
@@ -345,6 +349,7 @@ void test_service_foreign_values::configRefused_data()
 		QString::fromLatin1("\xef\xbb\xbf.include /etc/hostname");
 	QTest::newRow("pragma") << ".pragma dollarid:true";
 	QTest::newRow("lone CR") << "nsComment=a\r.include /etc/hostname";
+	QTest::newRow("not Latin-1") << QString("nsComment=a") + QChar(0x20ac);
 }
 
 void test_service_foreign_values::configRefused()
@@ -387,6 +392,84 @@ void test_service_foreign_values::configAccepted()
 	QVERIFY(s);
 	QCOMPARE(asn1ToQString(s), value);
 	ASN1_IA5STRING_free(s);
+}
+
+/* OpenSSL reads lines in chunks of 510 bytes. A comment line of about
+ * that length, ending in a backslash and CR LF, ended the line for
+ * OpenSSL where the check joined the next one: that line was parsed
+ * unchecked */
+void test_service_foreign_values::hiddenLine_data()
+{
+	QTest::addColumn<QString>("text");
+	for (const char *eol : { "\r\n", "\n" }) {
+		for (int len = 500; len <= 520; len++) {
+			const QString first = "#" + QString(len - 2 -
+				(int)qstrlen(eol), 'x') + "\\" + eol;
+			const char *kind = eol[0] == '\r' ? "CRLF" : "LF";
+			QTest::addRow("%s %d variable", kind, len) <<
+				first + "nsComment=$ENV::BXC_369_PROBE";
+			QTest::addRow("%s %d include", kind, len) <<
+				first + ".include /etc/hostname";
+		}
+	}
+}
+
+void test_service_foreign_values::hiddenLine()
+{
+	QFETCH(QString, text);
+	qputenv("BXC_369_PROBE", envValue);
+	ExtensionSpec e;
+	e.advanced = text;
+	X509V3_CTX v3{};
+	X509V3_set_ctx(&v3, nullptr, nullptr, nullptr, nullptr, 0);
+	expectInvalid([&] { e.advancedExts(&v3); });
+}
+
+void test_service_foreign_values::requestCa_data()
+{
+	QTest::addColumn<int>("basic");
+	QTest::addColumn<QString>("code");
+	QTest::newRow("CA") << (int)ExtensionSpec::bc_ca << QString();
+	QTest::newRow("not a CA") << (int)ExtensionSpec::bc_not_ca <<
+		"csr_keycertsign_not_ca";
+}
+
+/* A sub-CA request with cA=TRUE, its extensions taken over */
+void test_service_foreign_values::requestCa()
+{
+	QFETCH(int, basic);
+	QFETCH(QString, code);
+	BASIC_CONSTRAINTS *bc = BASIC_CONSTRAINTS_new();
+	bc->ca = 1;
+	pki_x509super *src = foreign(true, NID_basic_constraints, bc);
+	BASIC_CONSTRAINTS_free(bc);
+
+	pki_x509 *ca = root();
+	QVERIFY(ca);
+	IssuanceSpec spec = baseSpec("sub CA", nullptr);
+	spec.request = dynamic_cast<pki_x509req *>(src);
+	spec.signer = ca;
+	spec.copyRequestExtensions = true;
+	spec.extensions.basicCA = (ExtensionSpec::basicConstraints)basic;
+	spec.extensions.keyUsage << "keyCertSign" << "cRLSign";
+
+	QString got;
+	pki_x509 *cert = nullptr;
+	try {
+		cert = Database.model<db_x509>()->newCert(ctx, spec);
+	} catch (serviceError &err) {
+		got = err.code;
+	}
+	delete src;
+	QCOMPARE(got, code);
+	if (!code.isEmpty())
+		return;
+	QVERIFY(cert);
+	const X509 *x = cert->getCert();
+	int first = X509_get_ext_by_NID(x, NID_basic_constraints, -1);
+	QVERIFY(first >= 0);
+	QCOMPARE(X509_get_ext_by_NID(x, NID_basic_constraints, first), -1);
+	QVERIFY(X509_get_extension_flags(const_cast<X509 *>(x)) & EXFLAG_CA);
 }
 
 void test_service_foreign_values::caOnlyWhenAsked_data()
