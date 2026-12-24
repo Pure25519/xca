@@ -70,6 +70,8 @@ const char rolesJson[] = R\"xcaroles(@server_roles_json@)xcaroles\";
   # (BTD-319). cpp-httplib keeps up to 100 lines of a request before that
   # check: 16 KiB bounds that at 1.6 MiB per connection. For the whole
   # target, as every translation unit must see the same httplib.h.
+  # The library uses the same limit for a trailer line, a header line of a
+  # multipart body and the bytes around a chunk.
   target_compile_definitions(xca-server PRIVATE
 	CPPHTTPLIB_HEADER_MAX_LENGTH=16384)
   # GCC 14 with -fsanitize=address (dev.py asan) reports a false

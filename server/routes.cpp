@@ -67,8 +67,11 @@ QString statusCode(int status)
 	case 408: return "request_timeout";
 	case 413: return "payload_too_large";
 	case 414: return "uri_too_long";
+	case 415: return "unsupported_media_type";
+	case 416: return "range_not_satisfiable";
 	case 431: return "header_too_large";
 	case 500: return "internal_error";
+	case 501: return "not_implemented";
 	case 503: return "service_unavailable";
 	}
 	return QString("http_%1").arg(status);
@@ -413,7 +416,11 @@ void installRoutes(httplib::Server &srv, DbWorker &worker,
 	srv.set_pre_routing_handler([ctx, limits](const httplib::Request &req,
 					httplib::Response &res) {
 		current = Current();
-		/* the request line and the header lines, as sent */
+		/* the request line and the header lines as the parser gives
+		 * them: without the blanks around a value. The parser itself
+		 * answers 400 to more than 100 header lines and to a line
+		 * over CPPHTTPLIB_HEADER_MAX_LENGTH, with the same error as a
+		 * malformed header (documented deviations, BTD-319) */
 		qint64 size = qint64(req.method.size() + req.target.size() +
 				req.version.size() + 4);
 		for (const auto &h : req.headers)
@@ -482,8 +489,8 @@ void installRoutes(httplib::Server &srv, DbWorker &worker,
 	 * HTTP method registry lets the pre-routing handler answer them like
 	 * any undeclared method: 405 with the Allow header of the path (or
 	 * 401, 404 first). A token in no registry stays 400 (documented
-	 * deviation). The handler is only reached if the pre-routing handler
-	 * let a request through, which it does not for these methods. */
+	 * deviation). The handler itself is never reached: the pre-routing
+	 * handler lets no request of these methods through. */
 	for (const char *m : { "ACL", "BASELINE-CONTROL", "BIND", "CHECKIN",
 			"CHECKOUT", "COPY", "LABEL", "LINK", "LOCK", "MERGE",
 			"MKACTIVITY", "MKCALENDAR", "MKCOL", "MKREDIRECTREF",
@@ -491,12 +498,10 @@ void installRoutes(httplib::Server &srv, DbWorker &worker,
 			"PROPPATCH", "QUERY", "REBIND", "REPORT", "SEARCH",
 			"UNBIND", "UNCHECKOUT", "UNLINK", "UNLOCK", "UPDATE",
 			"UPDATEREDIRECTREF", "VERSION-CONTROL" }) {
-		srv.CustomRoute(m, ".*", [](const httplib::Request &req,
+		srv.CustomRoute(m, ".*", [](const httplib::Request &,
 					httplib::Response &res) {
-			problem(res, 405, "method_not_allowed", QObject::tr(
-				"%1 is not allowed on '%2'").arg(
-				QString::fromStdString(req.method),
-				QString::fromStdString(req.path)));
+			problem(res, 500, "internal_error",
+				QObject::tr("Internal error"));
 		});
 	}
 
