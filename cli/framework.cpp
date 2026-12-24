@@ -12,6 +12,7 @@
 #include <QRegularExpression>
 
 #include "lib/database_model.h"
+#include "lib/issuer_state.h"
 #include "lib/db_temp.h"
 #include "lib/json_report.h"
 #include "lib/pki_key.h"
@@ -287,6 +288,13 @@ QString ResultCollector::bootstrapText(const QJsonObject &b)
 /* --plan (BTD-41 review of xca#54): the handlers check and sign nothing;
  * the transaction only guards against a write. One audit entry cli.plan
  * records the run, success or failure, after the rollback. */
+QString incompleteText()
+{
+	return QObject::tr("CA certificates with the same name and key do "
+		"not hold the same revocations; the next command that writes "
+		"completes them");
+}
+
 static void runPlan(CommandContext &ctx,
 		const QList<std::function<void(CommandContext &)> > &steps)
 {
@@ -315,6 +323,9 @@ static void runPlan(CommandContext &ctx,
 		 * writing process and on a read-only database (BTD-274) */
 		ReadTransaction;
 		TransThrow();
+		if (IssuerState::incomplete())
+			ctx.result->warning("revocations_incomplete",
+				incompleteText());
 		for (const auto &step : steps)
 			step(ctx);
 		TransRollback();
@@ -410,6 +421,20 @@ static void rolledBack(CommandContext &ctx, AuditFailureCapture &capture,
 			QString(), params, code);
 }
 
+static void healIssuers(CommandContext &ctx)
+{
+	if (database_model::read_only ||
+	    !ServiceContext::processPasswordVerified)
+		return;
+	QStringList restored = IssuerState::heal(ctx.svc);
+	if (restored.isEmpty() || !ctx.result)
+		return;
+	ctx.result->warning("revocations_restored",
+			IssuerState::restoredText(restored));
+	ctx.result->set("restored_revocations",
+			QJsonArray::fromStringList(restored));
+}
+
 void runInTransaction(CommandContext &ctx,
 		const QList<std::function<void(CommandContext &)> > &steps)
 {
@@ -424,6 +449,9 @@ void runInTransaction(CommandContext &ctx,
 	try {
 		Transaction;
 		TransThrow();
+		/* the first opening that may write repairs, before the
+		 * command reads what it works on (BTD-342) */
+		healIssuers(ctx);
 		for (const auto &step : steps)
 			step(ctx);
 		if (!TransCommit())

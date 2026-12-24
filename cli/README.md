@@ -66,11 +66,11 @@ Members of part 2 (BTD-42), present only when a command sets them:
 | Member | Set by | Content |
 |---|---|---|
 | `files` | every command with `--out`, `export` | one entry per file: `path`, `kind` (key, csr, crt, crl, der, chain, p12, public_key, pem_bundle, manifest), `secret`, `written`, `size` and `sha256` (not with `--plan`), `object_type`/`object_id`/`object_name` of the object in it; `export` adds `format`, `encrypted`, `pkcs12_algorithm` (p12) and `ml_dsa_encoding` (ML-DSA key) |
-| `crls` | init, revoke, crl, sign (re-issue), export trustlist | one entry per CRL: `ca_id`, `ca_name`, `crl_id`, `crl_name`, `crl_number`, `revoked_count`, `this_update`, `next_update`, `reissue_fraction`, `reissue_at`, `remaining_seconds`, `remaining_validity` (ISO 8601), `reissue_due`, `expired`, `der_size`, `size_budget`, `within_budget`, `trigger` (init, revoke, command, reissue_due, missing); trustlist also `role` (trusted, issuer) and `reissued`. With `--plan` a CRL to be issued has `crl_id` null and only the times and settings |
+| `crls` | init, revoke, crl, sign (re-issue), export trustlist | one entry per CRL: `ca_id`, `ca_name`, `crl_id`, `crl_name`, `crl_number`, `revoked_count`, `this_update`, `next_update`, `reissue_fraction`, `reissue_at`, `remaining_seconds`, `remaining_validity` (ISO 8601), `reissue_due`, `expired`, `der_size`, `size_budget`, `within_budget`, `trigger` (init, revoke, command, reissue_due, incomplete, missing); trustlist also `role` (trusted, issuer) and `reissued`. With `--plan` a CRL to be issued has `crl_id` null and only the times and settings |
 | `revocation` | revoke | `certificate_id`, `certificate_name`, `serial`, `reason` (RFC 5280 name), `ca_id`, `ca_name`, `revocation_date` (not with `--plan`) |
 | `renewal` | renew (BTD-56) | `predecessor` and `successor` (each `id`, `name`, `serial`; `successor` null with `--plan`), `rekey` |
 | `trust_list` | export trustlist | `target_format`, `size` (DER bytes of the CA certificates, CRLs and leaves), `budget`, `within_budget`, `on_budget_exceeded`, `ca_count`, `leaf_count` |
-| `warnings` | any | `code` and `detail` of what was accepted but must be seen: `budget_exceeded`, `crl_expired`, `crl_reissue_due`, `crl_missing` (trustlist with `--allow-stale-crl`), `cleanup_incomplete` (trustlist), `crl_not_issued` (init of a CA not valid now), `predecessor_key_compromised` (renew --rekey of a certificate revoked for keyCompromise); also printed on stderr |
+| `warnings` | any | `code` and `detail` of what was accepted but must be seen: `budget_exceeded`, `crl_expired`, `crl_reissue_due`, `crl_missing` (trustlist with `--allow-stale-crl`), `cleanup_incomplete` (trustlist), `crl_not_issued` (init of a CA not valid now), `predecessor_key_compromised` (renew --rekey of a certificate revoked for keyCompromise), `revocations_restored` and `revocations_incomplete` (see Revocations of an issuer); also printed on stderr |
 
 `--plan` (writing commands): nothing is generated, signed or stored. The handlers run the checks
 that need no signature — key type, inputs, `IssuanceChecks::preflight()` (spec, issuer chain,
@@ -159,6 +159,20 @@ Design ideas (job validation, staged atomic output with owner-only key files, na
   anyway, for lab and test CRLs; a thisUpdate in the future is never accepted.
 - `export <object>... --format pem|der|pkcs8|p12|chain|trustlist --out <dir>`: see Export.
 - `--out <dir>` on init, request-cert, sign, crl and revoke: see Files.
+
+### Revocations of an issuer (BTD-342)
+
+CA certificates with the same subject name and key are one issuer. All of them hold the same
+revocations and CRL number, and each of their CRLs lists every revocation of the issuer. A CRL
+that lacks one is signed anew (`trigger` `incomplete`); if that is not possible, a trust list
+export fails with `crl_incomplete` unless `--allow-stale-crl` is given.
+
+A database in which these certificates differ (renewed by an older build, or written by another
+program) is completed by the first command that writes: from the other certificates, stored CRLs
+with a valid signature and the audit log. It reports `revocations_restored`; `restored_revocations`
+lists "CA name: serial". Publish new CRLs afterwards. In a database without an audit log a
+released certificateHold may come back. Commands that only read write nothing and warn
+`revocations_incomplete`.
 
 ### CRL lifecycle (rule 7, PLAN.md 14.6)
 

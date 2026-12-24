@@ -114,6 +114,9 @@ const QStringList &AuditParams::allowList()
 		"crl_number", "curve", "db_unlock_verified", "dependents",
 		"der_size", "encrypted", "file", "fingerprint", "format",
 		"hash_algo", "invalidity_date", "issuer", "item_id",
+		/* BTD-342: a mirrored or restored revocation, and the issuer
+		 * of a deleted CA certificate */
+		"issuer_id", "restored_from",
 		/* what secret.export wrote, e.g. openvpn_tls_auth, never
 		 * the secret (BTD-90) */
 		"kind",
@@ -547,14 +550,15 @@ static AuditEntry makeEntry(const ServiceContext &ctx, const AuditEntry &prev,
 	return e;
 }
 
-static void writeEntry(const AuditEntry &e)
-{
-	XSqlQuery q;
+static const char insertStatement[] =
+	"INSERT INTO audit_log (seq, created, actor, channel, "
+	"action, object_type, object_id, params, result, "
+	"error_code, prev_hash, hash) "
+	"VALUES (?,?,?,?,?,?,?,?,?,?,?,?)";
 
-	SQL_PREPARE(q, "INSERT INTO audit_log (seq, created, actor, channel, "
-			"action, object_type, object_id, params, result, "
-			"error_code, prev_hash, hash) "
-			"VALUES (?,?,?,?,?,?,?,?,?,?,?,?)");
+/* q: insertStatement, prepared */
+static void execEntry(XSqlQuery &q, const AuditEntry &e)
+{
 	q.bindValue(0, e.seq);
 	q.bindValue(1, e.time);
 	q.bindValue(2, e.actor);
@@ -569,6 +573,14 @@ static void writeEntry(const AuditEntry &e)
 	q.bindValue(11, QString::fromLatin1(e.hash));
 	q.exec();
 	throwOnError(q);
+}
+
+static void writeEntry(const AuditEntry &e)
+{
+	XSqlQuery q;
+
+	SQL_PREPARE(q, insertStatement);
+	execEntry(q, e);
 }
 
 /* append() without the checkpoint check */
@@ -719,37 +731,39 @@ static void reportSkippedCheckpoint(qint64 seq, const errorEx &err)
 		.arg(code, checkpointRemedy(code), err.getString()));
 }
 
-AuditEntry AuditLog::append(const ServiceContext &ctx,
-		const QString &action, const QString &objectType,
-		const QString &objectId, const AuditParams &params,
-		const QString &result, const QString &errorCode)
+/* The questions confirmed for this operation (BTD-71) and whether the
+ * database password was checked on open (BTD-78). Only for the entries of
+ * append() and AuditBatch: a checkpoint signs exactly the params it
+ * stores. */
+static AuditParams contextParams(const ServiceContext &ctx,
+		const AuditParams &params)
 {
-	if (action == actionCheckpoint || action == actionKeyCreate)
-		throw errorEx(QString("Audit action '%1' is reserved")
-				.arg(action));
-	/* The questions confirmed for this operation (BTD-71) and whether
-	 * the database password was checked on open (BTD-78). Only here:
-	 * a checkpoint signs exactly the params it stores. */
 	AuditParams p = params;
 	if (!ctx.confirmations().isEmpty())
 		p.set("confirmed", ctx.confirmations().join(","));
 	p.set("db_unlock_verified", ctx.passwordVerified());
-	/* Inside a caller's transaction a failure may be rolled back with
-	 * it (BTD-41, AuditFailureCapture) */
-	bool inTransaction = DbTransaction::active();
-	AuditEntry e = insertEntry(ctx, action, objectType, objectId,
-				p, result, errorCode);
-	if (inTransaction && result != "success")
-		AuditFailureCapture::record(ctx, action, objectType, objectId,
-				params, result, errorCode);
+	return p;
+}
+
+static void reserved(const QString &action)
+{
+	if (action == AuditLog::actionCheckpoint ||
+	    action == AuditLog::actionKeyCreate)
+		throw errorEx(QString("Audit action '%1' is reserved")
+				.arg(action));
+}
+
+/* The automatic checkpoint after entry seq, if one is due */
+static void checkpointIfDue(const ServiceContext &ctx, qint64 seq)
+{
 	/* A raised setting takes effect once a checkpoint signed it, a
 	 * lowered one at once (BTD-133); a head whose checkpoint failed is
 	 * not tried again on every entry (BTD-144) */
 	int signedN = 0;
 	qint64 head = lastCheckpointSeq(&signedN);
-	if (e.seq - head < qMin(checkpointInterval(), tailInterval(signedN)) ||
+	if (seq - head < qMin(AuditLog::checkpointInterval(), tailInterval(signedN)) ||
 	    head == failedCheckpointHead)
-		return e;
+		return;
 	bool writing = false;
 	/* insertEntry() has committed or joined the caller's transaction */
 	bool callerTransaction = DbTransaction::active();
@@ -771,9 +785,60 @@ AuditEntry AuditLog::append(const ServiceContext &ctx,
 		if (!writing && !(se && (se->code == "audit_key_unavailable" ||
 				se->code == "audit_password_rejected")))
 			failedCheckpointHead = head;
-		reportSkippedCheckpoint(e.seq, err);
+		reportSkippedCheckpoint(seq, err);
 	}
+}
+
+AuditEntry AuditLog::append(const ServiceContext &ctx,
+		const QString &action, const QString &objectType,
+		const QString &objectId, const AuditParams &params,
+		const QString &result, const QString &errorCode)
+{
+	reserved(action);
+	AuditParams p = contextParams(ctx, params);
+	/* Inside a caller's transaction a failure may be rolled back with
+	 * it (BTD-41, AuditFailureCapture) */
+	bool inTransaction = DbTransaction::active();
+	AuditEntry e = insertEntry(ctx, action, objectType, objectId,
+				p, result, errorCode);
+	if (inTransaction && result != "success")
+		AuditFailureCapture::record(ctx, action, objectType, objectId,
+				params, result, errorCode);
+	checkpointIfDue(ctx, e.seq);
 	return e;
+}
+
+AuditBatch::AuditBatch(const ServiceContext &c) : ctx(c)
+{
+}
+
+void AuditBatch::append(const QString &action, const QString &objectType,
+		const QString &objectId, const AuditParams &params)
+{
+	reserved(action);
+	if (!DbTransaction::active())
+		throw errorEx("Audit batch outside a transaction");
+	if (!started) {
+		SQL_PREPARE(insert, insertStatement);
+		head = headEntry();
+		unsigned_log = !lastCheckpointSeq();
+		started = true;
+	}
+	head = makeEntry(ctx, head, action, objectType, objectId,
+			contextParams(ctx, params).getValues());
+	execEntry(insert, head);
+	if (unsigned_log && head.seq >= AuditLog::checkpointInterval()) {
+		unsigned_log = false;
+		checkpointIfDue(ctx, head.seq);
+		head = headEntry();
+	}
+}
+
+void AuditBatch::finish()
+{
+	if (started)
+		checkpointIfDue(ctx, head.seq);
+	started = false;
 }
 
 static QStringList lostEntries;

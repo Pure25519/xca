@@ -7,6 +7,7 @@
 
 
 #include "pki_x509.h"
+#include "issuer_state.h"
 #include "pki_x509req.h"
 #include "pki_evp.h"
 #include "pki_scard.h"
@@ -152,7 +153,6 @@ QSqlError pki_x509::deleteSqlData()
 	QStringList tasks; tasks
 		<< "DELETE FROM certs WHERE item=?"
 		<< "DELETE FROM authority WHERE item=?"
-		<< "UPDATE crls SET issuer=NULL WHERE issuer=?"
 		<< "UPDATE certs SET issuer=NULL WHERE issuer=?"
 		<< "DELETE FROM revocations WHERE caId=?"
 		<< "DELETE FROM takeys WHERE item=?"
@@ -169,6 +169,21 @@ QSqlError pki_x509::deleteSqlData()
 	/* the profiles and policies assigned to it as a CA (BTD-167) */
 	SQL_PREPARE(q, "DELETE FROM assignments WHERE owner_type='ca' AND owner=?");
 	q.bindValue(0, sqlItemId.toString());
+	q.exec();
+	e = q.lastError();
+	if (e.isValid())
+		return e;
+	/* another generation of the issuer keeps the CRLs (BTD-342) */
+	QVariant next;
+	foreach(pki_x509 *g, IssuerState::generations(this)) {
+		if (g != this) {
+			next = g->getSqlItemId();
+			break;
+		}
+	}
+	SQL_PREPARE(q, "UPDATE crls SET issuer=? WHERE issuer=?");
+	q.bindValue(0, next);
+	q.bindValue(1, sqlItemId);
 	q.exec();
 	e = q.lastError();
 	if (e.isValid())

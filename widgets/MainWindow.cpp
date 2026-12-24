@@ -32,6 +32,7 @@
 #include "lib/audit_key.h"
 #include "lib/database_model.h"
 #include "lib/exception.h"
+#include "lib/issuer_state.h"
 #include "lib/pki_evp.h"
 #include "lib/pki_multi.h"
 #include "lib/pki_scard.h"
@@ -601,7 +602,15 @@ enum open_result MainWindow::init_database(const QString &name,
 	close_database();
 	try {
 		Database.open(name, pass);
-		return setup_open_database();
+		enum open_result result = setup_open_database();
+		if (!database_model::read_only &&
+		    ServiceContext::processPasswordVerified) {
+			QStringList restored = IssuerState::heal(
+				ServiceContext::localUser(ServiceContext::gui));
+			if (!restored.isEmpty())
+				XCA_WARN(IssuerState::restoredText(restored));
+		}
+		return result;
 	} catch (errorEx &err) {
 		XCA_ERROR(err);
 		return open_abort;

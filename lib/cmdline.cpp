@@ -11,6 +11,7 @@
 
 #include "func.h"
 #include "database_model.h"
+#include "issuer_state.h"
 #include "debug_info.h"
 #include "pki_multi.h"
 #include "pki_evp.h"
@@ -551,6 +552,14 @@ int read_cmdline(int argc, char *argv[], bool console_only,
 			JsonReport::write(stdout, JsonReport::issuerList(issuers));
 		else
 			console_write(stdout, out.join("\n").toUtf8() + '\n');
+	}
+	if ((cmd_opts.has("crlgen") || cmd_opts.has("import")) &&
+	    Database.isOpen() && !database_model::read_only &&
+	    ServiceContext::processPasswordVerified) {
+		for (const QString &r : IssuerState::heal(
+				ServiceContext::localUser(ServiceContext::cli)))
+			console_write(stderr, QString("Revocation restored or "
+				"released: %1\n").arg(r).toUtf8());
 	}
 	if (cmd_opts.has("crlgen")) {
 		db_crl *crls = Database.model<db_crl>();

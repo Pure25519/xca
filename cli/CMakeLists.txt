@@ -73,6 +73,8 @@ if(BUILD_TESTING)
   CliTest(cli_json_forms)
   CliTest(cli_keytypes)
   CliTest(cli_plan)
+  # revocations of an issuer over all CA generations (BTD-342)
+  CliTest(cli_issuer)
   # rules 1 and 5 through the checks of BTD-55
   CliTest(cli_sign_checks)
   # rule 3, key usage by key type for templates (BTD-195)

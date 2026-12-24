@@ -5,6 +5,7 @@
 
 #include "importexport.h"
 #include "audit.h"
+#include "issuer_state.h"
 #include "database_model.h"
 #include "db_crl.h"
 #include "db_key.h"
@@ -379,6 +380,9 @@ ImportResult database_model::importItems(const ServiceContext &ctx,
 						static_cast<pki_key *>(pki),
 						completes);
 				} else {
+					/* mirrored after the audit of what the
+					 * import itself changes */
+					IssuerState::Deferred deferred;
 					stored = db->insert(pki);
 				}
 			} catch (...) {
@@ -405,9 +409,22 @@ ImportResult database_model::importItems(const ServiceContext &ctx,
 					linked << c;
 				}
 			}
-			if (revocations)
+			if (revocations) {
 				auditRevocationChanges(ctx, before,
 						readRevocations());
+				pki_crl *imported = dynamic_cast<pki_crl *>(stored);
+				pki_x509 *ca = imported ? imported->getIssuer() :
+					dynamic_cast<pki_x509 *>(stored);
+				if (ca && ca->isCA()) {
+					QStringList restored = IssuerState::sync(
+						ctx, ca, true);
+					/* a CRL alone brings its own entries */
+					if (!restored.isEmpty() && !imported)
+						result.warnings <<
+							IssuerState::restoredText(
+								restored);
+				}
+			}
 			for (pki_crl *c : linked) {
 				AuditParams lp;
 				lp.set("name", c->getIntName());

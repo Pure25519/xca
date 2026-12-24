@@ -26,6 +26,9 @@
  * rule 7, OPC UA), so neither is optional. */
 class crljob
 {
+	/* of every generation of the issuer (BTD-342) */
+	static a1int lastNumber(pki_x509 *issuer);
+
   public:
 	pki_x509 *issuer{};
 	bool withReason{};
@@ -47,7 +50,7 @@ class crljob
 	crljob(pki_x509 *x = nullptr) : issuer(x),
 		withReason(true),
 		subAltName(true),
-		crlNumber(issuer->getCrlNumber()),
+		crlNumber(lastNumber(issuer)),
 		crlDays(issuer->getCrlDays()),
 		hashAlgo(digest::getDefault()),
 		nextUpdate(lastUpdate.addDays(crlDays))
