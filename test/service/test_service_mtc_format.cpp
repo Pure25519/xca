@@ -84,6 +84,18 @@ class test_service_mtc_format : public QObject
 		return p;
 	}
 
+	static bool parses(const QByteArray &cert)
+	{
+		const unsigned char *p =
+			reinterpret_cast<const unsigned char *>(
+						cert.constData());
+		X509 *x = d2i_X509(nullptr, &p, cert.size());
+		bool ok = x && p == reinterpret_cast<const unsigned char *>(
+				cert.constData()) + cert.size();
+		X509_free(x);
+		return ok;
+	}
+
 	/* Every truncation and "rounds" seeded mutations of "valid".
 	 * "accepts" decodes its argument and, if it accepts it, checks
 	 * that encoding the result gives the argument again. */
@@ -418,6 +430,117 @@ class test_service_mtc_format : public QObject
 		QVERIFY(!buildCertificate(data, spki, 5, proof, cert));
 	}
 
+	/* Fields of the entry that are no valid DER of RFC 5280, and an
+	 * issuer other than a CA ID (section 6.2) */
+	void strictEntryFields()
+	{
+		QByteArray data = bytes("tbs_cert_entry_data");
+		QByteArray spki = bytes("spki");
+		QByteArray out;
+		TbsCertEntry good;
+		QVERIFY(decodeTbsCertEntry(data, good));
+		auto hex = [](const char *h) {
+			return QByteArray::fromHex(h);
+		};
+		TbsCertEntry scratch;
+		auto refused = [&](const TbsCertEntry &e) {
+			return !encodeTbsCertEntry(e, out) &&
+				!decodeTbsCertEntry(e.version + e.issuer +
+					e.validity + e.subject +
+					e.subjectPublicKeyAlgorithm +
+					e.subjectPublicKeyInfoHash +
+					e.issuerUniqueId + e.subjectUniqueId +
+					e.extensions, scratch);
+		};
+
+#define REFUSED(field, value) do { \
+		TbsCertEntry bad = good; \
+		bad.field = value; \
+		QVERIFY2(refused(bad), #field " " #value); \
+	} while (0)
+#define ACCEPTED(field, value) do { \
+		TbsCertEntry ok = good; \
+		ok.field = value; \
+		QVERIFY2(encodeTbsCertEntry(ok, out), #field " " #value); \
+		QVERIFY2(decodeTbsCertEntry(out, scratch), #field " " #value); \
+	} while (0)
+
+		/* issuer: the CA ID name only */
+		REFUSED(issuer, hex("3000"));
+		REFUSED(issuer, hex("3001ff"));
+		REFUSED(issuer, good.subject);
+		/* validity: two times */
+		REFUSED(validity, hex("3000"));
+		REFUSED(validity, hex("3001ff"));
+		REFUSED(validity, hex("300f170d3236313232343030303030305a"));
+		REFUSED(validity, hex("3006020100020101"));
+		/* subject: a Name, which may be empty */
+		ACCEPTED(subject, hex("3000"));
+		REFUSED(subject, hex("3001ff"));
+		REFUSED(subject, hex("30023100"));
+		REFUSED(subject, hex("300431023000"));
+		/* AlgorithmIdentifier */
+		ACCEPTED(subjectPublicKeyAlgorithm, hex("300706032b65700500"));
+		REFUSED(subjectPublicKeyAlgorithm, hex("3003060180"));
+		REFUSED(subjectPublicKeyAlgorithm, hex("3004060280" "01"));
+		REFUSED(subjectPublicKeyAlgorithm, hex("300706032b65700000"));
+		REFUSED(subjectPublicKeyAlgorithm, hex("300706032b65701f00"));
+		/* unique IDs and extensions need their version */
+		ACCEPTED(issuerUniqueId, hex("810200ff"));
+		REFUSED(issuerUniqueId, hex("8100"));
+		REFUSED(issuerUniqueId, hex("810101"));
+		REFUSED(subjectUniqueId, hex("82020101"));
+		REFUSED(extensions, hex("a300"));
+		REFUSED(extensions, hex("a3023000"));
+		REFUSED(extensions, hex("a30430023000"));
+		/* critical FALSE is the default and left out in DER */
+		REFUSED(extensions, hex("a30e300c300a0603551d110101000400"));
+		ACCEPTED(extensions, hex("a30e300c300a0603551d110101ff0400"));
+		REFUSED(version, QByteArray());
+		/* non-minimal length */
+		REFUSED(subject, hex("308100"));
+#undef REFUSED
+#undef ACCEPTED
+
+		/* a subject public key that is no BIT STRING */
+		TbsCertEntry key;
+		QVERIFY(!setSubjectPublicKey(key, hex("300430000300")));
+		QVERIFY(!setSubjectPublicKey(key,
+				hex("300a300506032b657003" "0101")));
+		QVERIFY(setSubjectPublicKey(key,
+				hex("300a300506032b657003" "0100")));
+	}
+
+	void caParameterRejects()
+	{
+		CaParameters p;
+		QByteArray alg = bytes("sig_alg_ml_dsa_44");
+		auto value = [&](const char *integers) {
+			QByteArray body = alg + QByteArray::fromHex(integers);
+			return QByteArray(1, '\x30') + char(body.size()) + body;
+		};
+		/* 2^48 and 2^48 */
+		QVERIFY(decodeCaParameters(value("020701000000000000"
+				"020701000000000000"), p));
+		/* min below 2^48, max below min */
+		QVERIFY(!decodeCaParameters(value("020700ffffffffffff"
+				"020701000000000000"), p));
+		QVERIFY(!decodeCaParameters(value("020701000000000001"
+				"020701000000000000"), p));
+		/* non-minimal and negative INTEGER, trailing element */
+		QVERIFY(!decodeCaParameters(value("02080001000000000000"
+				"020701000000000000"), p));
+		QVERIFY(!decodeCaParameters(value("020701000000000000"
+				"0207ff000000000000"), p));
+		QVERIFY(!decodeCaParameters(value("020701000000000000"
+				"020701000000000000" "0500"), p));
+		/* non-minimal length */
+		QByteArray ok = value("020701000000000000"
+				"020701000000000000");
+		ok.insert(1, '\x81');
+		QVERIFY(!decodeCaParameters(ok, p));
+	}
+
 	void proofs()
 	{
 		QByteArray out;
@@ -661,11 +784,17 @@ class test_service_mtc_format : public QObject
 
 		fuzz(data, [&](const QByteArray &in) {
 			QByteArray cert;
-			return buildCertificate(in, spki, serial, proof, cert);
+			if (!buildCertificate(in, spki, serial, proof, cert))
+				return false;
+			[&] { QVERIFY(parses(cert)); }();
+			return true;
 		}, false, 8);
 		fuzz(spki, [&](const QByteArray &in) {
 			QByteArray cert;
-			return buildCertificate(data, in, serial, proof, cert);
+			if (!buildCertificate(data, in, serial, proof, cert))
+				return false;
+			[&] { QVERIFY(parses(cert)); }();
+			return true;
 		}, true, 9);
 	}
 };
