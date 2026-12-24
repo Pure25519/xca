@@ -220,7 +220,8 @@ void pkcs11::contextLogin()
 {
 	Passwd pin;
 	pass_info p(XCA_TITLE, QObject::tr(
-		"Please enter the PIN of the token %1").arg(tokenInfo().label()));
+		"Please enter the PIN of the token %1 again to use this key")
+		.arg(tokenInfo().label()));
 
 	p.setPin();
 	if (!promptLogin(p, CKU_CONTEXT_SPECIFIC, pin))

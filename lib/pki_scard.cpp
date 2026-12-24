@@ -643,19 +643,47 @@ static bool findStoredKey(const pki_scard &card, pkcs11 &p11, EVP_PKEY *pk,
 	return false;
 }
 
-/* What store_token() wrote before it failed; the error of the store is the
- * one that counts */
-static void removeObjects(pkcs11 &p11, const QList<CK_OBJECT_HANDLE> &objects)
+/* Writing a key into a fixed key slot destroys the key that is there */
+static void refuseOccupiedSlot(const pkcs11 &p11, const pk11_attr_data &id)
 {
+	for (unsigned long cls : { (unsigned long)CKO_PRIVATE_KEY,
+				   (unsigned long)CKO_PUBLIC_KEY }) {
+		pk11_attlist atts(pk11_attr_ulong(CKA_CLASS, cls));
+		atts << id;
+		if (!p11.objectList(atts).isEmpty())
+			throw serviceError("token_slot_occupied",
+				pki_scard::tr("The key slot of the token is "
+				"already in use. Nothing was changed on the "
+				"token."));
+	}
+}
+
+/* Removes what store_token() wrote before it failed. False if something of
+ * it stays on the token */
+static bool removeObjects(pkcs11 &p11, const QList<CK_OBJECT_HANDLE> &objects)
+{
+	bool removed = true;
+
+	if (objects.isEmpty())
+		return true;
+	try {
+		if (p11.tokenInfo().destroy_keeps_key() ||
+		    !p11.tokenLoginForModification())
+			return false;
+	} catch (errorEx &err) {
+		qWarning() << "Not removed from the token:" << err.getString();
+		return false;
+	}
 	for (CK_OBJECT_HANDLE object : objects) {
 		try {
-			if (p11.tokenLoginForModification())
-				p11.deleteObjects({ object });
+			p11.deleteObjects({ object });
 		} catch (errorEx &err) {
 			qWarning() << "Not removed from the token:"
 				<< err.getString();
+			removed = false;
 		}
 	}
+	return removed;
 }
 
 /* Delete and rename on the token never touch a key that may be another one */
@@ -691,7 +719,13 @@ TokenDeletion pki_scard::prepareTokenDeletion(const slotid &slot)
 
 	TokenDeletion d;
 	d.found = !objects.isEmpty();
-	d.destroy = [p11, objects]() { p11->deleteObjects(objects); };
+	d.destroy = [p11, objects]() {
+		/* the login state is the token's, not the session's: the next
+		 * item of the same call may have logged the user in */
+		if (!p11->tokenLoginForModification())
+			throw errorEx(tr("PIN input aborted"));
+		p11->deleteObjects(objects);
+	};
 	return d;
 }
 
@@ -758,16 +792,7 @@ void pki_scard::store_token(const slotid &slot, EVP_PKEY *pkey)
 		return;
 	}
 	pk11_attr_data new_id = select_id(p11);
-	/* a fixed key slot may hold a key, and writing there destroys it */
-	for (unsigned long cls : { (unsigned long)CKO_PRIVATE_KEY,
-				   (unsigned long)CKO_PUBLIC_KEY }) {
-		pk11_attlist atts(pk11_attr_ulong(CKA_CLASS, cls));
-		atts << new_id;
-		if (!p11.objectList(atts).isEmpty())
-			throw serviceError("token_slot_occupied", tr("The key "
-				"slot of the token already holds a key. "
-				"Nothing was changed on the token."));
-	}
+	refuseOccupiedSlot(p11, new_id);
 
 	pub_atts << new_id <<
 		pk11_attr_bool(CKA_TOKEN, true) <<
@@ -843,10 +868,13 @@ void pki_scard::store_token(const slotid &slot, EVP_PKEY *pkey)
 		if (p11.tokenLogin(p11.tokenInfo().label(), false).isNull())
 			throw errorEx(tr("PIN input aborted"));
 		if (!findStoredKey(*this, p11, pkey, &stored))
-			throw errorEx(tr("Unable to find copied key on the token"));
+			throw errorEx(tr("The token did not sign with the "
+				"copied key. The key stays in the database."));
 		load_token(p11, stored);
-	} catch (errorEx &) {
-		removeObjects(p11, created);
+	} catch (errorEx &err) {
+		if (!removeObjects(p11, created))
+			err.appendString(tr("What was written to the token "
+				"could not be removed again."));
 		throw;
 	}
 	key_proven = true;
@@ -1027,6 +1055,7 @@ void pki_scard::generate(const keyjob &task)
 
 	if (!p11.tokenLoginForModification())
 		return;
+	refuseOccupiedSlot(p11, new_id);
 
 	XcaProgress progress;
 	keygenThread kt(task, getIntName(), &p11, new_id);
@@ -1073,7 +1102,10 @@ EVP_PKEY *pki_scard::decryptKey() const
 	}
 	pk11_attlist atts = objectAttributes(true);
 	QList<CK_OBJECT_HANDLE> priv_objects = p11->objectList(atts);
-	if (priv_objects.count() != 1) {
+	/* curve and CKA_ID may be shared: then the signature tells (BTD-334) */
+	if (priv_objects.count() > 1)
+		priv_objects = findOnToken(*this, *p11, key, getIdAttr()).priv;
+	if (priv_objects.isEmpty()) {
 		delete p11;
 		throw errorEx(tr("Failed to find the key on the token"));
 	}

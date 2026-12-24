@@ -109,6 +109,11 @@ public:
 		// Yubikey Need SO Pin to modify objects
 		return manufacturerID() == "Yubico (www.yubico.com)";
 	}
+	bool destroy_keeps_key() const
+	{
+		// ykcs11 destroys the certificate of the slot and keeps the key
+		return manufacturerID() == "Yubico (www.yubico.com)";
+	}
 	bool set_token_attr_false_dsa_param() const
 	{
 		// nCipher Attributes

@@ -315,9 +315,10 @@ Templates, rename and delete (BTD-35):
   that the public key verifies. Curve, domain parameters and CKA_ID alone prove nothing. Delete
   and rename act on these objects only and fail with `token_key_ambiguous` when a private key
   object under the CKA_ID cannot be shown to be the key's or another key's.
-  `pki_scard::store_token()` is all or nothing: a key slot that holds a key is not written
-  (`token_slot_occupied`), and what was created is removed again when the key does not sign
-  afterwards. `db_key::replaceWithToken()` deletes the software key only for a card key with the
+  `pki_scard::store_token()` and `generate()` write no key slot that is in use
+  (`token_slot_occupied`). What `store_token()` created is removed again when the key does not
+  sign afterwards; where the token cannot do that (ykcs11 keeps the key), the error says so.
+  `db_key::replaceWithToken()` deletes the software key only for a card key with the
   same public key (`token_key_mismatch`) that `store_token()` has seen sign
   (`token_key_unproven`); both refusals are an `object.delete` failure.
 - `lib/` signatures of the group take `pki_base *`; `db_base::remFromCont(pki_base *)` replaces
