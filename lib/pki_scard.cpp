@@ -266,22 +266,21 @@ EVP_PKEY *pki_scard::load_pubkey(pkcs11 &p11, CK_OBJECT_HANDLE object) const
 	}
 #ifdef EVP_PKEY_ED25519
 	case CKK_EC_EDWARDS: {
-		QByteArray ba;
-		ASN1_OCTET_STRING *os;
 		pk11_attr_data grp(CKA_EC_PARAMS);
 		p11.loadAttribute(grp, object);
 		pk11_attr_data pt(CKA_EC_POINT);
 		p11.loadAttribute(pt, object);
-		ba = pt.getData();
-		os = (ASN1_OCTET_STRING *)
-			d2i_bytearray(D2I_VOID(d2i_ASN1_OCTET_STRING), ba);
-		pki_openssl_error();
+		/* the DER OCTET STRING of PKCS#11 3.0, or the bare 32 bytes
+		 * of some modules (BTD-334: that crashed here) */
+		QByteArray point = pt.getData();
+		if (point.size() == 34 && point.startsWith("\x04\x20"))
+			point.remove(0, 2);
 		pkey = EVP_PKEY_new_raw_public_key(EVP_PKEY_ED25519, NULL,
-			(const uint8_t *)ASN1_STRING_get0_data(os),
-			ASN1_STRING_get_length(os));
-		pki_openssl_error();
-		ASN1_OCTET_STRING_free(os);
-		pki_openssl_error();
+			(const uint8_t *)point.constData(), point.size());
+		if (!pkey)
+			throw serviceError("token_error", tr("The Ed25519 key "
+				"on the token has no valid public key "
+				"(CKA_EC_POINT)"));
 		break;
 	}
 #endif
@@ -459,6 +458,123 @@ pk11_attlist pki_scard::objectAttributes(bool priv) const
 	return attrs;
 }
 
+/* Which key an object on the token is (BTD-334). Key type and curve or
+ * domain parameters are shared by many keys, and CKA_ID may be too, or be
+ * empty: only the public key tells */
+enum class KeyMatch { same, other, unknown };
+
+/* Unknown: the object does not show its public key (a private EC, Ed25519
+ * or DSA key) or it cannot be read */
+static KeyMatch matchObject(const pki_scard &card, pkcs11 &p11,
+		CK_OBJECT_HANDLE object, EVP_PKEY *pk, bool priv)
+{
+	/* CKA_VALUE of a private DSA key is the private value */
+	if (priv && EVP_PKEY_get_id(pk) == EVP_PKEY_DSA)
+		return KeyMatch::unknown;
+	KeyMatch match = KeyMatch::unknown;
+	try {
+		std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)>
+			pub(card.load_pubkey(p11, object), &EVP_PKEY_free);
+		if (pub)
+			match = EVP_PKEY_eq(pk, pub.get()) == 1 ?
+				KeyMatch::same : KeyMatch::other;
+	} catch (errorEx &err) {
+		qDebug() << "No public key of a token object:"
+			<< err.getString();
+	}
+	ign_openssl_error();
+	return match;
+}
+
+struct TokenKey {
+	QList<CK_OBJECT_HANDLE> priv, pub;
+	/* a private key object that may belong to another key */
+	bool ambiguous{};
+};
+
+/* The objects of pk with this CKA_ID; the private ones are visible after the
+ * login of the user. A private key object that does not show its public key
+ * is pk's only if it is the only such one and its CKA_ID names the public
+ * key pk and no other one */
+static TokenKey findOnToken(const pki_scard &card, pkcs11 &p11, EVP_PKEY *pk,
+		const pk11_attr_data &id)
+{
+	TokenKey found;
+	QList<CK_OBJECT_HANDLE> unproven;
+	bool foreign = false;
+
+	pk11_attlist atts = card.objectAttributesNoId(pk, false);
+	atts << id;
+	foreach(CK_OBJECT_HANDLE object, p11.objectList(atts)) {
+		if (matchObject(card, p11, object, pk, false) == KeyMatch::same)
+			found.pub << object;
+		else
+			foreign = true;
+	}
+	atts = card.objectAttributesNoId(pk, true);
+	atts << id;
+	foreach(CK_OBJECT_HANDLE object, p11.objectList(atts)) {
+		KeyMatch match = matchObject(card, p11, object, pk, true);
+		if (match == KeyMatch::same)
+			found.priv << object;
+		else if (match == KeyMatch::unknown)
+			unproven << object;
+	}
+	if (found.priv.isEmpty() && !unproven.isEmpty()) {
+		if (unproven.size() == 1 && !found.pub.isEmpty() && !foreign)
+			found.priv = unproven;
+		else
+			found.ambiguous = true;
+	}
+	return found;
+}
+
+/* Whether pk is stored on the token, and then the object to load: a public
+ * key object alone is no proof, the software key is destroyed once the token
+ * key replaces it. There must be a private key object that is pk's */
+static bool findStoredKey(const pki_scard &card, pkcs11 &p11, EVP_PKEY *pk,
+		CK_OBJECT_HANDLE *stored)
+{
+	QList<CK_OBJECT_HANDLE> pub;
+	pk11_attlist atts = card.objectAttributesNoId(pk, false);
+	foreach(CK_OBJECT_HANDLE object, p11.objectList(atts)) {
+		if (matchObject(card, p11, object, pk, false) == KeyMatch::same)
+			pub << object;
+	}
+	/* private objects are visible after the login of the user, not of
+	 * the SO */
+	if (!pub.isEmpty() &&
+	    p11.tokenLogin(p11.tokenInfo().label(), false).isNull())
+		throw errorEx(pki_scard::tr("PIN input aborted"));
+
+	foreach(CK_OBJECT_HANDLE object, pub) {
+		pk11_attr_data id(CKA_ID);
+		p11.loadAttribute(id, object);
+		if (!findOnToken(card, p11, pk, id).priv.isEmpty()) {
+			*stored = object;
+			return true;
+		}
+	}
+	/* a private key object alone that shows its public key (RSA) */
+	atts = card.objectAttributesNoId(pk, true);
+	foreach(CK_OBJECT_HANDLE object, p11.objectList(atts)) {
+		if (matchObject(card, p11, object, pk, true) == KeyMatch::same) {
+			*stored = object;
+			return true;
+		}
+	}
+	return false;
+}
+
+/* Delete and rename on the token never touch a key that may be another one */
+static serviceError ambiguousTokenKey(const QString &name)
+{
+	return serviceError("token_key_ambiguous", pki_scard::tr("The private "
+		"key of '%1' cannot be told apart from another key on the "
+		"token: they share the ID (CKA_ID). Nothing was changed on "
+		"the token.").arg(name));
+}
+
 TokenDeletion pki_scard::prepareTokenDeletion(const slotid &slot)
 {
 	/* the session stays open, and logged in, until destroy() ran */
@@ -473,10 +589,11 @@ TokenDeletion pki_scard::prepareTokenDeletion(const slotid &slot)
 	if (!p11->tokenLoginForModification())
 		return TokenDeletion();
 
-	pk11_attlist atts = objectAttributes(true);
-	QList<CK_OBJECT_HANDLE> objects = p11->objectList(atts);
-	atts = objectAttributes(false);
-	objects += p11->objectList(atts);
+	/* only the objects of this key (BTD-334) */
+	TokenKey onToken = findOnToken(*this, *p11, key, getIdAttr());
+	if (onToken.ambiguous)
+		throw ambiguousTokenKey(getIntName());
+	QList<CK_OBJECT_HANDLE> objects = onToken.priv + onToken.pub;
 
 	TokenDeletion d;
 	d.found = !objects.isEmpty();
@@ -494,14 +611,13 @@ TokenRename pki_scard::prepareTokenRename(const slotid &slot,
 	if (!p11->tokenLoginForModification())
 		return TokenRename();
 
-	/* Private key */
-	pk11_attlist attrs = objectAttributes(true);
-	QList<CK_OBJECT_HANDLE> priv = p11->objectList(attrs);
-	if (!priv.count())
+	/* only the objects of this key (BTD-334) */
+	TokenKey onToken = findOnToken(*this, *p11, key, getIdAttr());
+	if (onToken.ambiguous)
+		throw ambiguousTokenKey(getIntName());
+	if (onToken.priv.isEmpty())
 		return TokenRename();
-	/* Public key */
-	attrs = objectAttributes(false);
-	QList<CK_OBJECT_HANDLE> pub = p11->objectList(attrs);
+	QList<CK_OBJECT_HANDLE> priv = onToken.priv, pub = onToken.pub;
 
 	TokenRename r;
 	r.found = true;
@@ -537,12 +653,10 @@ void pki_scard::store_token(const slotid &slot, EVP_PKEY *pkey)
 	pkcs11 p11;
 	p11.startSession(slot, true);
 
-	QList<CK_OBJECT_HANDLE> objs = p11.objectList(pub_atts);
-	if (objs.count() == 0)
-		objs = p11.objectList(priv_atts);
-	if (objs.count() != 0) {
+	CK_OBJECT_HANDLE stored;
+	if (findStoredKey(*this, p11, pkey, &stored)) {
 		XCA_INFO(tr("This Key is already on the token"));
-		load_token(p11, objs[0]);
+		load_token(p11, stored);
 		return;
 	}
 	pk11_attr_data new_id = select_id(p11);
@@ -615,11 +729,16 @@ void pki_scard::store_token(const slotid &slot, EVP_PKEY *pkey)
 	pub_atts = objectAttributesNoId(pkey, false);
 	pub_atts << new_id;
 
-	objs = p11.objectList(pub_atts);
-	if (objs.count() == 0)
-		throw errorEx(tr("Unable to find copied key on the token"));
-
-	load_token(p11, objs[0]);
+	/* not another key under this ID, as a fixed key slot can show
+	 * (BTD-334) */
+	foreach(CK_OBJECT_HANDLE object, p11.objectList(pub_atts)) {
+		if (matchObject(*this, p11, object, pkey, false) ==
+				KeyMatch::same) {
+			load_token(p11, object);
+			return;
+		}
+	}
+	throw errorEx(tr("Unable to find copied key on the token"));
 }
 
 QList<int> pki_scard::possibleHashNids()

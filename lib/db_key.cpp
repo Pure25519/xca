@@ -16,6 +16,7 @@
 #include "audit_key.h"
 #include "entropy.h"
 #include "exception.h"
+#include "importexport.h"
 #include "pkcs11.h"
 
 #include "XcaWarningCore.h"
@@ -165,6 +166,20 @@ pki_key *db_key::insertKey(pki_key *lkey, pki_key *oldkey)
 pki_key *db_key::replaceWithToken(const ServiceContext &ctx, pki_key *key,
 				pki_key *card)
 {
+	/* The software key is destroyed below: never for a card with another
+	 * public key, whatever wrote it to the token (BTD-334) */
+	if (EVP_PKEY_eq(key->getPubKey(), card->getPubKey()) != 1) {
+		ign_openssl_error();
+		serviceError err("token_key_mismatch", tr("The key on the "
+			"token is not the key '%1': their public keys differ. "
+			"The key stays in the database.")
+			.arg(key->getIntName()));
+		AuditLog::appendFailure(ctx, AuditLog::actionDelete,
+			auditObjectType(key), key->getSqlItemId().toString(),
+			AuditParams().set("name", key->getIntName()), err.code);
+		throw err;
+	}
+
 	/* One transaction (BTD-217): the delete of the software key and
 	 * its audit entry join it, the token key relinks its certificates
 	 * and requests by key hash when it is stored (inToCont()), and a
