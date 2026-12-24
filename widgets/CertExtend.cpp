@@ -181,36 +181,41 @@ void CertTreeView::renewal(QModelIndexList indexes)
 		}
 		ServiceContext ctx = ServiceContext::localUser(
 					ServiceContext::gui);
-		/* The signing key before the transaction (BTD-273).
-		 * Renewal, revocation and "replace" are one transaction,
-		 * so that no other writer comes in between (BTD-342) */
+		/* Renewal, revocation and "replace" are one transaction,
+		 * so that no other writer comes in between (BTD-342); the
+		 * signing keys before it */
 		KeyUnlock unlock;
-		for (const RenewalSpec &spec : specs) {
-			pki_x509 *issuer = spec.predecessor->getSigner();
-			unlock.add((issuer ? issuer : spec.predecessor)
-					->getRefKey());
-		}
-		Transaction;
-		TransThrow();
-		QList<pki_x509 *> renewed = certs->renew(ctx, specs);
-		if (doRevoke) {
-			foreach(idx, indexes) {
-				oldcert = db_base::fromIndex<pki_x509>(idx);
-				if (oldcert && !oldcert->isRevoked())
-					certs->revoke(ctx, oldcert, r);
+		certs->unlockRenewalKeys(ctx, specs, unlock);
+		/* the failure entries are rolled back with it */
+		AuditFailureCapture capture;
+		QList<pki_x509 *> renewed;
+		try {
+			Transaction;
+			TransThrow();
+			renewed = certs->renew(ctx, specs);
+			if (doRevoke) {
+				foreach(idx, indexes) {
+					oldcert = db_base::fromIndex<pki_x509>(idx);
+					if (oldcert && !oldcert->isRevoked())
+						certs->revoke(ctx, oldcert, r);
+				}
 			}
-		}
 
-		// delete old certificates if requested
-		if (doReplace) {
-			QList<pki_base *> old;
-			foreach(idx, indexes) {
-				if (db_base::fromIndex<pki_x509>(idx))
-					old << db_base::fromIndex(idx);
+			// delete old certificates if requested
+			if (doReplace) {
+				QList<pki_base *> old;
+				foreach(idx, indexes) {
+					if (db_base::fromIndex<pki_x509>(idx))
+						old << db_base::fromIndex(idx);
+				}
+				certs->deleteItems(ctx, old);
 			}
-			certs->deleteItems(ctx, old);
+			TransCommitThrow();
+			capture.discard();
+		} catch (...) {
+			capture.replay();
+			throw;
 		}
-		TransCommitThrow();
 		for (pki_x509 *newcert : renewed)
 			certs->createSuccess(newcert);
 	}

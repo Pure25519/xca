@@ -1145,7 +1145,10 @@ pki_x509 *db_x509::issue(const IssuanceSpec &spec, AuditParams &params,
 	TransCommitThrow();
     }
     catch (...) {
-	delete cert;
+	/* an outer transaction still holds a stored certificate and
+	 * frees it after its rollback */
+	if (cert && !isStored(cert))
+		delete cert;
 	delete tempkey;
 	/* rolled back and unstored: the object is ours again (BTD-130) */
 	if (stored && !isStored(stored))
@@ -1205,13 +1208,11 @@ static pki_key *renewalSigningKey(const RenewalSpec &r)
 	return r.newKey ? r.newKey : r.predecessor->getRefKey();
 }
 
-QList<pki_x509 *> db_x509::renew(const ServiceContext &ctx,
-			const QList<RenewalSpec> &specs)
+void db_x509::unlockRenewalKeys(const ServiceContext &ctx,
+			const QList<RenewalSpec> &specs, KeyUnlock &unlock)
 {
-	QList<pki_x509 *> renewed;
 	/* every signing key before the transaction: no prompt while the
 	 * database is locked (BTD-273) */
-	KeyUnlock unlock;
 	for (const RenewalSpec &r : specs) {
 		try {
 			unlock.add(renewalSigningKey(r));
@@ -1227,6 +1228,14 @@ QList<pki_x509 *> db_x509::renew(const ServiceContext &ctx,
 			throw;
 		}
 	}
+}
+
+QList<pki_x509 *> db_x509::renew(const ServiceContext &ctx,
+			const QList<RenewalSpec> &specs)
+{
+	QList<pki_x509 *> renewed;
+	KeyUnlock unlock;
+	unlockRenewalKeys(ctx, specs, unlock);
 	/* the failure entry of a renewal is written inside this
 	 * transaction and rolled back with it: kept and written again
 	 * after the rollback, unless a caller's transaction (the command
@@ -1635,8 +1644,19 @@ void db_x509::unrevoke(const ServiceContext &ctx, pki_x509 *cert)
 	});
 }
 
+static QStringList revocationTexts(const x509revList &list)
+{
+	QStringList texts;
+	for (const x509rev &r : list)
+		texts << QString("%1 %2 %3 %4").arg(r.getSerial().toHex(),
+			r.getDate().toPlain(), r.getInvalDate().toPlain())
+			.arg(r.getReasonBit());
+	texts.sort();
+	return texts;
+}
+
 void db_x509::setRevocations(const ServiceContext &ctx, pki_x509 *ca,
-			const x509revList &list)
+			const x509revList &list, const x509revList *opened)
 {
 	AuditParams params;
 
@@ -1673,6 +1693,13 @@ void db_x509::setRevocations(const ServiceContext &ctx, pki_x509 *ca,
 			listed << rev.getSerial().toHex();
 			wanted << rev;
 		}
+		/* revoked by another process while the list was edited:
+		 * replacing it would release that (BTD-342) */
+		if (opened && revocationTexts(*opened) !=
+				revocationTexts(ca->getRevList()))
+			throw serviceError("revocations_changed",
+				tr("The revocations have been changed "
+					"meanwhile. Open the list again"));
 		IssuerState::replace(ctx, ca, wanted);
 		IssuerState::refresh(ca);
 	});

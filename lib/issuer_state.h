@@ -74,6 +74,18 @@ class IssuerState
 	static void storeCrlNumber(pki_x509 *ca, qint64 number,
 			const a1time &expire);
 
+	/* The revocations a CRL holds for the issuer ca: in an indirect CRL
+	 * a certificateIssuer extension holds for the following entries,
+	 * too (RFC 5280 5.3.3). withRemoved: also removeFromCRL entries,
+	 * which list a serial and revoke nothing (5.3.1) */
+	static x509revList crlRevocations(pki_crl *crl, const pki_x509 *ca,
+			bool withRemoved = false);
+
+	/* The CA set as the last full heal saw it, and its new value after
+	 * this build changed it and repaired what that needs */
+	static bool markerCurrent(const pki_x509 *without = nullptr);
+	static void saveMarker();
+
 	/* The writes, in the caller's write transaction. Each row written
 	 * gets its audit entry; the entries for other generations than ca
 	 * carry restored_from=sibling, so that one revocation is not

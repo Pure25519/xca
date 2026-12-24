@@ -405,25 +405,17 @@ ImportResult database_model::importItems(const ServiceContext &ctx,
 				for (pki_crl *c : Store.getAll<pki_crl>()) {
 					if (c->getIssuer() != ca)
 						continue;
-					model<db_crl>()->revokeCerts(c);
+					/* other generations: sync() below takes
+					 * the CRL with the log, which knows
+					 * what was released (BTD-342) */
+					if (IssuerState::ids(ca).size() < 2)
+						model<db_crl>()->revokeCerts(c);
 					linked << c;
 				}
 			}
 			if (revocations) {
 				auditRevocationChanges(ctx, before,
 						readRevocations());
-				pki_crl *imported = dynamic_cast<pki_crl *>(stored);
-				pki_x509 *ca = imported ? imported->getIssuer() :
-					dynamic_cast<pki_x509 *>(stored);
-				if (ca && ca->isCA()) {
-					QStringList restored = IssuerState::sync(
-						ctx, ca, true);
-					/* a CRL alone brings its own entries */
-					if (!restored.isEmpty() && !imported)
-						result.warnings <<
-							IssuerState::restoredText(
-								restored);
-				}
 			}
 			for (pki_crl *c : linked) {
 				AuditParams lp;
@@ -438,6 +430,21 @@ ImportResult database_model::importItems(const ServiceContext &ctx,
 			if (crl && raiseCrlNumber(model<db_crl>(), crl, p,
 						&result.warnings))
 				raised << crl;
+
+			if (revocations) {
+				pki_crl *imported = dynamic_cast<pki_crl *>(stored);
+				pki_x509 *ca = imported ? imported->getIssuer() :
+					dynamic_cast<pki_x509 *>(stored);
+				if (ca && ca->isCA()) {
+					QStringList restored = IssuerState::sync(
+						ctx, ca, true);
+					/* a CRL alone brings its own entries */
+					if (!restored.isEmpty() && !imported)
+						result.warnings <<
+							IssuerState::restoredText(
+								restored);
+				}
+			}
 
 			p.set("name", stored->getIntName());
 			p.set("outcome", completes ? "completed" : "created");

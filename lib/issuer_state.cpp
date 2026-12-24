@@ -549,12 +549,10 @@ static bool crlOfIssuer(pki_crl *crl, const pki_x509 *ca)
 	return ok;
 }
 
-/* The revoked serials of this issuer: in an indirect CRL a
- * certificateIssuer extension holds for the following entries, too
- * (RFC 5280 5.3.3); removeFromCRL of a delta CRL revokes nothing */
-static QList<x509rev> crlRevocations(pki_crl *crl, const pki_x509 *ca)
+x509revList IssuerState::crlRevocations(pki_crl *crl, const pki_x509 *ca,
+		bool withRemoved)
 {
-	QList<x509rev> list;
+	x509revList list;
 	X509_CRL *c = const_cast<X509_CRL *>(crl->getCrl());
 	STACK_OF(X509_REVOKED) *revs = X509_CRL_get_REVOKED(c);
 	bool own = true;
@@ -575,8 +573,11 @@ static QList<x509rev> crlRevocations(pki_crl *crl, const pki_x509 *ca)
 			}
 			GENERAL_NAMES_free(names);
 		}
+		if (!own)
+			continue;
 		x509rev rev = x509rev(r).adopted();
-		if (own && rev.getReasonCode() != CRL_REASON_REMOVE_FROM_CRL)
+		if (withRemoved ||
+		    rev.getReasonCode() != CRL_REASON_REMOVE_FROM_CRL)
 			list << rev;
 	}
 	ERR_clear_error();
@@ -649,8 +650,8 @@ QStringList IssuerState::sync(const ServiceContext &ctx, pki_x509 *ca,
 	};
 	bool anyUneven = std::any_of(order.begin(), order.end(), uneven);
 
-	/* the newest revoke or unrevoke per serial */
-	QHash<QString, const AuditEntry *> newest;
+	/* the newest revoke or unrevoke per serial, and the newest revoke */
+	QHash<QString, const AuditEntry *> newest, revoked;
 	if (full || anyUneven) {
 		for (const AuditEntry &e : history.entries()) {
 			if (e.result != "success" ||
@@ -664,16 +665,33 @@ QStringList IssuerState::sync(const ServiceContext &ctx, pki_x509 *ca,
 			a1int serial;
 			serial.setHex(e.params.value("serial").toString());
 			newest[serial.toHex()] = &e;
+			if (e.action != AuditLog::actionUnrevoke)
+				revoked[serial.toHex()] = &e;
+		}
+		/* before the first write of this sync: its own unsigned
+		 * entries would count against the log */
+		for (const AuditEntry *e : newest) {
+			if (e->action == AuditLog::actionUnrevoke) {
+				history.sound(e->seq);
+				break;
+			}
 		}
 	}
 	if (full) {
 		QStringList keys = newest.keys();
 		keys.sort();
 		for (const QString &hex : keys) {
-			if (newest[hex]->action != AuditLog::actionUnrevoke &&
-			    !want.contains(hex))
+			if (want.contains(hex))
+				continue;
+			const AuditEntry *e = newest[hex];
+			if (e->action == AuditLog::actionUnrevoke) {
+				if (history.sound(e->seq))
+					continue;
+				e = revoked.value(hex);
+			}
+			if (e)
 				add(hex, Source{ "audit", revocationRow(),
-					revocationOfEntry(*newest[hex]) });
+					revocationOfEntry(*e) });
 		}
 		for (pki_crl *crl : sources) {
 			for (const x509rev &rev : crlRevocations(crl, ca)) {
@@ -708,8 +726,26 @@ QStringList IssuerState::sync(const ServiceContext &ctx, pki_x509 *ca,
 		/* released deliberately (certificateHold, Manage
 		 * revocations): only an intact chain says so, else the
 		 * revocation stays */
+		/* It releases only what it knows: a row revoked after it,
+		 * or for another reason than the one the log holds, was
+		 * written by a program without audit log */
+		auto released = [&]() {
+			QDateTime at = QDateTime::fromString(last->time,
+							Qt::ISODate);
+			const AuditEntry *before = revoked.value(hex);
+			for (const auto &h : have) {
+				if (!h.contains(hex))
+					continue;
+				x509rev rev = h[hex].rev();
+				if ((QDateTime)rev.getDate() > at || (before &&
+				    rev.getReasonBit() != before->params
+						.value("reason_bit").toInt()))
+					return false;
+			}
+			return true;
+		};
 		if (last && last->action == AuditLog::actionUnrevoke &&
-		    history.sound(last->seq)) {
+		    history.sound(last->seq) && released()) {
 			for (int i = 0; i < members.size(); i++) {
 				if (!have[i].contains(hex))
 					continue;
@@ -737,10 +773,21 @@ QStringList IssuerState::sync(const ServiceContext &ctx, pki_x509 *ca,
 					}))
 				distinct << row;
 		}
-		x509rev winner = distinct.size() == 1 ? distinct[0].rev() :
-						want[hex].value();
+		bool differ = distinct.size() > 1;
+		/* any reason wins over certificateHold, which could be
+		 * released again */
+		auto onHold = [](const revocationRow &r) {
+			return r.record.value(4).toInt() ==
+					CRL_REASON_CERTIFICATE_HOLD;
+		};
+		if (differ && !std::all_of(distinct.begin(), distinct.end(),
+				onHold))
+			distinct.erase(std::remove_if(distinct.begin(),
+				distinct.end(), onHold), distinct.end());
+		x509rev winner = distinct.isEmpty() ? want[hex].value() :
+						distinct[0].rev();
 		bool fromAudit = false;
-		if (distinct.size() > 1 && last &&
+		if (differ && last &&
 		    last->action != AuditLog::actionUnrevoke) {
 			x509rev logged = revocationOfEntry(*last);
 			for (const revocationRow &row : distinct) {
@@ -752,7 +799,7 @@ QStringList IssuerState::sync(const ServiceContext &ctx, pki_x509 *ca,
 				}
 			}
 		}
-		if (distinct.size() > 1 && !fromAudit) {
+		if (differ && !fromAudit) {
 			for (const revocationRow &row : distinct) {
 				x509rev rev = row.rev();
 				if ((QDateTime)rev.getDate() <
@@ -768,7 +815,7 @@ QStringList IssuerState::sync(const ServiceContext &ctx, pki_x509 *ca,
 				auditRevoke(log, caId, hex, winner, object,
 					want[hex].from);
 				touched = true;
-			} else if (distinct.size() > 1 &&
+			} else if (differ &&
 				   !have[i][hex].rev().identical(winner)) {
 				x509rev rev = winner;
 				rev.setCrlNo(have[i][hex].rev().getCrlNo());
@@ -813,8 +860,12 @@ void IssuerState::certificateStored(pki_x509 *ca)
 {
 	if (deferred || !ca || !ca->isCA())
 		return;
+	/* if the database was healed before ca came, it is afterwards */
+	bool current = markerCurrent(ca);
 	sync(ServiceContext::localUser(ServiceContext::processChannel), ca,
 		true);
+	if (current)
+		saveMarker();
 }
 
 /* One CA per issuer, with the number of its generations */
@@ -836,14 +887,17 @@ static QList<QPair<pki_x509 *, int> > issuers()
 
 /* The CA items the last full heal saw: it runs again when another
  * build or program added or removed one */
-static QString caSet()
+static QString caSet(const pki_x509 *without = nullptr)
 {
 	QByteArray ids;
 	XSqlQuery q;
 	SQL_PREPARE(q, "SELECT item FROM certs WHERE ca=1 ORDER BY item");
 	execOrThrow(q);
-	while (q.next())
-		ids += q.value(0).toByteArray() + ',';
+	while (q.next()) {
+		if (!without || q.value(0).toULongLong() !=
+				without->getSqlItemId().toULongLong())
+			ids += q.value(0).toByteArray() + ',';
+	}
 	return QString::fromLatin1(QCryptographicHash::hash(ids,
 				QCryptographicHash::Sha256).toHex());
 }
@@ -871,19 +925,27 @@ QStringList IssuerState::heal(const ServiceContext &ctx)
 			restored << QString("%1: %2").arg(
 				issuer.first->getIntName(), serial);
 	}
-	if (full) {
-		XSqlQuery q;
-		SQL_PREPARE(q, "DELETE FROM settings WHERE key_=?");
-		q.bindValue(0, markerKey);
-		execOrThrow(q);
-		SQL_PREPARE(q, "INSERT INTO settings (key_, value) "
-				"VALUES (?, ?)");
-		q.bindValue(0, markerKey);
-		q.bindValue(1, now);
-		execOrThrow(q);
-	}
+	if (full)
+		saveMarker();
 	TransCommitThrow();
 	return restored;
+}
+
+bool IssuerState::markerCurrent(const pki_x509 *without)
+{
+	return marker() == caSet(without);
+}
+
+void IssuerState::saveMarker()
+{
+	XSqlQuery q;
+	SQL_PREPARE(q, "DELETE FROM settings WHERE key_=?");
+	q.bindValue(0, markerKey);
+	execOrThrow(q);
+	SQL_PREPARE(q, "INSERT INTO settings (key_, value) VALUES (?, ?)");
+	q.bindValue(0, markerKey);
+	q.bindValue(1, caSet());
+	execOrThrow(q);
 }
 
 bool IssuerState::incomplete()
@@ -984,7 +1046,8 @@ QList<x509rev> IssuerState::crlEntries(const pki_x509 *ca)
 				if (!gens.contains(crl->getIssuer()))
 					continue;
 				QSet<QString> serials;
-				foreach(x509rev r, crl->getRevList())
+				foreach(x509rev r, crlRevocations(crl, ca,
+								true))
 					serials << r.getSerial().toHex();
 				crls << qMakePair(crl->getLastUpdate(), serials);
 			}
@@ -1024,7 +1087,7 @@ QList<x509rev> IssuerState::crlEntries(const pki_x509 *ca)
 bool IssuerState::lacksEntries(const pki_x509 *ca, pki_crl *crl)
 {
 	QSet<QString> listed;
-	foreach(x509rev r, crl->getRevList())
+	foreach(x509rev r, crlRevocations(crl, ca, true))
 		listed << r.getSerial().toHex();
 	for (const x509rev &rev : crlEntries(ca)) {
 		if (!listed.contains(rev.getSerial().toHex()))

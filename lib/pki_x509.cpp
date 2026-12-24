@@ -173,6 +173,8 @@ QSqlError pki_x509::deleteSqlData()
 	e = q.lastError();
 	if (e.isValid())
 		return e;
+	/* deleting a CA leaves no generation to complete (BTD-342) */
+	bool current = isCA() && IssuerState::markerCurrent();
 	/* another generation of the issuer keeps the CRLs (BTD-342) */
 	QVariant next;
 	foreach(pki_x509 *g, IssuerState::generations(this)) {
@@ -217,6 +219,8 @@ QSqlError pki_x509::deleteSqlData()
 		AffectedItems(q.value(0));
 
 	resetX509ReqCount();
+	if (current && !e.isValid())
+		IssuerState::saveMarker();
 	return q.lastError();
 }
 

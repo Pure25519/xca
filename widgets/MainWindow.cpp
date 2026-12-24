@@ -602,15 +602,7 @@ enum open_result MainWindow::init_database(const QString &name,
 	close_database();
 	try {
 		Database.open(name, pass);
-		enum open_result result = setup_open_database();
-		if (!database_model::read_only &&
-		    ServiceContext::processPasswordVerified) {
-			QStringList restored = IssuerState::heal(
-				ServiceContext::localUser(ServiceContext::gui));
-			if (!restored.isEmpty())
-				XCA_WARN(IssuerState::restoredText(restored));
-		}
-		return result;
+		return setup_open_database();
 	} catch (errorEx &err) {
 		XCA_ERROR(err);
 		return open_abort;
@@ -722,6 +714,19 @@ enum open_result MainWindow::setup_open_database()
 		certView, SLOT(newCert(pki_temp *)), Qt::UniqueConnection);
 	connect(tempView, SIGNAL(newReq(pki_temp *)),
 		reqView, SLOT(newItem(pki_temp *)), Qt::UniqueConnection);
+
+	/* every way of opening ends here (BTD-342) */
+	if (!database_model::read_only &&
+	    ServiceContext::processPasswordVerified) {
+		try {
+			QStringList restored = IssuerState::heal(
+				ServiceContext::localUser(ServiceContext::gui));
+			if (!restored.isEmpty())
+				XCA_WARN(IssuerState::restoredText(restored));
+		} catch (errorEx &err) {
+			XCA_ERROR(err);
+		}
+	}
 
 	return pw_ok;
 }

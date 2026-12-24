@@ -61,7 +61,8 @@ void db_crl::revokeCerts(pki_crl *crl)
 	if (!signer)
 		return;
 
-	revlist = crl->getRevList();
+	/* the entries of this issuer that revoke (RFC 5280 5.3) */
+	revlist = IssuerState::crlRevocations(crl, signer);
 	signer->mergeRevList(revlist);
 	foreach(x509rev revok, revlist) {
 		pki_x509 *crt = signer->getBySerial(revok.getSerial());

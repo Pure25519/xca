@@ -14,6 +14,7 @@
 #include "lib/db_crl.h"
 #include "lib/db_key.h"
 #include "lib/db_x509.h"
+#include "lib/importexport.h"
 #include "lib/exception.h"
 #include "lib/issuer_state.h"
 #include "lib/key_context.h"
@@ -60,6 +61,11 @@ class test_service_crl_issuer : public ServiceTestCase
 	void writtenToOneGenerationOnly();
 	void crossCertificateShares();
 	void caWithoutPrivateKey();
+	void newerThanTheReleaseStays();
+	void staleRevocationList();
+	void importedCaKeepsReleased();
+	void healManyKeepsReleased();
+	void failureLeavesNothing();
 	void bulkAuditEntries_data();
 	void bulkAuditEntries();
 };
@@ -514,6 +520,93 @@ void test_service_crl_issuer::caWithoutPrivateKey()
 	QVERIFY(IssuerState::lacksEntries(ca, first));
 }
 
+/* released with audit, revoked again by a program without audit log */
+void test_service_crl_issuer::newerThanTheReleaseStays()
+{
+	pki_x509 *ca = issue("Issuer CA", nullptr, -1, 1825);
+	pki_x509 *a = issue("leaf-a", ca, -1, 90);
+	QVERIFY(ca && a);
+	pki_x509 *nu = renew(ca, "P20Y");
+	QVERIFY(nu);
+	x509rev hold;
+	hold.setReason("Certificate Hold");
+	certs()->revoke(ctx, a, hold);
+	certs()->unrevoke(ctx, a);
+	sql("INSERT INTO revocations (caId, serial, date, invaldate, crlNo, "
+		"reasonBit) VALUES (?, ?, '20260101000000Z', '', 0, 1)",
+		{ ca->getSqlItemId(), a->getSerial().toHex() });
+	QCOMPARE(serials(crl(nu)), QStringList{ a->getSerial().toHex() });
+}
+
+void test_service_crl_issuer::staleRevocationList()
+{
+	pki_x509 *ca = issue("Issuer CA", nullptr, -1, 1825);
+	pki_x509 *a = issue("leaf-a", ca, -1, 90);
+	QVERIFY(ca && a);
+	x509revList opened = ca->getRevList();
+	revoke(a);
+	QString code;
+	try {
+		certs()->setRevocations(ctx, ca, opened, &opened);
+	} catch (serviceError &err) {
+		code = err.code;
+	}
+	QCOMPARE(code, QString("revocations_changed"));
+	QCOMPARE(ca->getRevList().size(), 1);
+}
+
+/* the stored CRL lists what was released before the CA is imported */
+void test_service_crl_issuer::importedCaKeepsReleased()
+{
+	pki_x509 *ca = issue("Issuer CA", nullptr, -1, 1825);
+	pki_x509 *a = issue("leaf-a", ca, -1, 90);
+	QVERIFY(ca && a);
+	x509rev hold;
+	hold.setReason("Certificate Hold");
+	certs()->revoke(ctx, a, hold);
+	QVERIFY(crl(ca));
+	certs()->unrevoke(ctx, a);
+	pki_x509 *nu = renew(ca, "P20Y");
+	QVERIFY(nu);
+	QByteArray der = nu->i2d();
+	certs()->deleteItems(ctx, { nu });
+	pki_x509 *again = new pki_x509();
+	again->d2i(der);
+	again->setIntName("Issuer CA again");
+	ImportSpec spec;
+	spec.items << again;
+	Database.importItems(ctx, spec);
+	QCOMPARE(ca->getRevList().size(), 0);
+}
+
+/* more restored rows than the checkpoint interval do not make the log
+ * look broken to the same heal */
+void test_service_crl_issuer::healManyKeepsReleased()
+{
+	pki_x509 *ca = issue("Issuer CA", nullptr, -1, 1825);
+	pki_x509 *a = issue("zz-leaf", ca, -1, 90);
+	QVERIFY(ca && a);
+	x509revList list;
+	for (int i = 0; i < AuditLog::checkpointInterval() + 20; i++) {
+		x509rev r;
+		r.setSerial(a1int(1000 + i));
+		list << r;
+	}
+	certs()->setRevocations(ctx, ca, list);
+	x509rev hold;
+	hold.setReason("Certificate Hold");
+	certs()->revoke(ctx, a, hold);
+	QVERIFY(crl(ca));
+	certs()->unrevoke(ctx, a);
+	AuditLog::checkpoint(ctx);
+	pki_x509 *nu = renew(ca, "P20Y");
+	QVERIFY(nu);
+	sql("DELETE FROM revocations WHERE caId=?", { nu->getSqlItemId() });
+	sql("DELETE FROM settings WHERE key_=?", { "bxc_issuer_heal" });
+	IssuerState::heal(ctx);
+	QCOMPARE(nu->getRevList().size(), list.size());
+}
+
 void test_service_crl_issuer::bulkAuditEntries_data()
 {
 	QTest::addColumn<int>("before");
@@ -561,6 +654,52 @@ void test_service_crl_issuer::bulkAuditEntries()
 	if (before != 2)
 		QVERIFY(!AuditLog::lastParams(AuditLog::actionCheckpoint)
 				.isEmpty());
+}
+
+/* a write that fails in the middle of the operation leaves neither rows
+ * nor entries */
+void test_service_crl_issuer::failureLeavesNothing()
+{
+	pki_x509 *ca = issue("Issuer CA", nullptr, -1, 1825);
+	QVERIFY(ca);
+	pki_x509 *nu = renew(ca, "P20Y");
+	QVERIFY(nu);
+	int entries = AuditLog::entries().size();
+	x509revList list;
+	for (int i = 0; i < AuditLog::checkpointInterval() * 2; i++) {
+		x509rev r;
+		r.setSerial(a1int(1000 + i));
+		list << r;
+	}
+	/* the batch of audit entries, past the checkpoint interval */
+	sql("CREATE TRIGGER fail_mid BEFORE INSERT ON audit_log "
+		"WHEN NEW.params LIKE '%047E%' "
+		"BEGIN SELECT RAISE(ABORT, 'mid'); END", {});
+	bool failed = false;
+	try {
+		certs()->setRevocations(ctx, ca, list);
+	} catch (errorEx &) {
+		failed = true;
+	}
+	sql("DROP TRIGGER fail_mid", {});
+	QVERIFY(failed);
+	QCOMPARE(ca->getRevList().size(), 0);
+	QCOMPARE(nu->getRevList().size(), 0);
+	/* at most the failure entry of the operation */
+	QVERIFY(AuditLog::entries().size() <= entries + 1);
+	foreach(const AuditEntry &e, AuditLog::entries().mid(entries))
+		QCOMPARE(e.result, QString("failure"));
+	QVERIFY(AuditLog::verify().ok());
+
+	/* a renewal whose issuer state cannot be written */
+	certs()->setRevocations(ctx, ca, list);
+	int certificates = Store.getAll<pki_x509>().size();
+	sql("CREATE TRIGGER fail_rev BEFORE INSERT ON revocations "
+		"BEGIN SELECT RAISE(ABORT, 'rev'); END", {});
+	pki_x509 *none = renew(ca, "P10Y");
+	sql("DROP TRIGGER fail_rev", {});
+	QVERIFY(!none);
+	QCOMPARE(Store.getAll<pki_x509>().size(), certificates);
 }
 
 XCA_SERVICE_TEST_MAIN(test_service_crl_issuer)
