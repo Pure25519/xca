@@ -208,17 +208,23 @@ class test_service_softhsm : public ServiceTestCase
 		p11.logout();
 	}
 
+	/* What putKey() leaves out or changes: barePoint is CKA_EC_POINT
+	 * without the DER OCTET STRING, everyUse is
+	 * CKA_ALWAYS_AUTHENTICATE */
+	enum { noPrivate = 1, noPublic = 2, barePoint = 4, noSign = 8,
+	       everyUse = 16 };
+
 	/* The objects of pk (P-256, Ed25519, or the public object of an RSA
 	 * key) made with PKCS#11 directly, so that the state of the token
-	 * does not depend on store_token(). id is CKA_ID, none if empty;
-	 * barePoint: CKA_EC_POINT without the DER OCTET STRING */
+	 * does not depend on store_token(). id is CKA_ID, none if empty */
 	void putKey(EVP_PKEY *pk, const QByteArray &label, const QByteArray &id,
-		    bool withPrivate = true, bool barePoint = false)
+		    int how = 0)
 	{
 		/* OIDs 1.2.840.10045.3.1.7 and 1.3.101.112 */
 		const QByteArray p256("\x06\x08\x2a\x86\x48\xce\x3d\x03\x01\x07", 10);
 		const QByteArray ed25519("\x06\x03\x2b\x65\x70", 5);
 		int type = EVP_PKEY_get_id(pk);
+		bool withPrivate = !(how & noPrivate);
 		unsigned char buf[80];
 		size_t len = 0;
 		QByteArray point, secret;
@@ -268,9 +274,10 @@ class test_service_softhsm : public ServiceTestCase
 					ed ? CKK_EC_EDWARDS : CKK_EC) <<
 				pk11_attr_data(CKA_EC_PARAMS, ed ? ed25519 : p256) <<
 				pk11_attr_data(CKA_EC_POINT,
-					barePoint ? point : octetString(point));
+					how & barePoint ? point : octetString(point));
 		}
-		p11.createObject(pub);
+		if (!(how & noPublic))
+			p11.createObject(pub);
 
 		if (withPrivate) {
 			bool ed = type == EVP_PKEY_ED25519;
@@ -280,12 +287,15 @@ class test_service_softhsm : public ServiceTestCase
 					ed ? CKK_EC_EDWARDS : CKK_EC) <<
 				pk11_attr_bool(CKA_TOKEN, true) <<
 				pk11_attr_bool(CKA_PRIVATE, true) <<
-				pk11_attr_bool(CKA_SIGN, true) <<
+				pk11_attr_bool(CKA_SIGN, !(how & noSign)) <<
 				pk11_attr_data(CKA_LABEL, label) <<
 				pk11_attr_data(CKA_EC_PARAMS, ed ? ed25519 : p256) <<
 				pk11_attr_data(CKA_VALUE, secret);
 			if (!id.isEmpty())
 				priv << pk11_attr_data(CKA_ID, id);
+			if (how & everyUse)
+				priv << pk11_attr_bool(
+					CKA_ALWAYS_AUTHENTICATE, true);
 			p11.createObject(priv);
 		}
 		p11.logout();
@@ -386,6 +396,16 @@ class test_service_softhsm : public ServiceTestCase
 	void renameUnderSharedIdRenamesOnlyThisKey();
 	void failedPrivateStoreLeavesNothing_data();
 	void failedPrivateStoreLeavesNothing();
+	void anotherPrivateKeyIsNotThisKey_data();
+	void anotherPrivateKeyIsNotThisKey();
+	void renameNeverTouchesAnotherPrivateKey_data();
+	void renameNeverTouchesAnotherPrivateKey();
+	void deleteNeverTouchesAnotherPrivateKey_data();
+	void deleteNeverTouchesAnotherPrivateKey();
+	void unsignableKeyIsNoProof();
+	void unidentifiableKeyIsNotDeleted();
+	void occupiedSlotIsRefused();
+	void everyUseKeyIsProven();
 };
 
 void test_service_softhsm::initTestCase()
@@ -837,7 +857,7 @@ void test_service_softhsm::publicKeyAloneIsNotTheKey()
 	emptyToken();
 	pki_key *soft = keys()->newKey(ctx, keyjob(type), "BTD-334 half");
 	QVERIFY(soft);
-	putKey(soft->getPubKey(), "BTD-334 half", QByteArray("\x01", 1), false);
+	putKey(soft->getPubKey(), "BTD-334 half", QByteArray("\x01", 1), noPrivate);
 
 	pki_scard card("BTD-334 half");
 	{
@@ -881,7 +901,7 @@ void test_service_softhsm::dsaKeysSharingParameters()
 
 void test_service_softhsm::foreignEd25519KeyIsNotThisKey_data()
 {
-	QTest::addColumn<bool>("barePoint");
+	QTest::addColumn<bool>("bare");
 	QTest::newRow("DER point") << false;
 	QTest::newRow("bare point") << true;
 }
@@ -890,11 +910,11 @@ void test_service_softhsm::foreignEd25519KeyIsNotThisKey_data()
  * it must not claim that it is there already */
 void test_service_softhsm::foreignEd25519KeyIsNotThisKey()
 {
-	QFETCH(bool, barePoint);
+	QFETCH(bool, bare);
 	emptyToken();
 	PKey foreign = newPKey("ED25519");
-	putKey(foreign.get(), "BTD-334 foreign", QByteArray("\x02", 1), true,
-	       barePoint);
+	putKey(foreign.get(), "BTD-334 foreign", QByteArray("\x02", 1),
+	       bare ? barePoint : 0);
 	pki_key *soft = keys()->newKey(ctx, keyjob("ED25519"), "BTD-334 ed");
 	QVERIFY(soft);
 
@@ -921,13 +941,13 @@ void test_service_softhsm::ownEd25519KeyIsAlreadyThere_data()
 /* The Ed25519 key itself on the token (put there by another tool) */
 void test_service_softhsm::ownEd25519KeyIsAlreadyThere()
 {
-	QFETCH(bool, barePoint);
+	QFETCH(bool, bare);
 	emptyToken();
 	pki_key *soft = keys()->newKey(ctx, keyjob("ED25519"), "BTD-334 ed own");
 	QVERIFY(soft);
 	PKey priv(soft->decryptKey(), &EVP_PKEY_free);
-	putKey(priv.get(), "BTD-334 ed own", QByteArray("\x03", 1), true,
-	       barePoint);
+	putKey(priv.get(), "BTD-334 ed own", QByteArray("\x03", 1),
+	       bare ? barePoint : 0);
 
 	pki_scard card("BTD-334 ed own");
 	warning->expectMessage("already on the token");
@@ -1086,6 +1106,188 @@ void test_service_softhsm::failedPrivateStoreLeavesNothing()
 	QCOMPARE(token.labels(CKO_PRIVATE_KEY),
 		 QStringList({ "BTD-334 refused" }));
 	QCOMPARE(leftover, QStringList());
+}
+
+void test_service_softhsm::anotherPrivateKeyIsNotThisKey_data()
+{
+	deleteUnderSharedIdRemovesOnlyThisKey_data();
+}
+
+/* The private key object of another key and the public one of this key
+ * under one CKA_ID, or both without one: equal IDs prove nothing, the key
+ * is not on the token */
+void test_service_softhsm::anotherPrivateKeyIsNotThisKey()
+{
+	QFETCH(QByteArray, id);
+	emptyToken();
+	pki_key *soft = keys()->newKey(ctx, keyjob("EC:prime256v1"),
+				       "BTD-334 mixed b");
+	QVERIFY(soft);
+	PKey pub = publicPart(soft), other = newPKey("EC", "P-256");
+	putKey(other.get(), "BTD-334 mixed a", id, noPublic);
+	putKey(pub.get(), "BTD-334 mixed b", id, noPrivate);
+
+	QCOMPARE(moveToToken(soft), QString());
+	QCOMPARE(token.labels(CKO_PRIVATE_KEY),
+		 QStringList({ "BTD-334 mixed a", "BTD-334 mixed b" }));
+	QVERIFY(signsOnToken(pub.get(), "BTD-334 mixed b"));
+}
+
+void test_service_softhsm::renameNeverTouchesAnotherPrivateKey_data()
+{
+	deleteUnderSharedIdRemovesOnlyThisKey_data();
+}
+
+void test_service_softhsm::renameNeverTouchesAnotherPrivateKey()
+{
+	QFETCH(QByteArray, id);
+	emptyToken();
+	PKey a = newPKey("EC", "P-256"), b = newPKey("EC", "P-256");
+	putKey(a.get(), "BTD-334 mix a", id, noPublic);
+	putKey(b.get(), "BTD-334 mix b", id, noPrivate);
+	TokenObjects list;
+	pki_base *card = fromToken(list, CKO_PUBLIC_KEY, "BTD-334 mix b");
+	QVERIFY(card);
+
+	QString code;
+	{
+		TokenPinScope pin;
+		code = codeOf([&] {
+			list.rename(ctx, card, "BTD-334 renamed");
+		});
+	}
+	QCOMPARE(code, QString("token_key_ambiguous"));
+	QCOMPARE(token.labels(CKO_PRIVATE_KEY),
+		 QStringList({ "BTD-334 mix a" }));
+	QCOMPARE(token.labels(CKO_PUBLIC_KEY),
+		 QStringList({ "BTD-334 mix b" }));
+	AuditEntry e = last();
+	QCOMPARE(e.action, QString("object.rename"));
+	QCOMPARE(e.result, QString("failure"));
+	QCOMPARE(e.errorCode, QString("token_key_ambiguous"));
+}
+
+void test_service_softhsm::deleteNeverTouchesAnotherPrivateKey_data()
+{
+	deleteUnderSharedIdRemovesOnlyThisKey_data();
+}
+
+void test_service_softhsm::deleteNeverTouchesAnotherPrivateKey()
+{
+	QFETCH(QByteArray, id);
+	emptyToken();
+	PKey a = newPKey("EC", "P-256"), b = newPKey("EC", "P-256");
+	putKey(a.get(), "BTD-334 mix a", id, noPublic);
+	putKey(b.get(), "BTD-334 mix b", id, noPrivate);
+	TokenObjects list;
+	pki_base *card = fromToken(list, CKO_PUBLIC_KEY, "BTD-334 mix b");
+	QVERIFY(card);
+
+	warning->expectQuestion(true);
+	QString code;
+	{
+		TokenPinScope pin;
+		code = codeOf([&] {
+			slotid slot = token.slot();
+			db_token::deleteOnToken(ctx, card, &slot);
+		});
+	}
+	QCOMPARE(code, QString("token_key_ambiguous"));
+	QCOMPARE(token.labels(CKO_PRIVATE_KEY),
+		 QStringList({ "BTD-334 mix a" }));
+	AuditEntry e = last();
+	QCOMPARE(e.action, QString("object.delete"));
+	QCOMPARE(e.result, QString("failure"));
+	QCOMPARE(e.errorCode, QString("token_key_ambiguous"));
+}
+
+/* A private key object the token does not sign with is no usable key: the
+ * software key is stored as its own copy before it is replaced */
+void test_service_softhsm::unsignableKeyIsNoProof()
+{
+	emptyToken();
+	pki_key *soft = keys()->newKey(ctx, keyjob("EC:prime256v1"),
+				       "BTD-334 new");
+	QVERIFY(soft);
+	PKey priv(soft->decryptKey(), &EVP_PKEY_free), pub = publicPart(soft);
+	putKey(priv.get(), "BTD-334 old", QByteArray("\x05", 1), noSign);
+
+	QCOMPARE(moveToToken(soft), QString());
+	QCOMPARE(token.labels(CKO_PRIVATE_KEY),
+		 QStringList({ "BTD-334 new", "BTD-334 old" }));
+	QVERIFY(signsOnToken(pub.get(), "BTD-334 new"));
+}
+
+/* Only a signature tells which private key object belongs to an EC public
+ * key: without one nothing is deleted */
+void test_service_softhsm::unidentifiableKeyIsNotDeleted()
+{
+	emptyToken();
+	PKey a = newPKey("EC", "P-256");
+	putKey(a.get(), "BTD-334 mute", QByteArray("\x06", 1), noSign);
+	TokenObjects list;
+	pki_base *card = fromToken(list, CKO_PUBLIC_KEY, "BTD-334 mute");
+	QVERIFY(card);
+
+	warning->expectQuestion(true);
+	QString code;
+	{
+		TokenPinScope pin;
+		code = codeOf([&] {
+			slotid slot = token.slot();
+			db_token::deleteOnToken(ctx, card, &slot);
+		});
+	}
+	QCOMPARE(code, QString("token_key_ambiguous"));
+	QCOMPARE(token.labels(CKO_PRIVATE_KEY),
+		 QStringList({ "BTD-334 mute" }));
+	QCOMPARE(token.labels(CKO_PUBLIC_KEY),
+		 QStringList({ "BTD-334 mute" }));
+}
+
+/* A fixed key slot that holds a key: nothing is written there, a write
+ * would destroy it. SoftHSM has no fixed slots, a test seam chooses the
+ * CKA_ID */
+void test_service_softhsm::occupiedSlotIsRefused()
+{
+	emptyToken();
+	PKey a = newPKey("EC", "P-256");
+	QByteArray id("\x09", 1);
+	putKey(a.get(), "BTD-334 slot a", id);
+	pki_key *soft = keys()->newKey(ctx, keyjob("EC:prime256v1"),
+				       "BTD-334 slot b");
+	QVERIFY(soft);
+
+	TestSeams::forceNextKeyId(id);
+	pki_scard card("BTD-334 slot b");
+	QString code;
+	{
+		TokenPinScope pin;
+		code = codeOf([&] { card.store_token(token.slot(), soft); });
+	}
+	QCOMPARE(code, QString("token_slot_occupied"));
+	QCOMPARE(token.labels(CKO_PRIVATE_KEY),
+		 QStringList({ "BTD-334 slot a" }));
+	QCOMPARE(token.labels(CKO_PUBLIC_KEY),
+		 QStringList({ "BTD-334 slot a" }));
+}
+
+/* A key that asks for the PIN at every use, as in YubiKey slot 9c, is
+ * proven too */
+void test_service_softhsm::everyUseKeyIsProven()
+{
+	emptyToken();
+	pki_key *soft = keys()->newKey(ctx, keyjob("EC:prime256v1"),
+				       "BTD-334 every use");
+	QVERIFY(soft);
+	PKey priv(soft->decryptKey(), &EVP_PKEY_free);
+	putKey(priv.get(), "BTD-334 every use", QByteArray("\x0a", 1),
+	       everyUse);
+
+	warning->expectMessage("already on the token");
+	QCOMPARE(moveToToken(soft), QString());
+	QCOMPARE(token.labels(CKO_PRIVATE_KEY),
+		 QStringList({ "BTD-334 every use" }));
 }
 
 XCA_SERVICE_TEST_MAIN(test_service_softhsm)

@@ -873,6 +873,14 @@ pk11_attr_data pki_scard::select_id(const pkcs11 &p11) const
 	tkInfo ti = p11.tokenInfo();
 	pk11_attr_data new_id(CKA_ID);
 
+#ifdef BXC_PKI_TEST_SEAMS
+	QByteArray forced = TestSeams::forcedKeyId();
+	if (!forced.isEmpty()) {
+		new_id.setValue((const unsigned char *)forced.constData(),
+				forced.size());
+		return new_id;
+	}
+#endif
 	QList<QStringList> fixed_ids = ti.fixed_ids();
 	if (fixed_ids.size() > 0)
 		new_id = fixedSlotId(ti.model(), fixed_ids);

@@ -80,4 +80,18 @@ bool TestSeams::privateKeyCreateFails()
 	return fail;
 }
 
+static QByteArray nextKeyId;
+
+void TestSeams::forceNextKeyId(const QByteArray &id)
+{
+	nextKeyId = id;
+}
+
+QByteArray TestSeams::forcedKeyId()
+{
+	QByteArray id = nextKeyId;
+	nextKeyId.clear();
+	return id;
+}
+
 #endif

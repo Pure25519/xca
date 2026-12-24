@@ -122,6 +122,7 @@ class test_service_token_replace : public ServiceTestCase
 	void failedStoreKeepsSoftwareKey();
 	void replacementMovesLinks();
 	void anotherKeyNeverReplaces();
+	void unprovenKeyNeverReplaces();
 };
 
 void test_service_token_replace::cleanup()
@@ -234,6 +235,27 @@ void test_service_token_replace::anotherKeyNeverReplaces()
 	QCOMPARE(added[0].result, QString("failure"));
 	QCOMPARE(added[0].errorCode, QString("token_key_mismatch"));
 	QCOMPARE(added[0].objectId, id);
+}
+
+/* A card key the token has not signed with: the same public key is no
+ * proof that the private key is there (BTD-334) */
+void test_service_token_replace::unprovenKeyNeverReplaces()
+{
+	keyWithLinks();
+	QString id = key->getSqlItemId().toString();
+
+	tokenCopy *card = new tokenCopy("BTD-217 key", key);
+	QString code;
+	try {
+		Database.model<db_key>()->replaceWithToken(ctx, key, card);
+	} catch (serviceError &err) {
+		code = err.code;
+	}
+	QCOMPARE(code, QString("token_key_unproven"));
+	delete card;
+	QCOMPARE(value(QString("SELECT del FROM items WHERE id=%1").arg(id))
+			.toInt(), 0);
+	QCOMPARE(value("SELECT COUNT(*) FROM tokens").toInt(), 0);
 }
 
 XCA_SERVICE_TEST_MAIN(test_service_token_replace)
