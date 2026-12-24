@@ -652,6 +652,8 @@ QStringList IssuerState::sync(const ServiceContext &ctx, pki_x509 *ca,
 
 	/* the newest revoke or unrevoke per serial, and the newest revoke */
 	QHash<QString, const AuditEntry *> newest, revoked;
+	/* every reason the log ever revoked the serial for */
+	QHash<QString, QSet<int> > reasons;
 	if (full || anyUneven) {
 		for (const AuditEntry &e : history.entries()) {
 			if (e.result != "success" ||
@@ -665,8 +667,11 @@ QStringList IssuerState::sync(const ServiceContext &ctx, pki_x509 *ca,
 			a1int serial;
 			serial.setHex(e.params.value("serial").toString());
 			newest[serial.toHex()] = &e;
-			if (e.action != AuditLog::actionUnrevoke)
+			if (e.action != AuditLog::actionUnrevoke) {
 				revoked[serial.toHex()] = &e;
+				reasons[serial.toHex()] << e.params
+						.value("reason_bit").toInt();
+			}
 		}
 		/* before the first write of this sync: its own unsigned
 		 * entries would count against the log */
@@ -696,9 +701,16 @@ QStringList IssuerState::sync(const ServiceContext &ctx, pki_x509 *ca,
 		for (pki_crl *crl : sources) {
 			for (const x509rev &rev : crlRevocations(crl, ca)) {
 				QString hex = rev.getSerial().toHex();
-				if (!want.contains(hex))
+				if (!want.contains(hex)) {
 					add(hex, Source{ "crl",
 						revocationRow(), rev });
+					continue;
+				}
+				/* of several CRLs the latest revocation */
+				if (QString(want[hex].from) == "crl" &&
+				    (QDateTime)x509rev(rev).getDate() >
+				    (QDateTime)want[hex].value().getDate())
+					want[hex].rev = rev;
 			}
 			a1int num;
 			qint64 n;
@@ -732,14 +744,17 @@ QStringList IssuerState::sync(const ServiceContext &ctx, pki_x509 *ca,
 		auto released = [&]() {
 			QDateTime at = QDateTime::fromString(last->time,
 							Qt::ISODate);
-			const AuditEntry *before = revoked.value(hex);
+			if (want.contains(hex) &&
+			    QString(want[hex].from) == "crl" &&
+			    (QDateTime)want[hex].value().getDate() > at)
+				return false;
 			for (const auto &h : have) {
 				if (!h.contains(hex))
 					continue;
 				x509rev rev = h[hex].rev();
-				if ((QDateTime)rev.getDate() > at || (before &&
-				    rev.getReasonBit() != before->params
-						.value("reason_bit").toInt()))
+				if ((QDateTime)rev.getDate() > at ||
+				    (reasons.contains(hex) && !reasons[hex]
+						.contains(rev.getReasonBit())))
 					return false;
 			}
 			return true;
