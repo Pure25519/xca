@@ -18,6 +18,9 @@
 #include "func.h"
 #include "XcaPresentation.h"
 
+class Passwd;
+class pass_info;
+
 void waitcursor(int start, int line);
 #define WAITCURSOR_START waitcursor(1, __LINE__);
 #define WAITCURSOR_END waitcursor(0, __LINE__);
@@ -195,7 +198,18 @@ class pkcs11
 		void getRandom();
 		void logout();
 		bool needsLogin(bool so);
-		void login(unsigned char *pin, unsigned long pinlen, bool so);
+		void login(unsigned char *pin, unsigned long pinlen,
+			unsigned long user);
+		/* Ask for the PIN, on the pin pad if the token has one, and
+		 * log in as user. False if the input was aborted. */
+		bool promptLogin(pass_info &p, unsigned long user, Passwd &pin);
+		/* The PIN for the next signature of a key with
+		 * CKA_ALWAYS_AUTHENTICATE */
+		void contextLogin();
+		/* The signature of data with the private key object, empty
+		 * if the token does not sign with it (BTD-334) */
+		QByteArray sign(CK_OBJECT_HANDLE object,
+			unsigned long mechanism, const QByteArray &data);
 
 		void setPin(unsigned char *oldPin, unsigned long oldPinLen,
 			unsigned char *pin, unsigned long pinLen);

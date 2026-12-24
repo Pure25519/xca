@@ -168,9 +168,9 @@ bool pkcs11::needsLogin(bool so)
 	return true;
 }
 
-void pkcs11::login(unsigned char *pin, unsigned long pinlen, bool so)
+void pkcs11::login(unsigned char *pin, unsigned long pinlen,
+		unsigned long user)
 {
-	unsigned long user = so ? CKU_SO : CKU_USER;
 	CK_RV rv;
 
 	p11slot.isValid();
@@ -181,24 +181,88 @@ void pkcs11::login(unsigned char *pin, unsigned long pinlen, bool so)
 
 class pinPadLoginThread: public QThread
 {
-	bool so;
+	unsigned long user;
 	pkcs11 *p11;
     public:
 	errorEx err;
-	pinPadLoginThread(pkcs11 *_p11, bool _so) : QThread()
+	pinPadLoginThread(pkcs11 *_p11, unsigned long _user) : QThread()
 	{
-		so = _so;
+		user = _user;
 		p11 = _p11;
 	}
 	void run()
 	{
 		try {
-			p11->login(NULL, 0, so);
+			p11->login(NULL, 0, user);
 		} catch (errorEx &e) {
 			err = e;
 		}
 	}
 };
+
+bool pkcs11::promptLogin(pass_info &p, unsigned long user, Passwd &pin)
+{
+	if (tokenInfo().protAuthPath()) {
+		pin = ""; // Indicate success
+		pinPadLoginThread ppt(this, user);
+		PwDialogCore::pinPadLogin(&p, &ppt);
+		if (!ppt.err.isEmpty())
+			throw errorEx(ppt.err);
+	} else {
+		if (PwDialogCore::execute(&p, &pin, false) != 1)
+			return false;
+		login(pin.constUchar(), pin.size(), user);
+	}
+	return true;
+}
+
+void pkcs11::contextLogin()
+{
+	Passwd pin;
+	pass_info p(XCA_TITLE, QObject::tr(
+		"Please enter the PIN of the token %1").arg(tokenInfo().label()));
+
+	p.setPin();
+	if (!promptLogin(p, CKU_CONTEXT_SPECIFIC, pin))
+		throw errorEx(QObject::tr("PIN input aborted"));
+}
+
+QByteArray pkcs11::sign(CK_OBJECT_HANDLE object, unsigned long m,
+		const QByteArray &data)
+{
+	CK_MECHANISM mech = { m, NULL_PTR, 0 };
+	/* room for RSA 16384 */
+	QByteArray sig(2048, 0);
+	CK_ULONG size = sig.size();
+	bool everyUse = false;
+	CK_RV rv;
+
+	try {
+		pk11_attr_data always(CKA_ALWAYS_AUTHENTICATE);
+		loadAttribute(always, object);
+		QByteArray value = always.getData();
+		everyUse = !value.isEmpty() && value[0];
+	} catch (errorEx &err) {
+		qDebug() << "No CKA_ALWAYS_AUTHENTICATE:" << err.getString();
+	}
+
+	p11slot.isValid();
+	CALL_P11_C(p11slot.lib, C_SignInit, session, &mech, object);
+	if (rv == CKR_OK) {
+		/* e.g. YubiKey slot 9c */
+		if (everyUse)
+			contextLogin();
+		CALL_P11_C(p11slot.lib, C_Sign, session,
+			(CK_BYTE *)data.constData(), data.size(),
+			(CK_BYTE *)sig.data(), &size);
+	}
+	if (rv != CKR_OK) {
+		qDebug() << "C_Sign:" << pk11errorString(rv);
+		return QByteArray();
+	}
+	sig.resize(size);
+	return sig;
+}
 
 bool pkcs11::tokenLoginForModification()
 {
@@ -221,17 +285,8 @@ QString pkcs11::tokenLogin(const QString &name, bool so, bool force)
 	if (force || need_login) {
 		if (!need_login)
 			logout();
-		if (tokenInfo().protAuthPath()) {
-			pin = ""; // Indicate success
-			pinPadLoginThread ppt(this, so);
-			PwDialogCore::pinPadLogin(&p, &ppt);
-			if (!ppt.err.isEmpty())
-				throw errorEx(ppt.err);
-		} else {
-			if (PwDialogCore::execute(&p, &pin, false) != 1)
-				return QString();
-			login(pin.constUchar(), pin.size(), so);
-		}
+		if (!promptLogin(p, so ? CKU_SO : CKU_USER, pin))
+			return QString();
 	} else {
 		return QString("");
 	}

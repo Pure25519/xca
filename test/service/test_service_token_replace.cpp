@@ -53,6 +53,12 @@ class tokenCopy : public pki_scard
 		card_manufacturer = "BTD-217";
 		card_model = "test";
 		slot_label = "BTD-217 slot";
+		/* as store_token() leaves it */
+		key_proven = true;
+	}
+	void unprove()
+	{
+		key_proven = false;
 	}
 };
 
@@ -245,6 +251,7 @@ void test_service_token_replace::unprovenKeyNeverReplaces()
 	QString id = key->getSqlItemId().toString();
 
 	tokenCopy *card = new tokenCopy("BTD-217 key", key);
+	card->unprove();
 	QString code;
 	try {
 		Database.model<db_key>()->replaceWithToken(ctx, key, card);
