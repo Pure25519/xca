@@ -377,11 +377,13 @@ class test_service_softhsm : public ServiceTestCase
 	void foreignEd25519KeyIsNotThisKey();
 	void ownEd25519KeyIsAlreadyThere_data();
 	void ownEd25519KeyIsAlreadyThere();
-	void deleteRefusesWhenNotUnique_data();
-	void deleteRefusesWhenNotUnique();
+	void deleteUnderSharedIdRemovesOnlyThisKey_data();
+	void deleteUnderSharedIdRemovesOnlyThisKey();
+	void deleteFromKeyListRemovesOnlyThisKey_data();
+	void deleteFromKeyListRemovesOnlyThisKey();
 	void deleteRemovesOnlyThisKey();
-	void renameRefusesWhenNotUnique_data();
-	void renameRefusesWhenNotUnique();
+	void renameUnderSharedIdRenamesOnlyThisKey_data();
+	void renameUnderSharedIdRenamesOnlyThisKey();
 	void failedPrivateStoreLeavesNothing_data();
 	void failedPrivateStoreLeavesNothing();
 };
@@ -936,16 +938,16 @@ void test_service_softhsm::ownEd25519KeyIsAlreadyThere()
 	QCOMPARE(EVP_PKEY_eq(card.getPubKey(), soft->getPubKey()), 1);
 }
 
-void test_service_softhsm::deleteRefusesWhenNotUnique_data()
+void test_service_softhsm::deleteUnderSharedIdRemovesOnlyThisKey_data()
 {
 	QTest::addColumn<QByteArray>("id");
 	QTest::newRow("same CKA_ID") << QByteArray("\x07", 1);
 	QTest::newRow("no CKA_ID") << QByteArray();
 }
 
-/* Which private key object belongs to which public one is unknown: nothing
- * is deleted, and the refusal is audited */
-void test_service_softhsm::deleteRefusesWhenNotUnique()
+/* CKA_ID does not tell the private key objects apart, their signatures do:
+ * only this key is deleted (audit D3P11-2) */
+void test_service_softhsm::deleteUnderSharedIdRemovesOnlyThisKey()
 {
 	QFETCH(QByteArray, id);
 	emptyToken();
@@ -957,21 +959,51 @@ void test_service_softhsm::deleteRefusesWhenNotUnique()
 	QVERIFY(card);
 
 	warning->expectQuestion(true);
-	QString code;
 	{
 		TokenPinScope pin;
-		code = codeOf([&] {
-			slotid slot = token.slot();
-			db_token::deleteOnToken(ctx, card, &slot);
-		});
+		slotid slot = token.slot();
+		TRY(db_token::deleteOnToken(ctx, card, &slot));
 	}
-	QCOMPARE(code, QString("token_key_ambiguous"));
-	QCOMPARE(token.labels(CKO_PRIVATE_KEY).size(), 2);
-	QCOMPARE(token.labels(CKO_PUBLIC_KEY).size(), 2);
+	QCOMPARE(token.labels(CKO_PRIVATE_KEY),
+		 QStringList({ "BTD-334 del b" }));
+	QCOMPARE(token.labels(CKO_PUBLIC_KEY),
+		 QStringList({ "BTD-334 del b" }));
 	AuditEntry e = last();
 	QCOMPARE(e.action, QString("object.delete"));
-	QCOMPARE(e.result, QString("failure"));
-	QCOMPARE(e.errorCode, QString("token_key_ambiguous"));
+	QCOMPARE(e.result, QString("success"));
+}
+
+void test_service_softhsm::deleteFromKeyListRemovesOnlyThisKey_data()
+{
+	deleteUnderSharedIdRemovesOnlyThisKey_data();
+}
+
+/* The same through the key list, delete with the token object */
+void test_service_softhsm::deleteFromKeyListRemovesOnlyThisKey()
+{
+	QFETCH(QByteArray, id);
+	emptyToken();
+	pki_key *soft = keys()->newKey(ctx, keyjob("EC:prime256v1"),
+				       "BTD-334 list a");
+	QVERIFY(soft);
+	PKey a(soft->decryptKey(), &EVP_PKEY_free);
+	PKey b = newPKey("EC", "P-256");
+	putKey(a.get(), "BTD-334 list a", id);
+	putKey(b.get(), "BTD-334 list b", id);
+	warning->expectMessage("already on the token");
+	QCOMPARE(moveToToken(soft), QString());
+	pki_base *stored = keys()->getByName("BTD-334 list a");
+	QVERIFY(stored);
+
+	warning->expectQuestion(true);
+	{
+		TokenPinScope pin;
+		TRY(keys()->deleteItems(ctx, { stored }, true));
+	}
+	QCOMPARE(token.labels(CKO_PRIVATE_KEY),
+		 QStringList({ "BTD-334 list b" }));
+	QCOMPARE(token.labels(CKO_PUBLIC_KEY),
+		 QStringList({ "BTD-334 list b" }));
 }
 
 /* Keys of one curve with their own CKA_ID, and a single key without one:
@@ -999,12 +1031,12 @@ void test_service_softhsm::deleteRemovesOnlyThisKey()
 	QCOMPARE(token.labels(CKO_PUBLIC_KEY), QStringList({ "BTD-334 one b" }));
 }
 
-void test_service_softhsm::renameRefusesWhenNotUnique_data()
+void test_service_softhsm::renameUnderSharedIdRenamesOnlyThisKey_data()
 {
-	deleteRefusesWhenNotUnique_data();
+	deleteUnderSharedIdRemovesOnlyThisKey_data();
 }
 
-void test_service_softhsm::renameRefusesWhenNotUnique()
+void test_service_softhsm::renameUnderSharedIdRenamesOnlyThisKey()
 {
 	QFETCH(QByteArray, id);
 	emptyToken();
@@ -1016,21 +1048,16 @@ void test_service_softhsm::renameRefusesWhenNotUnique()
 	pki_base *card = fromToken(list, CKO_PUBLIC_KEY, "BTD-334 ren b");
 	QVERIFY(card);
 
-	QString code;
 	{
 		TokenPinScope pin;
-		code = codeOf([&] {
-			list.rename(ctx, card, "BTD-334 renamed");
-		});
+		TRY(list.rename(ctx, card, "BTD-334 renamed"));
 	}
-	QCOMPARE(code, QString("token_key_ambiguous"));
-	QStringList both({ "BTD-334 ren a", "BTD-334 ren b" });
-	QCOMPARE(token.labels(CKO_PRIVATE_KEY), both);
-	QCOMPARE(token.labels(CKO_PUBLIC_KEY), both);
+	QStringList labels({ "BTD-334 ren a", "BTD-334 renamed" });
+	QCOMPARE(token.labels(CKO_PRIVATE_KEY), labels);
+	QCOMPARE(token.labels(CKO_PUBLIC_KEY), labels);
 	AuditEntry e = last();
 	QCOMPARE(e.action, QString("object.rename"));
-	QCOMPARE(e.result, QString("failure"));
-	QCOMPARE(e.errorCode, QString("token_key_ambiguous"));
+	QCOMPARE(e.result, QString("success"));
 }
 
 void test_service_softhsm::failedPrivateStoreLeavesNothing_data()
