@@ -1016,8 +1016,8 @@ void test_service_softhsm::deleteFromKeyListRemovesOnlyThisKey()
 	QCOMPARE(moveToToken(soft), QString());
 	pki_base *stored = keys()->getByName("BTD-334 list a");
 	QVERIFY(stored);
-	/* XCA finds the private key it was replaced by, although the other
-	 * key has the same CKA_ID */
+	/* XCA takes the key for use, although the other one has the same
+	 * CKA_ID; under ASan this is the check of its session */
 	{
 		TokenPinScope pin;
 		pki_key *card = static_cast<pki_key *>(stored);

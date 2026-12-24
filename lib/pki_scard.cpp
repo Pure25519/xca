@@ -850,8 +850,8 @@ void pki_scard::store_token(const slotid &slot, EVP_PKEY *pkey)
 	if (!p11.tokenLoginForModification())
 		throw errorEx(tr("PIN input aborted"));
 
-	/* all or nothing: what was written is removed again unless the key
-	 * signs on the token afterwards */
+	/* what was written is removed again, where the token can, unless the
+	 * key signs on the token afterwards */
 	QList<CK_OBJECT_HANDLE> created;
 	try {
 		try {
@@ -1094,27 +1094,22 @@ EVP_PKEY *pki_scard::decryptKey() const
 	if (!prepare_card(&slot_id))
 		throw errorEx(tr("Failed to find the key on the token"));
 
-	pkcs11 *p11 = new pkcs11();
-	p11->startSession(slot_id);
-	if (p11->tokenLogin(card_label, false).isNull()) {
-		delete p11;
+	/* the key returned below needs nothing of this session (BTD-17) */
+	pkcs11 p11;
+	p11.startSession(slot_id);
+	if (p11.tokenLogin(card_label, false).isNull())
 		throw errorEx(tr("Invalid Pin for the token"));
-	}
 	pk11_attlist atts = objectAttributes(true);
-	QList<CK_OBJECT_HANDLE> priv_objects = p11->objectList(atts);
+	QList<CK_OBJECT_HANDLE> priv_objects = p11.objectList(atts);
 	/* curve and CKA_ID may be shared: then the signature tells (BTD-334) */
 	if (priv_objects.count() > 1)
-		priv_objects = findOnToken(*this, *p11, key, getIdAttr()).priv;
-	if (priv_objects.isEmpty()) {
-		delete p11;
+		priv_objects = findOnToken(*this, p11, key, getIdAttr()).priv;
+	if (priv_objects.isEmpty())
 		throw errorEx(tr("Failed to find the key on the token"));
-	}
-	EVP_PKEY *pkey = p11->getPrivateKey(key, priv_objects[0]);
+	EVP_PKEY *pkey = p11.getPrivateKey(key, priv_objects[0]);
 
-	if (!pkey) {
-		delete p11;
+	if (!pkey)
 		throw errorEx(tr("Failed to initialize the key on the token"));
-	}
 	pki_openssl_error();
 	return pkey;
 }
