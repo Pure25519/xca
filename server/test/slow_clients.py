@@ -444,14 +444,16 @@ try:
         t.start()
     time.sleep(1)
     rt = 2
-    limit = rt * (1 + 6) + 4 * rt
+    # 6 rounds of the queue: the deadline and its credit, then at most one
+    # full queue ahead of the last byte, each job a read_timeout_s long
+    limit = rt * (1 + 6) + rt * 6
     raw = REQUEST + b"X-A: " + b"a" * 1000
     pieces = (slow.record(raw[n:n + 1]) for n in range(len(raw)))
-    took = drip(slow.s, pieces, limit, 0.1)
+    took = drip(slow.s, pieces, 2 * limit, 0.1)
     done.set()
-    check(took is not None and took > 2 * rt,
+    check(took is not None and 2 * rt < took < limit,
           "a dripped request behind a busy worker: closed after %s s, read_timeout_s %d, limit %d s"
-          % ("more than %d" % limit if took is None else "%.1f" % took, rt, limit))
+          % ("more than %d" % (2 * limit) if took is None else "%.1f" % took, rt, limit))
     slow.s.close()
     for t in blockers:
         t.join()
