@@ -10,11 +10,22 @@
  * The process maps exactly one libcrypto, libcrypto.so.4, also with the
  * module loaded (one-libcrypto, BTD-251), and no PIN shows in a message
  * or in the audit log.
+ *
+ * A key on the token is the software key only if the public key is equal
+ * and the private key object is there; delete and rename never touch
+ * another key (BTD-334).
  */
+
+#include <functional>
+#include <memory>
 
 #include <QJsonObject>
 #include <QSqlQuery>
 
+#include <openssl/bn.h>
+#include <openssl/core_names.h>
+#include <openssl/dsa.h>
+#include <openssl/ecdsa.h>
 #include <openssl/evp.h>
 
 #include "lib/audit.h"
@@ -55,6 +66,42 @@ class TokenObjects : public db_token
 	try { __VA_ARGS__; } catch (errorEx &err) { \
 		QFAIL(CCHAR("unexpected error: " + err.getString())); \
 	} } while (0)
+
+/* The error code of a service call, "" if it succeeded */
+static QString codeOf(const std::function<void()> &call)
+{
+	try {
+		call();
+	} catch (serviceError &err) {
+		return err.code;
+	} catch (errorEx &err) {
+		return "untyped: " + err.getString();
+	}
+	return QString();
+}
+
+using PKey = std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)>;
+
+static PKey newPKey(const char *type, const char *curve = nullptr)
+{
+	return PKey(curve ? EVP_PKEY_Q_keygen(nullptr, nullptr, type, curve) :
+		EVP_PKEY_Q_keygen(nullptr, nullptr, type), &EVP_PKEY_free);
+}
+
+/* Another reference: the software key of the database is freed by the
+ * replacement */
+static PKey publicPart(pki_key *key)
+{
+	EVP_PKEY_up_ref(key->getPubKey());
+	return PKey(key->getPubKey(), &EVP_PKEY_free);
+}
+
+/* A DER OCTET STRING of less than 128 bytes */
+static QByteArray octetString(const QByteArray &content)
+{
+	return QByteArray(1, '\x04') + QByteArray(1, char(content.size())) +
+		content;
+}
 
 class test_service_softhsm : public ServiceTestCase
 {
@@ -149,6 +196,158 @@ class test_service_softhsm : public ServiceTestCase
 		return pki;
 	}
 
+	/* The token without the objects of earlier tests */
+	void emptyToken()
+	{
+		TokenPinScope pin;
+		pkcs11 p11;
+		p11.startSession(token.slot(), true);
+		p11.tokenLogin(SoftHsmToken::label, false);
+		pk11_attlist all;
+		p11.deleteObjects(p11.objectList(all));
+		p11.logout();
+	}
+
+	/* The objects of pk (P-256, Ed25519, or the public object of an RSA
+	 * key) made with PKCS#11 directly, so that the state of the token
+	 * does not depend on store_token(). id is CKA_ID, none if empty;
+	 * barePoint: CKA_EC_POINT without the DER OCTET STRING */
+	void putKey(EVP_PKEY *pk, const QByteArray &label, const QByteArray &id,
+		    bool withPrivate = true, bool barePoint = false)
+	{
+		/* OIDs 1.2.840.10045.3.1.7 and 1.3.101.112 */
+		const QByteArray p256("\x06\x08\x2a\x86\x48\xce\x3d\x03\x01\x07", 10);
+		const QByteArray ed25519("\x06\x03\x2b\x65\x70", 5);
+		int type = EVP_PKEY_get_id(pk);
+		unsigned char buf[80];
+		size_t len = 0;
+		QByteArray point, secret;
+
+		if (type == EVP_PKEY_ED25519) {
+			len = sizeof buf;
+			EVP_PKEY_get_raw_public_key(pk, buf, &len);
+			point = QByteArray((const char *)buf, int(len));
+			len = sizeof buf;
+			if (withPrivate && EVP_PKEY_get_raw_private_key(pk, buf,
+					&len) == 1)
+				secret = QByteArray((const char *)buf, int(len));
+		} else if (type == EVP_PKEY_EC) {
+			EVP_PKEY_get_octet_string_param(pk, OSSL_PKEY_PARAM_PUB_KEY,
+				buf, sizeof buf, &len);
+			point = QByteArray((const char *)buf, int(len));
+			BIGNUM *d = nullptr;
+			if (withPrivate && EVP_PKEY_get_bn_param(pk,
+					OSSL_PKEY_PARAM_PRIV_KEY, &d) == 1) {
+				BN_bn2binpad(d, buf, 32);
+				secret = QByteArray((const char *)buf, 32);
+				BN_clear_free(d);
+			}
+		}
+
+		TokenPinScope pin;
+		pkcs11 p11;
+		p11.startSession(token.slot(), true);
+		p11.tokenLogin(SoftHsmToken::label, false);
+
+		pk11_attlist pub(pk11_attr_ulong(CKA_CLASS, CKO_PUBLIC_KEY));
+		pub << pk11_attr_bool(CKA_TOKEN, true) <<
+			pk11_attr_bool(CKA_PRIVATE, false) <<
+			pk11_attr_data(CKA_LABEL, label);
+		if (!id.isEmpty())
+			pub << pk11_attr_data(CKA_ID, id);
+		if (type == EVP_PKEY_RSA) {
+			BIGNUM *n = nullptr, *e = nullptr;
+			EVP_PKEY_get_bn_param(pk, OSSL_PKEY_PARAM_RSA_N, &n);
+			EVP_PKEY_get_bn_param(pk, OSSL_PKEY_PARAM_RSA_E, &e);
+			pub << pk11_attr_ulong(CKA_KEY_TYPE, CKK_RSA) <<
+				pk11_attr_data(CKA_MODULUS, n) <<
+				pk11_attr_data(CKA_PUBLIC_EXPONENT, e);
+		} else {
+			bool ed = type == EVP_PKEY_ED25519;
+			pub << pk11_attr_ulong(CKA_KEY_TYPE,
+					ed ? CKK_EC_EDWARDS : CKK_EC) <<
+				pk11_attr_data(CKA_EC_PARAMS, ed ? ed25519 : p256) <<
+				pk11_attr_data(CKA_EC_POINT,
+					barePoint ? point : octetString(point));
+		}
+		p11.createObject(pub);
+
+		if (withPrivate) {
+			bool ed = type == EVP_PKEY_ED25519;
+			pk11_attlist priv(pk11_attr_ulong(CKA_CLASS,
+							CKO_PRIVATE_KEY));
+			priv << pk11_attr_ulong(CKA_KEY_TYPE,
+					ed ? CKK_EC_EDWARDS : CKK_EC) <<
+				pk11_attr_bool(CKA_TOKEN, true) <<
+				pk11_attr_bool(CKA_PRIVATE, true) <<
+				pk11_attr_bool(CKA_SIGN, true) <<
+				pk11_attr_data(CKA_LABEL, label) <<
+				pk11_attr_data(CKA_EC_PARAMS, ed ? ed25519 : p256) <<
+				pk11_attr_data(CKA_VALUE, secret);
+			if (!id.isEmpty())
+				priv << pk11_attr_data(CKA_ID, id);
+			p11.createObject(priv);
+		}
+		p11.logout();
+	}
+
+	/* The private key object with this label signs, and the signature
+	 * verifies with the public key pub (P-256) */
+	bool signsOnToken(EVP_PKEY *pub, const QString &label)
+	{
+		TokenPinScope pin;
+		pkcs11 p11;
+		p11.startSession(token.slot());
+		p11.tokenLogin(SoftHsmToken::label, false);
+		pk11_attlist atts(pk11_attr_ulong(CKA_CLASS, CKO_PRIVATE_KEY));
+		atts << pk11_attr_data(CKA_LABEL, label.toUtf8());
+		QList<CK_OBJECT_HANDLE> found = p11.objectList(atts);
+		if (found.size() != 1)
+			return false;
+		/* selects the object for encrypt(), which signs */
+		EVP_PKEY_free(p11.getPrivateKey(pub, found[0]));
+		unsigned char hash[32] = { 3, 3, 4 }, raw[64];
+		if (p11.encrypt(sizeof hash, hash, raw, sizeof raw, CKM_ECDSA) !=
+				int(sizeof raw))
+			return false;
+		ECDSA_SIG *sig = ECDSA_SIG_new();
+		ECDSA_SIG_set0(sig, BN_bin2bn(raw, 32, nullptr),
+			BN_bin2bn(raw + 32, 32, nullptr));
+		unsigned char *der = nullptr;
+		int derLen = i2d_ECDSA_SIG(sig, &der);
+		ECDSA_SIG_free(sig);
+		EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new(pub, nullptr);
+		bool ok = EVP_PKEY_verify_init(ctx) == 1 &&
+			EVP_PKEY_verify(ctx, der, derLen, hash, sizeof hash) == 1;
+		EVP_PKEY_CTX_free(ctx);
+		OPENSSL_free(der);
+		return ok;
+	}
+
+	/* Store on Security token with the replacement confirmed, as
+	 * KeyTreeView::toToken() does it: "" if the key was replaced */
+	QString moveToToken(pki_key *key)
+	{
+		pki_scard *card = new pki_scard(key->getIntName());
+		try {
+			{
+				TokenPinScope pin;
+				card->store_token(token.slot(), key);
+			}
+			card->pkiSource = key->pkiSource;
+			keys()->replaceWithToken(ctx, key, card);
+		} catch (errorEx &err) {
+			delete card;
+			return err.getString();
+		}
+		return QString();
+	}
+
+	static bool hasPublicKey(pki_key *key, EVP_PKEY *pub)
+	{
+		return key && EVP_PKEY_eq(key->getPubKey(), pub) == 1;
+	}
+
   private slots:
 	void initTestCase();
 	void init();
@@ -168,6 +367,21 @@ class test_service_softhsm : public ServiceTestCase
 	void deleteKeyOnToken();
 	void deleteCertificateOnToken();
 	void wrongPinIsTokenError();
+	void secondKeyOfCurveGetsOwnObject();
+	void otherCurveGetsOwnObject();
+	void sameKeyAgainIsAlreadyThere();
+	void publicKeyAloneIsNotTheKey_data();
+	void publicKeyAloneIsNotTheKey();
+	void dsaKeysSharingParameters();
+	void foreignEd25519KeyIsNotThisKey_data();
+	void foreignEd25519KeyIsNotThisKey();
+	void ownEd25519KeyIsAlreadyThere_data();
+	void ownEd25519KeyIsAlreadyThere();
+	void deleteRefusesWhenNotUnique_data();
+	void deleteRefusesWhenNotUnique();
+	void deleteRemovesOnlyThisKey();
+	void renameRefusesWhenNotUnique_data();
+	void renameRefusesWhenNotUnique();
 };
 
 void test_service_softhsm::initTestCase()
@@ -539,6 +753,282 @@ void test_service_softhsm::ecParamsUnreadable()
 		QString("CKR_ATTRIBUTE_TYPE_INVALID"));
 	QCOMPARE(cause["pkcs11_function"].toString(),
 		QString("C_GetAttributeValue(data)"));
+}
+
+/* Two P-256 keys moved to one token: each gets its own objects, both sign,
+ * each certificate keeps its own key. BTD-334: the search by curve alone
+ * took the first key for the second and the replacement destroyed it */
+void test_service_softhsm::secondKeyOfCurveGetsOwnObject()
+{
+	emptyToken();
+	pki_key *a = keys()->newKey(ctx, keyjob("EC:prime256v1"), "BTD-334 a");
+	pki_key *b = keys()->newKey(ctx, keyjob("EC:prime256v1"), "BTD-334 b");
+	QVERIFY(a && b);
+	pki_x509 *certA = selfSigned(ctx, a, "BTD-334 cert a");
+	pki_x509 *certB = selfSigned(ctx, b, "BTD-334 cert b");
+	QVERIFY(certA && certB);
+	PKey pubA = publicPart(a), pubB = publicPart(b);
+
+	QCOMPARE(moveToToken(a), QString());
+	QCOMPARE(moveToToken(b), QString());
+
+	QCOMPARE(token.labels(CKO_PRIVATE_KEY),
+		 QStringList({ "BTD-334 a", "BTD-334 b" }));
+	QCOMPARE(token.labels(CKO_PUBLIC_KEY),
+		 QStringList({ "BTD-334 a", "BTD-334 b" }));
+	QVERIFY(signsOnToken(pubA.get(), "BTD-334 a"));
+	QVERIFY(signsOnToken(pubB.get(), "BTD-334 b"));
+	QVERIFY(hasPublicKey(certA->getRefKey(), pubA.get()));
+	QVERIFY(hasPublicKey(certB->getRefKey(), pubB.get()));
+}
+
+void test_service_softhsm::otherCurveGetsOwnObject()
+{
+	emptyToken();
+	pki_key *a = keys()->newKey(ctx, keyjob("EC:prime256v1"), "BTD-334 p256");
+	pki_key *b = keys()->newKey(ctx, keyjob("EC:secp384r1"), "BTD-334 p384");
+	QVERIFY(a && b);
+	PKey pubB = publicPart(b);
+	QCOMPARE(moveToToken(a), QString());
+	QCOMPARE(moveToToken(b), QString());
+	QCOMPARE(token.labels(CKO_PRIVATE_KEY),
+		 QStringList({ "BTD-334 p256", "BTD-334 p384" }));
+}
+
+/* The same key again is reported as already on the token, and nothing is
+ * added */
+void test_service_softhsm::sameKeyAgainIsAlreadyThere()
+{
+	emptyToken();
+	pki_key *soft = keys()->newKey(ctx, keyjob("EC:prime256v1"),
+				       "BTD-334 again");
+	QVERIFY(soft);
+	pki_scard first("BTD-334 again"), second("BTD-334 again");
+	{
+		TokenPinScope pin;
+		TRY(first.store_token(token.slot(), soft));
+	}
+	warning->expectMessage("already on the token");
+	{
+		TokenPinScope pin;
+		TRY(second.store_token(token.slot(), soft));
+	}
+	QCOMPARE(EVP_PKEY_eq(second.getPubKey(), soft->getPubKey()), 1);
+	QCOMPARE(token.labels(CKO_PRIVATE_KEY), QStringList({ "BTD-334 again" }));
+	QCOMPARE(token.labels(CKO_PUBLIC_KEY), QStringList({ "BTD-334 again" }));
+}
+
+void test_service_softhsm::publicKeyAloneIsNotTheKey_data()
+{
+	QTest::addColumn<QString>("type");
+	QTest::newRow("EC") << "EC:prime256v1";
+	QTest::newRow("RSA") << "RSA:2048";
+}
+
+/* A public key object without its private key (an import, or a store
+ * that failed half way) is no proof that the key is on the token */
+void test_service_softhsm::publicKeyAloneIsNotTheKey()
+{
+	QFETCH(QString, type);
+	emptyToken();
+	pki_key *soft = keys()->newKey(ctx, keyjob(type), "BTD-334 half");
+	QVERIFY(soft);
+	putKey(soft->getPubKey(), "BTD-334 half", QByteArray("\x01", 1), false);
+
+	pki_scard card("BTD-334 half");
+	{
+		TokenPinScope pin;
+		TRY(card.store_token(token.slot(), soft));
+	}
+	QCOMPARE(EVP_PKEY_eq(card.getPubKey(), soft->getPubKey()), 1);
+	QCOMPARE(token.labels(CKO_PRIVATE_KEY), QStringList({ "BTD-334 half" }));
+}
+
+/* Two DSA keys of the same domain parameters differ only in the value */
+void test_service_softhsm::dsaKeysSharingParameters()
+{
+	emptyToken();
+	EVP_PKEY_CTX *gen = EVP_PKEY_CTX_new_from_name(nullptr, "DSA", nullptr);
+	EVP_PKEY *params = nullptr;
+	QVERIFY(EVP_PKEY_paramgen_init(gen) == 1);
+	QVERIFY(EVP_PKEY_CTX_set_dsa_paramgen_bits(gen, 2048) > 0);
+	QVERIFY(EVP_PKEY_CTX_set_dsa_paramgen_q_bits(gen, 256) > 0);
+	QVERIFY(EVP_PKEY_paramgen(gen, &params) == 1);
+	EVP_PKEY_CTX_free(gen);
+	gen = EVP_PKEY_CTX_new_from_pkey(nullptr, params, nullptr);
+	QVERIFY(EVP_PKEY_keygen_init(gen) == 1);
+	EVP_PKEY *a = nullptr, *b = nullptr;
+	QVERIFY(EVP_PKEY_keygen(gen, &a) == 1);
+	QVERIFY(EVP_PKEY_keygen(gen, &b) == 1);
+	EVP_PKEY_CTX_free(gen);
+	EVP_PKEY_free(params);
+	PKey keyA(a, &EVP_PKEY_free), keyB(b, &EVP_PKEY_free);
+
+	pki_scard cardA("BTD-334 dsa a"), cardB("BTD-334 dsa b");
+	{
+		TokenPinScope pin;
+		TRY(cardA.store_token(token.slot(), a));
+		TRY(cardB.store_token(token.slot(), b));
+	}
+	QCOMPARE(EVP_PKEY_eq(cardB.getPubKey(), b), 1);
+	QCOMPARE(token.labels(CKO_PRIVATE_KEY),
+		 QStringList({ "BTD-334 dsa a", "BTD-334 dsa b" }));
+}
+
+void test_service_softhsm::foreignEd25519KeyIsNotThisKey_data()
+{
+	QTest::addColumn<bool>("barePoint");
+	QTest::newRow("DER point") << false;
+	QTest::newRow("bare point") << true;
+}
+
+/* Another Ed25519 key on the token: XCA cannot store this one there, and
+ * it must not claim that it is there already */
+void test_service_softhsm::foreignEd25519KeyIsNotThisKey()
+{
+	QFETCH(bool, barePoint);
+	emptyToken();
+	PKey foreign = newPKey("ED25519");
+	putKey(foreign.get(), "BTD-334 foreign", QByteArray("\x02", 1), true,
+	       barePoint);
+	pki_key *soft = keys()->newKey(ctx, keyjob("ED25519"), "BTD-334 ed");
+	QVERIFY(soft);
+
+	pki_scard card("BTD-334 ed");
+	QString error;
+	{
+		TokenPinScope pin;
+		try {
+			card.store_token(token.slot(), soft);
+		} catch (errorEx &err) {
+			error = err.getString();
+		}
+	}
+	QVERIFY2(error.contains("Unknown Keytype"), CCHAR("store: " + error));
+	QCOMPARE(token.labels(CKO_PRIVATE_KEY),
+		 QStringList({ "BTD-334 foreign" }));
+}
+
+void test_service_softhsm::ownEd25519KeyIsAlreadyThere_data()
+{
+	foreignEd25519KeyIsNotThisKey_data();
+}
+
+/* The Ed25519 key itself on the token (put there by another tool) */
+void test_service_softhsm::ownEd25519KeyIsAlreadyThere()
+{
+	QFETCH(bool, barePoint);
+	emptyToken();
+	pki_key *soft = keys()->newKey(ctx, keyjob("ED25519"), "BTD-334 ed own");
+	QVERIFY(soft);
+	PKey priv(soft->decryptKey(), &EVP_PKEY_free);
+	putKey(priv.get(), "BTD-334 ed own", QByteArray("\x03", 1), true,
+	       barePoint);
+
+	pki_scard card("BTD-334 ed own");
+	warning->expectMessage("already on the token");
+	{
+		TokenPinScope pin;
+		TRY(card.store_token(token.slot(), soft));
+	}
+	QCOMPARE(EVP_PKEY_eq(card.getPubKey(), soft->getPubKey()), 1);
+}
+
+void test_service_softhsm::deleteRefusesWhenNotUnique_data()
+{
+	QTest::addColumn<QByteArray>("id");
+	QTest::newRow("same CKA_ID") << QByteArray("\x07", 1);
+	QTest::newRow("no CKA_ID") << QByteArray();
+}
+
+/* Which private key object belongs to which public one is unknown: nothing
+ * is deleted, and the refusal is audited */
+void test_service_softhsm::deleteRefusesWhenNotUnique()
+{
+	QFETCH(QByteArray, id);
+	emptyToken();
+	PKey a = newPKey("EC", "P-256"), b = newPKey("EC", "P-256");
+	putKey(a.get(), "BTD-334 del a", id);
+	putKey(b.get(), "BTD-334 del b", id);
+	TokenObjects list;
+	pki_base *card = fromToken(list, CKO_PUBLIC_KEY, "BTD-334 del a");
+	QVERIFY(card);
+
+	warning->expectQuestion(true);
+	QString code;
+	{
+		TokenPinScope pin;
+		code = codeOf([&] {
+			slotid slot = token.slot();
+			db_token::deleteOnToken(ctx, card, &slot);
+		});
+	}
+	QCOMPARE(code, QString("token_key_ambiguous"));
+	QCOMPARE(token.labels(CKO_PRIVATE_KEY).size(), 2);
+	QCOMPARE(token.labels(CKO_PUBLIC_KEY).size(), 2);
+	AuditEntry e = last();
+	QCOMPARE(e.action, QString("object.delete"));
+	QCOMPARE(e.result, QString("failure"));
+	QCOMPARE(e.errorCode, QString("token_key_ambiguous"));
+}
+
+/* Keys of one curve with their own CKA_ID, and a single key without one:
+ * deleted, and only this one */
+void test_service_softhsm::deleteRemovesOnlyThisKey()
+{
+	emptyToken();
+	PKey a = newPKey("EC", "P-256"), b = newPKey("EC", "P-256"),
+		c = newPKey("EC", "P-256");
+	putKey(a.get(), "BTD-334 one a", QByteArray("\x01", 1));
+	putKey(b.get(), "BTD-334 one b", QByteArray("\x02", 1));
+	putKey(c.get(), "BTD-334 one c", QByteArray());
+
+	for (const QString &name : { QString("BTD-334 one a"),
+				     QString("BTD-334 one c") }) {
+		TokenObjects list;
+		pki_base *card = fromToken(list, CKO_PUBLIC_KEY, name);
+		QVERIFY(card);
+		warning->expectQuestion(true);
+		TokenPinScope pin;
+		slotid slot = token.slot();
+		TRY(db_token::deleteOnToken(ctx, card, &slot));
+	}
+	QCOMPARE(token.labels(CKO_PRIVATE_KEY), QStringList({ "BTD-334 one b" }));
+	QCOMPARE(token.labels(CKO_PUBLIC_KEY), QStringList({ "BTD-334 one b" }));
+}
+
+void test_service_softhsm::renameRefusesWhenNotUnique_data()
+{
+	deleteRefusesWhenNotUnique_data();
+}
+
+void test_service_softhsm::renameRefusesWhenNotUnique()
+{
+	QFETCH(QByteArray, id);
+	emptyToken();
+	PKey a = newPKey("EC", "P-256"), b = newPKey("EC", "P-256");
+	putKey(a.get(), "BTD-334 ren a", id);
+	putKey(b.get(), "BTD-334 ren b", id);
+	TokenObjects list;
+	/* the second one: the first hit of the old search is the other */
+	pki_base *card = fromToken(list, CKO_PUBLIC_KEY, "BTD-334 ren b");
+	QVERIFY(card);
+
+	QString code;
+	{
+		TokenPinScope pin;
+		code = codeOf([&] {
+			list.rename(ctx, card, "BTD-334 renamed");
+		});
+	}
+	QCOMPARE(code, QString("token_key_ambiguous"));
+	QStringList both({ "BTD-334 ren a", "BTD-334 ren b" });
+	QCOMPARE(token.labels(CKO_PRIVATE_KEY), both);
+	QCOMPARE(token.labels(CKO_PUBLIC_KEY), both);
+	AuditEntry e = last();
+	QCOMPARE(e.action, QString("object.rename"));
+	QCOMPARE(e.result, QString("failure"));
+	QCOMPARE(e.errorCode, QString("token_key_ambiguous"));
 }
 
 XCA_SERVICE_TEST_MAIN(test_service_softhsm)
