@@ -31,6 +31,8 @@ def check(ok, what):
 def context():
     c = ssl.create_default_context(cafile=PKI + "/ca.pem")
     c.check_hostname = False
+    # the test PKI of openssl has no key identifiers
+    c.verify_flags &= ~getattr(ssl, "VERIFY_X509_STRICT", 0)
     c.load_cert_chain(PKI + "/client.pem", PKI + "/client.key")
     return c
 
