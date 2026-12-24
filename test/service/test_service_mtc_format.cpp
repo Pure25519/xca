@@ -493,6 +493,11 @@ class test_service_mtc_format : public QObject
 		REFUSED(extensions, hex("a300"));
 		REFUSED(extensions, hex("a3023000"));
 		REFUSED(extensions, hex("a30430023000"));
+		/* one instance of an extension only (RFC 5280 4.2) */
+		REFUSED(extensions, hex("a3143012" "30070603551d110400"
+				"30070603551d110400"));
+		ACCEPTED(extensions, hex("a3143012" "30070603551d110400"
+				"30070603551d130400"));
 		/* critical FALSE is the default and left out in DER */
 		REFUSED(extensions, hex("a30e300c300a0603551d110101000400"));
 		ACCEPTED(extensions, hex("a30e300c300a0603551d110101ff0400"));
@@ -504,7 +509,10 @@ class test_service_mtc_format : public QObject
 
 		/* a subject public key that is no BIT STRING */
 		TbsCertEntry key;
+		/* algorithm without OID, BIT STRING without its count */
 		QVERIFY(!setSubjectPublicKey(key, hex("300430000300")));
+		QVERIFY(!setSubjectPublicKey(key,
+				hex("3009300506032b657003" "00")));
 		QVERIFY(!setSubjectPublicKey(key,
 				hex("300a300506032b657003" "0101")));
 		QVERIFY(setSubjectPublicKey(key,
