@@ -2,13 +2,14 @@
 
 slow_clients.py <xca-server> <config> <port> <pki dir> <server stderr file>
                 <config without connections_per_peer_max> <config with API keys>
-                <config for the stop>
+                <config for the stop> <config for the queue credit>
 
 The attacking connections come from 127.0.0.2 and up, the valid client from
 127.0.0.1. The config has read_timeout_s 5, worker_threads 2,
 accept_queue_max 14 and connections_per_peer_max 6; the second one has
 accept_queue_max 64 and leaves connections_per_peer_max to its default; the
-one for the stop has read_timeout_s 60. A section that counts the
+one for the stop has read_timeout_s 60, the one for the queue credit
+worker_threads 1, accept_queue_max 5 and read_timeout_s 2. A section that counts the
 connections of a peer uses addresses of its own: a closed connection is
 counted until the server has handled its end.
 """
@@ -415,6 +416,46 @@ try:
     check(health(READ_TIMEOUT - 1), "a client is served after them")
     close([c.s for c in bodies])
     stop(server, "the server with API keys")
+
+    # 12. the credit for waits in the queue has a limit. One worker, always
+    # busy with a body that never comes, and others waiting for it: a
+    # request that sends a byte at a time waits for the worker with every
+    # byte, and gets at most (worker_threads + accept_queue_max) reads of
+    # read_timeout_s back
+    server = launch(sys.argv[9], "for the queue credit")
+    slow = Tls("127.0.0.80")
+    slow.handshake()
+    done = threading.Event()
+
+    def block():
+        while not done.is_set():
+            try:
+                c = Tls("127.0.0.81")
+                c.handshake()
+                c.s.sendall(c.record(b"POST /v1/reload HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                                     b"Content-Length: 100\r\n\r\n"))
+                answer(c, 20)
+                c.s.close()
+            except (OSError, ssl.SSLError):
+                time.sleep(0.1)
+
+    blockers = [threading.Thread(target=block) for _ in range(3)]
+    for t in blockers:
+        t.start()
+    time.sleep(1)
+    rt = 2
+    limit = rt * (1 + 6) + 4 * rt
+    raw = REQUEST + b"X-A: " + b"a" * 1000
+    pieces = (slow.record(raw[n:n + 1]) for n in range(len(raw)))
+    took = drip(slow.s, pieces, limit, 0.1)
+    done.set()
+    check(took is not None and took > 2 * rt,
+          "a dripped request behind a busy worker: closed after %s s, read_timeout_s %d, limit %d s"
+          % ("more than %d" % limit if took is None else "%.1f" % took, rt, limit))
+    slow.s.close()
+    for t in blockers:
+        t.join()
+    stop(server, "the server for the queue credit")
 finally:
     if server.poll() is None:
         server.kill()

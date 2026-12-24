@@ -73,6 +73,9 @@ config 64 > "$WORK/default.json" || die "xs_config failed"
 # not depend on the speed of the host
 config 14 limits/connections_per_peer_max 6 limits/read_timeout_s 60 \
     > "$WORK/stop.json" || die "xs_config failed"
+# one worker, for the limit of the credit for waits in its queue
+config 5 limits/worker_threads 1 limits/read_timeout_s 2 \
+    > "$WORK/credit.json" || die "xs_config failed"
 # with API keys a handshake needs no certificate
 export SLOW_API_KEY
 SLOW_API_KEY=$("$OPENSSL" rand -hex 32) || die "openssl rand failed"
@@ -82,9 +85,10 @@ config 14 limits/connections_per_peer_max 6 auth/api_keys true \
 
 "$PYTHON" "$SERVER_TEST_DIR/slow_clients.py" "$SERVER" "$WORK/xca-server.json" \
     "$PORT" "$P" "$WORK/server.err" "$WORK/default.json" \
-    "$WORK/apikeys.json" "$WORK/stop.json" || exit 1
+    "$WORK/apikeys.json" "$WORK/stop.json" \
+    "$WORK/credit.json" || exit 1
 "$SQL_EXEC" "$DB" -c "SELECT action FROM audit_log WHERE action LIKE 'server.%' ORDER BY seq" \
     > "$WORK/server-entries.txt" 2>&1
-[ "$(tr '\n' ' ' < "$WORK/server-entries.txt")" = "server.start server.stop server.start server.stop server.start server.stop server.start server.stop " ] ||
+[ "$(tr '\n' ' ' < "$WORK/server-entries.txt")" = "server.start server.stop server.start server.stop server.start server.stop server.start server.stop server.start server.stop " ] ||
     die "audit entries of the server: $(cat "$WORK/server-entries.txt")"
 echo "ok: slow clients" >&2
