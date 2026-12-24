@@ -211,7 +211,9 @@ unchanged. A failure of the publish step is `publish_failed`: its detail names t
 are stored (id and name) and the files that are missing, and a failure entry `object.export`
 follows; export the objects again instead of issuing them twice. A run killed at any point
 leaves the target absent or complete (an old file unchanged); at most the hidden temporary file
-stays. Public files are not refused for their mode.
+stays. Public files are not refused for their mode. A file that is not a key file never
+holds a PEM private key: it is refused with `write_failed` before anything is stored. The
+GUI clipboard format of the database has no influence on any file.
 
 Hardening (BTD-210; POSIX, the Windows branch is BTD-13):
 
