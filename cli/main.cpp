@@ -356,7 +356,8 @@ static int run(const QStringList &argv)
 
 		if (!cmd->writes) {
 			cmd->handler(ctx);
-			return lostEntries(ctx);
+			int lost = lostEntries(ctx);
+			return lost ? lost : ctx.status;
 		}
 		ResultCollector result(cmd->name, ctx.plan);
 		ctx.result = &result;

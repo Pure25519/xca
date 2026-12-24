@@ -563,7 +563,7 @@ bool decodeMtcProof(const QByteArray &in, MtcProof &proof, QString *error)
 		Cosignature c;
 		if (!s.vector(1, c.cosignerId) || !s.vector(2, c.signature))
 			return fail(error, "truncated cosignature");
-		if (!cosignerIdOk(c.cosignerId))
+		if (c.cosignerId.isEmpty())
 			return fail(error, "invalid cosigner ID");
 		if (!last.isEmpty() && !cosignerIdLess(last, c.cosignerId))
 			return fail(error, "cosigners duplicate or unordered");

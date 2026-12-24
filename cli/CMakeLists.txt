@@ -12,6 +12,7 @@ set(CLI_SOURCES
 	${CLI_DIR}/commands.cpp
 	${CLI_DIR}/lifecycle.cpp
 	${CLI_DIR}/export.cpp
+	${CLI_DIR}/mtc.cpp
 	${CLI_DIR}/output.cpp
 	${CLI_DIR}/bootstrap.h
 	${CLI_DIR}/bootstrap.cpp
