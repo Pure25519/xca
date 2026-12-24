@@ -11,6 +11,7 @@
 
 #include <openssl/evp.h>
 
+#include "lib/issuer_state.h"
 #include "lib/database_model.h"
 #include "lib/db_crl.h"
 #include "lib/db_x509.h"
@@ -194,12 +195,15 @@ pki_crl *reissueIfDue(CommandContext &ctx, pki_x509 *ca,
 		const CrlPolicy &policy)
 {
 	pki_crl *latest = CrlPolicy::latestCrl(ca);
-	if (!latest || !policy.reissueDue(latest, nowSeconds()))
+	if (!latest)
+		return nullptr;
+	bool lacks = IssuerState::lacksEntries(ca, latest);
+	if (!lacks && !policy.reissueDue(latest, nowSeconds()))
 		return nullptr;
 	pki_key *key = ca->getRefKey();
 	if (!key || key->isPubKey())
 		return nullptr;
-	return issueCrl(ctx, ca, policy, "reissue_due");
+	return issueCrl(ctx, ca, policy, lacks ? "incomplete" : "reissue_due");
 }
 
 /* Tolerated clock difference of a given date in the future (BTD-211) */

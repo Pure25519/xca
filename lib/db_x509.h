@@ -25,6 +25,8 @@ class IssuanceSpec;
 class RenewalSpec;
 class ServiceContext;
 
+class KeyUnlock;
+
 class db_x509: public db_x509super
 {
 	Q_OBJECT
@@ -129,8 +131,14 @@ class db_x509: public db_x509super
 		 * written (invalid_serial, invalid_reason, duplicate_serial,
 		 * issuer_not_ca, database_error, internal_error). An entry already
 		 * in a CRL keeps its revocation date and CRL number. */
+		/* every signing key before the transaction: no prompt while
+		 * the database is locked (BTD-273); a failure is audited */
+		void unlockRenewalKeys(const ServiceContext &ctx,
+				const QList<RenewalSpec> &specs,
+				KeyUnlock &unlock);
 		void setRevocations(const ServiceContext &ctx, pki_x509 *ca,
-				const x509revList &list);
+				const x509revList &list,
+				const x509revList *opened = nullptr);
 		/* The certificate of issuer with this serial (certstrap rule
 		 * 8): hex as XCA shows it, with or without "0x" and colons
 		 * (digits only too), or decimal with the prefix "dec:".

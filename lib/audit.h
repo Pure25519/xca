@@ -488,6 +488,28 @@ class AuditLog
 	static QString rfc3339(const QDateTime &t);
 };
 
+/* The entries of a bulk writer (BTD-342): one "success" entry per call
+ * of append(), with the fields and params AuditLog::append() would
+ * write, in the caller's transaction. The head is read once and the
+ * insert prepared once; whether a checkpoint is due is decided by
+ * finish(). Only a log without any checkpoint is signed on the way, so
+ * that its first key never meets a tail longer than the interval
+ * (BTD-110). Nothing else may write an entry between append() calls. */
+class AuditBatch
+{
+  public:
+	explicit AuditBatch(const ServiceContext &ctx);
+	void append(const QString &action, const QString &objectType,
+			const QString &objectId, const AuditParams &params);
+	void finish();
+
+  private:
+	const ServiceContext &ctx;
+	XSqlQuery insert{};
+	AuditEntry head{};
+	bool started{}, unsigned_log{};
+};
+
 /* Failure entries of service calls inside a caller-owned transaction
  * (BTD-41). A service function appends its "failure" or "denied" entry
  * after its own rollback; when the caller holds an outer transaction,

@@ -32,6 +32,7 @@
 #include "lib/audit_key.h"
 #include "lib/database_model.h"
 #include "lib/exception.h"
+#include "lib/issuer_state.h"
 #include "lib/pki_evp.h"
 #include "lib/pki_multi.h"
 #include "lib/pki_scard.h"
@@ -713,6 +714,19 @@ enum open_result MainWindow::setup_open_database()
 		certView, SLOT(newCert(pki_temp *)), Qt::UniqueConnection);
 	connect(tempView, SIGNAL(newReq(pki_temp *)),
 		reqView, SLOT(newItem(pki_temp *)), Qt::UniqueConnection);
+
+	/* every way of opening ends here (BTD-342) */
+	if (!database_model::read_only &&
+	    ServiceContext::processPasswordVerified) {
+		try {
+			QStringList restored = IssuerState::heal(
+				ServiceContext::localUser(ServiceContext::gui));
+			if (!restored.isEmpty())
+				XCA_WARN(IssuerState::restoredText(restored));
+		} catch (errorEx &err) {
+			XCA_ERROR(err);
+		}
+	}
 
 	return pw_ok;
 }

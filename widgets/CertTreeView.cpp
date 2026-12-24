@@ -227,7 +227,8 @@ void CertTreeView::manageRevocations()
 	if (dlg->exec()) {
 		try {
 			certs()->setRevocations(ServiceContext::localUser(
-				ServiceContext::gui), cert, dlg->getRevList());
+				ServiceContext::gui), cert, dlg->getRevList(),
+				dlg->openedList());
 		} catch (errorEx &err) {
 			XCA_ERROR(err);
 		}
