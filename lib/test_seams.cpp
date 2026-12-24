@@ -66,4 +66,44 @@ unsigned long TestSeams::ecParamsReadFailure()
 	return rv;
 }
 
+static bool privateKeyCreateFailure;
+
+void TestSeams::failNextPrivateKeyCreate()
+{
+	privateKeyCreateFailure = true;
+}
+
+bool TestSeams::privateKeyCreateFails()
+{
+	bool fail = privateKeyCreateFailure;
+	privateKeyCreateFailure = false;
+	return fail;
+}
+
+static bool tokenSignatureFailure;
+
+void TestSeams::failTokenSignatures(bool fail)
+{
+	tokenSignatureFailure = fail;
+}
+
+bool TestSeams::tokenSignatureFails()
+{
+	return tokenSignatureFailure;
+}
+
+static QByteArray nextKeyId;
+
+void TestSeams::forceNextKeyId(const QByteArray &id)
+{
+	nextKeyId = id;
+}
+
+QByteArray TestSeams::forcedKeyId()
+{
+	QByteArray id = nextKeyId;
+	nextKeyId.clear();
+	return id;
+}
+
 #endif
