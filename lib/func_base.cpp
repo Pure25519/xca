@@ -450,7 +450,7 @@ QByteArray confBytes(const QString &text, bool latin1)
 			throw serviceError("invalid_extension", QObject::tr(
 				"The advanced extensions contain the character "
 				"U+%1, which is not in Latin-1")
-				.arg(c.unicode(), 4, 16, QChar('0')));
+				.arg((uint)c.unicode(), 4, 16, QChar('0')));
 	}
 	QByteArray bytes = latin1 ? text.toLatin1() : text.toLocal8Bit();
 	/* OpenSSL reads lines in chunks: a CR LF that a chunk splits ends
@@ -463,7 +463,7 @@ QByteArray confBytes(const QString &text, bool latin1)
 		if (c < 0x20 && c != '\t' && c != '\n')
 			throw serviceError("invalid_extension", QObject::tr(
 				"The advanced extensions contain the control "
-				"character 0x%1").arg(c, 2, 16, QChar('0')));
+				"character 0x%1").arg((uint)c, 2, 16, QChar('0')));
 	}
 	QList<QByteArray> physical = bytes.split('\n');
 	/* OpenSSL drops a UTF-8 byte order mark before the first line */

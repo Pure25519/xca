@@ -46,6 +46,35 @@ QStringList splitSanEntries(const QString &text)
 	return result;
 }
 
+/* The entry "DNS:copycn" stands for the common names. A CN is foreign
+ * text, for example from a request: it becomes one dNSName or none, never
+ * further entries (BTD-369) */
+static void expandCopyCn(QStringList &entries, X509 *subject)
+{
+	int at = entries.indexOf("DNS:copycn");
+	if (at < 0)
+		return;
+	x509name xn(X509_get_subject_name(subject));
+	QStringList names;
+	for (int i = 0; i < xn.entryCount(); i++) {
+		if (xn.nid(i) != NID_commonName)
+			continue;
+		const QString cn = xn.getEntry(i);
+		for (const QChar &c : cn) {
+			if (c == ',' || c.unicode() < 0x20)
+				throw serviceError("invalid_extension",
+					QObject::tr("DNS:copycn: the common "
+					"name '%1' is not a DNS name").arg(cn));
+		}
+		names << "DNS:" + cn;
+	}
+	if (names.isEmpty())
+		return;
+	entries.removeAt(at);
+	for (const QString &name : names)
+		entries.insert(at++, name);
+}
+
 /*
  * Build a subjectAltName / issuerAltName extension using an OpenSSL CONF
  * section.  This is required when one or more entry values contain a bare
@@ -170,22 +199,6 @@ x509v3ext &x509v3ext::create(int nid, const QString &et, X509V3_CTX *ctx)
 	if (!et.isEmpty()) {
 		QString etext = et;
 
-		// DNS:copycn expansion
-		if (et.contains("DNS:copycn") && ctx && ctx->subject_cert &&
-		    nid == NID_subject_alt_name)
-		{
-			x509name xn(X509_get_subject_name(ctx->subject_cert));
-			QStringList new_san;
-			int i, max = xn.entryCount();
-			for (i = 0; i < max; i++) {
-				if (xn.nid(i) == NID_commonName)
-					new_san << QString("DNS:%1").arg(xn.getEntry(i));
-			}
-			qDebug() << "COUNT" << new_san.size() << new_san.join(", ");
-			if (new_san.size() > 0)
-				etext.replace(QString("DNS:copycn"), new_san.join(", "));
-		}
-
 		// SAN / IAN / nameConstraints preprocessing
 		if (nid == NID_subject_alt_name ||
 		    nid == NID_issuer_alt_name  ||
@@ -205,6 +218,10 @@ x509v3ext &x509v3ext::create(int nid, const QString &et, X509V3_CTX *ctx)
 			/* Split on ", " or on "," followed by a known SAN type
 			 * prefix -- see splitSanEntries() for the full rationale. */
 			QStringList sl = splitSanEntries(etext);
+
+			if (nid == NID_subject_alt_name && ctx &&
+			    ctx->subject_cert)
+				expandCopyCn(sl, ctx->subject_cert);
 
 			/* UPN: -> otherName:msUPN;UTF8: alias expansion */
 			QRegularExpression match("([a-z]+;)*UPN:");

@@ -13,6 +13,7 @@
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
 
+#include "lib/audit.h"
 #include "lib/database_model.h"
 #include "lib/db_key.h"
 #include "lib/db_temp.h"
@@ -26,6 +27,7 @@
 #include "lib/template.h"
 #include "lib/BioByteArray.h"
 
+#include <QBuffer>
 #include "ServiceTestCase.h"
 
 /* breaks out of a section and asks for a CA */
@@ -109,13 +111,19 @@ class test_service_foreign_values : public ServiceTestCase
 	void caOnlyWhenAsked_data();
 	void caOnlyWhenAsked();
 	void planned();
+	void copyCn_data();
+	void copyCn();
+	void opensslExport();
 };
 
-static GENERAL_NAME *dirName(const char *cn)
+static GENERAL_NAME *dirName(const char *value)
 {
 	X509_NAME *n = X509_NAME_new();
-	X509_NAME_add_entry_by_txt(n, "CN", MBSTRING_UTF8,
-		(const unsigned char *)cn, -1, -1, 0);
+	/* description: a CN holds 64 characters only, too few */
+	int ok = X509_NAME_add_entry_by_NID(n, NID_description,
+		MBSTRING_UTF8, (const unsigned char *)value, -1, -1, 0);
+	Q_ASSERT(ok);
+	Q_UNUSED(ok);
 	GENERAL_NAME *g = GENERAL_NAME_new();
 	g->type = GEN_DIRNAME;
 	g->d.directoryName = n;
@@ -125,7 +133,7 @@ static GENERAL_NAME *dirName(const char *cn)
 static GENERAL_NAME *uri(const char *text)
 {
 	ASN1_IA5STRING *s = ASN1_IA5STRING_new();
-	ASN1_STRING_set(s, text, -1);
+	ASN1_STRING_set1_string(s, text);
 	GENERAL_NAME *g = GENERAL_NAME_new();
 	g->type = GEN_URI;
 	g->d.uniformResourceIdentifier = s;
@@ -179,7 +187,7 @@ static void *foreignExtension(const QString &which, int *nid)
 				sk_X509_NAME_ENTRY_new_null();
 			sk_X509_NAME_ENTRY_push(p->distpoint->name.relativename,
 				X509_NAME_ENTRY_create_by_NID(nullptr,
-					NID_commonName, MBSTRING_UTF8,
+					NID_description, MBSTRING_UTF8,
 					(const unsigned char *)inject, -1));
 		} else {
 			p->distpoint->type = 0;
@@ -203,13 +211,13 @@ static void *foreignExtension(const QString &which, int *nid)
 	if (which == "cps-env") {
 		q->pqualid = OBJ_nid2obj(NID_id_qt_cps);
 		q->d.cpsuri = ASN1_IA5STRING_new();
-		ASN1_STRING_set(q->d.cpsuri, envRef, -1);
+		ASN1_STRING_set1_string(q->d.cpsuri, envRef);
 	} else {
 		q->pqualid = OBJ_nid2obj(NID_id_qt_unotice);
 		q->d.usernotice = USERNOTICE_new();
 		q->d.usernotice->exptext = ASN1_UTF8STRING_new();
-		ASN1_STRING_set(q->d.usernotice->exptext,
-			which == "notice-env" ? envRef : inject, -1);
+		ASN1_STRING_set1_string(q->d.usernotice->exptext,
+			which == "notice-env" ? envRef : inject);
 	}
 	sk_POLICYQUALINFO_push(pol->qualifiers, q);
 	sk_POLICYINFO_push(pols, pol);
@@ -516,6 +524,69 @@ void test_service_foreign_values::planned()
 	for (int i = 0; i < plan.size(); i++)
 		QCOMPARE(plan[i].getValue(), x509v3ext(
 			X509_get_ext(cert->getCert(), i)).getValue());
+}
+
+/* DNS:copycn gives one name per CN; a CN cannot add names */
+void test_service_foreign_values::copyCn_data()
+{
+	QTest::addColumn<QString>("cn");
+	QTest::addColumn<QString>("code");
+	QTest::newRow("name") << "plc.example" << QString();
+	QTest::newRow("entries") <<
+		"plc, DNS:admin.example, IP:10.0.0.1" << "invalid_extension";
+	QTest::newRow("entries no space") << "plc,DNS:admin.example"
+		<< "invalid_extension";
+	/* refused by the name check before */
+	QTest::newRow("line break") << "plc\nadmin" << "invalid_dns_name";
+}
+
+void test_service_foreign_values::copyCn()
+{
+	QFETCH(QString, cn);
+	QFETCH(QString, code);
+	pki_x509 *ca = root();
+	QVERIFY(ca);
+	IssuanceSpec spec = baseSpec(cn, key("leaf key"));
+	spec.name = "leaf";
+	spec.signer = ca;
+	spec.extensions.subjectAltName = "DNS:copycn";
+	if (!code.isEmpty()) {
+		QString got;
+		try {
+			Database.model<db_x509>()->newCert(ctx, spec);
+		} catch (serviceError &e) {
+			got = e.code;
+		}
+		QCOMPARE(got, code);
+		return;
+	}
+	pki_x509 *cert = Database.model<db_x509>()->newCert(ctx, spec);
+	QVERIFY(cert);
+	GENERAL_NAMES *names = (GENERAL_NAMES *)X509_get_ext_d2i(
+		cert->getCert(), NID_subject_alt_name, nullptr, nullptr);
+	QCOMPARE(sk_GENERAL_NAME_num(names), 1);
+	QCOMPARE(asn1ToQString(sk_GENERAL_NAME_value(names, 0)->d.dNSName),
+		cn);
+	GENERAL_NAMES_free(names);
+}
+
+/* "%1" in a name must not receive another part of the OpenSSL config */
+void test_service_foreign_values::opensslExport()
+{
+	pki_x509 *ca = root();
+	QVERIFY(ca);
+	IssuanceSpec spec = baseSpec("a%1b%2c", key("leaf key"));
+	spec.name = "leaf";
+	spec.signer = ca;
+	spec.extensions.subjectAltName = "URI:http://x.example/%2F";
+	pki_x509 *cert = Database.model<db_x509>()->newCert(ctx, spec);
+	QVERIFY(cert);
+	QBuffer out;
+	out.open(QIODevice::WriteOnly);
+	cert->opensslConf(out);
+	QVERIFY(out.data().contains("a%1b%2c"));
+	QVERIFY(out.data().contains("http://x.example/%2F"));
+	QVERIFY(!out.data().contains("%3"));
 }
 
 XCA_SERVICE_TEST_MAIN(test_service_foreign_values)
