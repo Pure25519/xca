@@ -3066,6 +3066,15 @@ void test_service_importexport::storedClipboardFormatNotInExports()
 		QCOMPARE(err.code, QString("format_not_applicable"));
 	}
 	QVERIFY(!QFile::exists(spec.fileName));
+	/* also not as a file the caller publishes itself (command line) */
+	spec.publishedFile = spec.fileName;
+	spec.fileName.clear();
+	try {
+		Database.model<db_x509>()->exportItems(ctx, spec);
+		QFAIL("the clipboard text was handed out for a file");
+	} catch (serviceError &err) {
+		QCOMPARE(err.code, QString("format_not_applicable"));
+	}
 }
 
 /* The object ids of the object.export entries of the last export */

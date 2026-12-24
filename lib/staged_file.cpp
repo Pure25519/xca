@@ -138,7 +138,10 @@ static void refusePrivateKey(const QString &path, const QByteArray &data)
 			continue;
 		qsizetype end = data.indexOf('\n', from);
 		qsizetype hit = data.indexOf("PRIVATE KEY-----", from);
-		if (hit >= 0 && (end < 0 || hit < end))
+		/* none here: none behind any later block either */
+		if (hit < 0)
+			return;
+		if (end < 0 || hit < end)
 			throw serviceError("write_failed", QObject::tr(
 				"'%1' was not written: it holds a private key "
 				"and is not a key file").arg(native(path)));

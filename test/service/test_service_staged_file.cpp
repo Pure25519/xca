@@ -231,6 +231,9 @@ void test_service_staged_file::privateKeyNeedsSecretFile()
 		"-----BEGIN PRIVATE KEY-----\nAA\n",
 		cert + "-----BEGIN EC PRIVATE KEY-----\nAA\n",
 		cert + "<key>\n-----BEGIN ENCRYPTED PRIVATE KEY-----\nAA\n",
+		/* CR LF, and a header as the last line without its end */
+		"-----BEGIN RSA PRIVATE KEY-----\r\nAA\r\n",
+		cert + "-----BEGIN PRIVATE KEY-----",
 	};
 	int n = 0;
 	for (const QByteArray &data : keys) {
