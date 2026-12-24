@@ -71,11 +71,17 @@ void ResultCollector::planned(const QString &type, const QString &name)
 	objects.append(o);
 }
 
-void ResultCollector::plannedCertificate(const IssuanceSpec &spec)
+void ResultCollector::plannedCertificate(const IssuanceSpec &spec,
+				const extList *extensions)
 {
 	planned("certificate", spec.name);
 	QJsonObject o = objects.last().toObject();
 	addCap(o, spec);
+	if (extensions) {
+		STACK_OF(X509_EXTENSION) *sk = extensions->getStack();
+		o["extensions"] = JsonReport::extensionList(sk);
+		sk_X509_EXTENSION_pop_free(sk, X509_EXTENSION_free);
+	}
 	objects.replace(objects.size() - 1, o);
 }
 
@@ -172,6 +178,13 @@ QString ResultCollector::text() const
 				"requested %1)")
 				.arg(o["requested_not_after"].toString());
 		s += "\n";
+		for (const QJsonValue &x : o["extensions"].toArray()) {
+			QJsonObject e = x.toObject();
+			/* a value with line breaks stays one extension */
+			s += QString("  %1%2: %3\n").arg(e["name"].toString(),
+				e["critical"].toBool() ? " critical" : "",
+				e["value"].toString().replace('\n', ' '));
+		}
 	}
 	QJsonObject b = extra["bootstrap"].toObject();
 	/* bootstrap reports its objects in its own member, not in objects:

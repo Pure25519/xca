@@ -95,6 +95,17 @@ QString appendXcaComment(QString current, QString msg);
 QString get_ossl_verify_error(int err);
 QString toHexBlock(const QByteArray &ba);
 
+/* A value written into OpenSSL configuration text (NCONF), escaped so
+ * that it stays that value: no new line, section, comment, quote or
+ * variable (BTD-369). False for a character no escape can express. */
+bool confEscape(const QString &value, QString *escaped);
+
+/* Refuses with serviceError("invalid_extension") configuration text that
+ * OpenSSL would not just read: a variable ($ENV::NAME and all others),
+ * .include, .pragma and control characters (BTD-369). Every text given to
+ * NCONF_load_bio() passes here first. */
+void checkConfText(const QString &text);
+
 /* from version.cpp */
 const char *version_str(bool html);
 

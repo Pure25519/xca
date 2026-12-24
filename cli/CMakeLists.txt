@@ -73,6 +73,8 @@ if(BUILD_TESTING)
   CliTest(cli_json_forms)
   CliTest(cli_keytypes)
   CliTest(cli_plan)
+  # values of foreign certificates through a template (BTD-369)
+  CliTest(cli_foreign_values)
   # rules 1 and 5 through the checks of BTD-55
   CliTest(cli_sign_checks)
   # rule 3, key usage by key type for templates (BTD-195)

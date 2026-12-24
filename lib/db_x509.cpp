@@ -912,8 +912,18 @@ static void orderExtensions(const QList<int> &order, pki_x509 *cert)
 				take_openssl_errors()));
 }
 
+extList db_x509::plannedExtensions(const IssuanceSpec &spec)
+{
+	AuditParams params;
+	extList el;
+	issue(spec, params, ServiceContext(ServiceContext::cli, QString()),
+		QString(), &el);
+	return el;
+}
+
 pki_x509 *db_x509::issue(const IssuanceSpec &spec, AuditParams &params,
-			const ServiceContext &ctx, const QString &action)
+			const ServiceContext &ctx, const QString &action,
+			extList *planned)
 {
 	pki_x509 *cert = nullptr, *stored = nullptr, *signcert;
 	pki_key *signkey, *clientkey = spec.key, *tempkey = nullptr;
@@ -1060,6 +1070,13 @@ pki_x509 *db_x509::issue(const IssuanceSpec &spec, AuditParams &params,
 	IssuanceChecks::names(named, cert, chain);
 	if (!named.policies.isEmpty())
 		params.set("policy_result", "pass");
+
+	if (planned) {
+		planned->setStack(X509_get0_extensions(cert->getCert()));
+		delete cert;
+		delete tempkey;
+		return nullptr;
+	}
 
 	// the serial only once every check passed
 	cert->setSerial(spec.keepSerial && spec.predecessor ?

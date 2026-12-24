@@ -31,8 +31,12 @@ class db_x509: public db_x509super
 
 		static void writeTaggedPEM(const BioByteArray &b,
 						const QString &tag, QIODevice &file);
+		/* with planned: every step up to the serial and the
+		 * signature, *planned takes the extensions, nothing is
+		 * stored and nullptr returned (BTD-369) */
 		pki_x509 *issue(const IssuanceSpec &spec, AuditParams &params,
-				const ServiceContext &ctx, const QString &action);
+				const ServiceContext &ctx, const QString &action,
+				extList *planned = nullptr);
 		pki_x509 *issueAudited(const ServiceContext &ctx,
 				const IssuanceSpec &spec, const QString &action);
 	protected:
@@ -40,6 +44,10 @@ class db_x509: public db_x509super
 		void dereferenceIssuer();
 
 	public:
+		/* The extensions a certificate of spec would get, built and
+		 * checked as newCert() does, but never signed or stored
+		 * (--plan, BTD-369) */
+		extList plannedExtensions(const IssuanceSpec &spec);
 		db_x509();
 		pki_base *newPKI(enum pki_type type = none);
 		pki_x509 *findIssuer(pki_x509 *client);
