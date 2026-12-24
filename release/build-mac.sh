@@ -114,7 +114,7 @@ do_qsql()
 }
 
 OSSL_MAJOR="4"
-OSSL="openssl-4.1.0"
+OSSL="openssl-4.1.1"
 XCA_DIR="$(cd `dirname $0`/.. && pwd)"
 TOP_DIR="`dirname $XCA_DIR`"
 QT_DIR="$TOP_DIR/6.8.3/macos"

@@ -17,8 +17,8 @@ do_openssl() {
   make install
 }
 
-OSSL="openssl-4.1.0"
-OSSL_SHA256="50c17baf54cb008f6ce42d50deb4b28050a1aad711636cabd4b241c7e90cc2fd"
+OSSL="openssl-4.1.1"
+OSSL_SHA256="cb6a1080edd2f71fd0cf785d57df479fe67998aa166151f407cb50e50db8fc62"
 XCA_DIR="$(cd `dirname $0`/.. && pwd)"
 TOP_DIR="`dirname $XCA_DIR`"
 BUILDDIR="$TOP_DIR/w64-release"
