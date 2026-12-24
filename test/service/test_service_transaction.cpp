@@ -340,7 +340,7 @@ void test_service_transaction::exportNestedRollback()
 
 	ExportSpec spec;
 	spec.items << key;
-	spec.clipboard = true;
+	spec.format = pki_export::by_id(19);	/* PEM public */
 	spec.fileName = name;
 	TestSeams::injectNestedRollback();
 	QCOMPARE(errorCode([&]() {

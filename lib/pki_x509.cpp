@@ -800,9 +800,9 @@ QString pki_x509::getIndexEntry()
 
 bool pki_x509::pem(BioByteArray &b, const ExportOptions &opts)
 {
-	const pki_export *xport = pki_export::by_id(Settings["CertFormat"]);
+	const pki_export *xport = opts.clipboardFormat;
 
-	if (xport->match_all(F_PEM | F_CHAIN)) {
+	if (xport && xport->match_all(F_PEM | F_CHAIN)) {
 		pki_x509 *iss, *prev;
 		for (iss = this, prev = nullptr; iss && iss != prev;
 			prev = iss, iss = iss->getSigner())
@@ -811,7 +811,7 @@ bool pki_x509::pem(BioByteArray &b, const ExportOptions &opts)
 			export_check(PEM_write_bio_X509(b, iss->cert),
 					"PEM_write_bio_X509", iss->what());
 		}
-	} else if (xport->match_all(F_PEM | F_PRIVATE)) {
+	} else if (xport && xport->match_all(F_PEM | F_PRIVATE)) {
 		pki_key *key = getRefKey();
 		if (!key)
 			return false;
