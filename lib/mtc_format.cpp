@@ -393,12 +393,15 @@ bool extensionsOk(const QByteArray &tlv)
 	    !single(explicitTag, tagSequence, list) || list.isEmpty())
 		return false;
 	Reader all(list);
+	QList<QByteArray> seen;
 	while (!all.atEnd()) {
 		if (!all.element(tagSequence, extension))
 			return false;
 		Reader r(extension);
-		if (!r.element(tagOid, oid) || !oidOk(oid))
+		if (!r.element(tagOid, oid) || !oidOk(oid) ||
+		    seen.contains(oid))
 			return false;
+		seen << oid;
 		/* DER leaves the default FALSE out */
 		if (r.peek() == tagBoolean &&
 		    (!r.element(tagBoolean, critical) ||
@@ -688,9 +691,10 @@ bool buildCertificate(const QByteArray &entryData, const QByteArray &spki,
 	 * name with a broken string */
 	const unsigned char *p = reinterpret_cast<const unsigned char *>(
 						built.constData());
+	ERR_set_mark();
 	X509 *x509 = d2i_X509(nullptr, &p, built.size());
 	X509_free(x509);
-	ERR_clear_error();
+	ERR_pop_to_mark();
 	if (!x509)
 		return fail(error, "the entry gives no parsable certificate");
 	certificate = built;
