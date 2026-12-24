@@ -80,6 +80,18 @@ bool TestSeams::privateKeyCreateFails()
 	return fail;
 }
 
+static bool tokenSignatureFailure;
+
+void TestSeams::failTokenSignatures(bool fail)
+{
+	tokenSignatureFailure = fail;
+}
+
+bool TestSeams::tokenSignatureFails()
+{
+	return tokenSignatureFailure;
+}
+
 static QByteArray nextKeyId;
 
 void TestSeams::forceNextKeyId(const QByteArray &id)

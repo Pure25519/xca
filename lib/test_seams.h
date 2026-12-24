@@ -52,6 +52,11 @@ namespace TestSeams
 	/* Called by pki_scard::store_token(): true once after
 	 * failNextPrivateKeyCreate() */
 	bool privateKeyCreateFails();
+	/* pki_scard (BTD-334): while fail is true, the token signs no probe
+	 * with a private key object */
+	void failTokenSignatures(bool fail);
+	/* Called for each probe signature */
+	bool tokenSignatureFails();
 	/* pki_scard (BTD-334): the next key stored on a token gets this
 	 * CKA_ID, as a token with fixed key slots gives it */
 	void forceNextKeyId(const QByteArray &id);

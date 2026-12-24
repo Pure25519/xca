@@ -527,6 +527,10 @@ static bool signsFor(pkcs11 &p11, CK_OBJECT_HANDLE object, EVP_PKEY *pk)
 	QByteArray data(len, 0);
 	if (RAND_bytes((unsigned char *)data.data(), len) != 1)
 		return false;
+#ifdef BXC_PKI_TEST_SEAMS
+	if (TestSeams::tokenSignatureFails())
+		return false;
+#endif
 	QByteArray sig = p11.sign(object, mech, data);
 	if (sig.isEmpty())
 		return false;

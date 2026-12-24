@@ -405,6 +405,7 @@ class test_service_softhsm : public ServiceTestCase
 	void unsignableKeyIsNoProof();
 	void unidentifiableKeyIsNotDeleted();
 	void occupiedSlotIsRefused();
+	void occupiedSlotIsNotGeneratedInto();
 	void everyUseKeyIsProven();
 };
 
@@ -424,6 +425,7 @@ void test_service_softhsm::init()
 /* No PIN in the audit log of this test */
 void test_service_softhsm::cleanup()
 {
+	TestSeams::failTokenSignatures(false);
 	QSqlQuery q("SELECT params FROM audit_log");
 	while (q.next()) {
 		QString params = q.value(0).toString();
@@ -1014,6 +1016,13 @@ void test_service_softhsm::deleteFromKeyListRemovesOnlyThisKey()
 	QCOMPARE(moveToToken(soft), QString());
 	pki_base *stored = keys()->getByName("BTD-334 list a");
 	QVERIFY(stored);
+	/* XCA finds the private key it was replaced by, although the other
+	 * key has the same CKA_ID */
+	{
+		TokenPinScope pin;
+		pki_key *card = static_cast<pki_key *>(stored);
+		TRY(PKey(card->decryptKey(), &EVP_PKEY_free));
+	}
 
 	warning->expectQuestion(true);
 	{
@@ -1083,24 +1092,35 @@ void test_service_softhsm::renameUnderSharedIdRenamesOnlyThisKey()
 void test_service_softhsm::failedPrivateStoreLeavesNothing_data()
 {
 	QTest::addColumn<QString>("type");
-	QTest::newRow("EC") << "EC:prime256v1";
-	QTest::newRow("RSA") << "RSA:2048";
+	QTest::addColumn<bool>("signature");
+	QTest::newRow("EC, refused") << "EC:prime256v1" << false;
+	QTest::newRow("RSA, refused") << "RSA:2048" << false;
+	QTest::newRow("EC, does not sign") << "EC:prime256v1" << true;
+	QTest::newRow("RSA, does not sign") << "RSA:2048" << true;
 }
 
-/* The token refuses the private key object after it took the public one:
+/* The token refuses the private key object after it took the public one, or
+ * it takes both and does not sign with the private one:
  * the second attempt stores the private key, it does not take the remains
  * for the key, and nothing of the first attempt stays (audit VD3P11-1) */
 void test_service_softhsm::failedPrivateStoreLeavesNothing()
 {
 	QFETCH(QString, type);
+	QFETCH(bool, signature);
 	emptyToken();
 	pki_key *soft = keys()->newKey(ctx, keyjob(type), "BTD-334 refused");
 	QVERIFY(soft);
 
-	TestSeams::failNextPrivateKeyCreate();
-	QVERIFY(!moveToToken(soft).isEmpty());
+	if (signature)
+		TestSeams::failTokenSignatures(true);
+	else
+		TestSeams::failNextPrivateKeyCreate();
+	QString refused = moveToToken(soft);
+	TestSeams::failTokenSignatures(false);
+	QVERIFY(!refused.isEmpty());
 	QVERIFY(keys()->isStored(soft));
-	QStringList leftover = token.labels(CKO_PUBLIC_KEY);
+	QStringList leftover = token.labels(CKO_PUBLIC_KEY) +
+		token.labels(CKO_PRIVATE_KEY);
 
 	QCOMPARE(moveToToken(soft), QString());
 	QCOMPARE(token.labels(CKO_PRIVATE_KEY),
@@ -1270,6 +1290,35 @@ void test_service_softhsm::occupiedSlotIsRefused()
 		 QStringList({ "BTD-334 slot a" }));
 	QCOMPARE(token.labels(CKO_PUBLIC_KEY),
 		 QStringList({ "BTD-334 slot a" }));
+}
+
+/* Generating a key on the token writes a key slot too */
+void test_service_softhsm::occupiedSlotIsNotGeneratedInto()
+{
+	emptyToken();
+	PKey a = newPKey("EC", "P-256");
+	QByteArray id("\x0b", 1);
+	putKey(a.get(), "BTD-334 gen a", id);
+	keyjob job("EC:prime256v1");
+	job.slot = token.slot();
+
+	TestSeams::forceNextKeyId(id);
+	QString code;
+	{
+		TokenPinScope pin;
+		code = codeOf([&] {
+			keys()->newKey(ctx, job, "BTD-334 gen b");
+		});
+	}
+	QCOMPARE(code, QString("token_slot_occupied"));
+	QCOMPARE(token.labels(CKO_PRIVATE_KEY),
+		 QStringList({ "BTD-334 gen a" }));
+	QCOMPARE(token.labels(CKO_PUBLIC_KEY),
+		 QStringList({ "BTD-334 gen a" }));
+	AuditEntry e = last();
+	QCOMPARE(e.action, QString("key.generate"));
+	QCOMPARE(e.result, QString("failure"));
+	QCOMPARE(e.errorCode, QString("token_slot_occupied"));
 }
 
 /* A key that asks for the PIN at every use, as in YubiKey slot 9c, is
