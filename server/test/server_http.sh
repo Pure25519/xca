@@ -9,7 +9,13 @@
 #  3. one header line over header_max_bytes (8192) up to the line limit of
 #     16384: 431 header_too_large; several lines over it: 431 as well
 #  4. one header line over the line limit: 400, the documented deviation
-#  5. the server still answers afterwards
+#  5. 100 header lines are served, the 101st gets 400 whatever the sum is
+#     (documented deviation); blanks around a value do not count for
+#     header_max_bytes, the parser trims them
+#  6. the other statuses the library answers itself carry codes of the
+#     contract: 415 unsupported_media_type, 416 range_not_satisfiable, 501
+#     not_implemented
+#  7. the server still answers afterwards
 # Environment: SERVER, BXC_PKI, OPENSSL, WORK, CMAKE, SERVER_TEST_DIR.
 
 set -u
@@ -68,14 +74,15 @@ xs_config listen/port "$PORT" database/path "$(xs_str "$DB")" \
 PID=$!
 
 # req <file> <method> <path> [<extra header line>...]: one request with the
-# client certificate, the raw answer in <file>
+# client certificate, the raw answer in <file>; BODY is sent after the headers
+BODY=""
 req() {
     out=$1 method=$2 path=$3
     shift 3
     {
         printf '%s %s HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n' "$method" "$path"
         for h in "$@"; do printf '%s\r\n' "$h"; done
-        printf '\r\n'
+        printf '\r\n%s' "$BODY"
     } | timeout 30 "$OPENSSL" s_client -quiet -connect "127.0.0.1:$PORT" \
         -CAfile "$P/ca.pem" -cert "$P/client.pem" -key "$P/client.key" \
         > "$out" 2> /dev/null
@@ -142,7 +149,33 @@ expect "three header lines of 3000 bytes" "$WORK/lines.txt" 431 header_too_large
 req "$WORK/line-20000.txt" GET /v1/health "X-Long: $(filler 20000)"
 expect "one header line of 20000 bytes (deviation)" "$WORK/line-20000.txt" 400 bad_request
 
-# 5. still serving
+# 5. the number of header lines (Host and Connection are two of them), and
+# blanks around a value
+served() {
+    if grep -q '^HTTP/1.1 200' "$2"; then ok "$1: 200"; else
+        fail "$1: not 200: $(head -1 "$2" | tr -d '\r')"; fi
+}
+set --
+i=0
+while [ $i -lt 98 ]; do i=$((i + 1)); set -- "$@" "X-$i: 1"; done
+req "$WORK/count-100.txt" GET /v1/health "$@"
+served "100 header lines" "$WORK/count-100.txt"
+req "$WORK/count-101.txt" GET /v1/health "$@" "X-99: 1"
+expect "101 header lines (deviation)" "$WORK/count-101.txt" 400 bad_request
+req "$WORK/blanks.txt" GET /v1/health "X-Blank:$(filler 9000 | tr a ' ')1"
+served "a header line with 9000 blanks before the value" "$WORK/blanks.txt"
+
+# 6. the other answers of the library
+BODY="{}"
+req "$WORK/gzip.txt" POST /v1/reload "Content-Encoding: gzip" "Content-Length: 2"
+expect "Content-Encoding: gzip" "$WORK/gzip.txt" 415 unsupported_media_type
+req "$WORK/coding.txt" POST /v1/reload "Transfer-Encoding: gzip, chunked"
+expect "Transfer-Encoding: gzip, chunked" "$WORK/coding.txt" 501 not_implemented
+BODY=""
+req "$WORK/range.txt" GET /v1/status "Range: bytes=5-1"
+expect "Range: bytes=5-1" "$WORK/range.txt" 416 range_not_satisfiable
+
+# 7. still serving
 req "$WORK/after.txt" GET /v1/health
 grep -q '^HTTP/1.1 200' "$WORK/after.txt" || fail "no /v1/health after the cases"
 kill -0 "$PID" 2> /dev/null || fail "xca-server is gone"
