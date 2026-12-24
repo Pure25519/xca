@@ -136,12 +136,16 @@ class TlsServer::Connection
 	unsigned long long number{};
 	/* listed as evictable, see Front::evictable */
 	bool evictable{};
-	/* when the gate closes it */
+	/* when the gate closes it, set by expire() */
 	Clock::time_point deadline{};
+	/* how much later than that the waits for a worker may make it */
+	Clock::duration credit{};
 	size_t served{};
 	/* plaintext read ahead of the parser, from offset on */
 	std::string buffer{};
 	size_t offset{};
+	/* no end of a header starts before this */
+	size_t scanned{};
 
 	bool hasBuffered() const { return offset < buffer.size(); }
 };
@@ -285,6 +289,9 @@ class TlsServer::Front final : public httplib::TaskQueue
 		: server(s),
 		  headerCap(std::max<size_t>(2 * s.headerMax, 65536)),
 		  readTimeout(s.read_timeout_sec_),
+		  maxCredit(s.read_timeout_sec_ *
+				  time_t((2 * s.threads + s.queue - 1) /
+					 s.threads)),
 		  writeTimeout(s.write_timeout_sec_),
 		  idleTimeout(s.keep_alive_timeout_sec_),
 		  full("accept_queue_full", QObject::tr("{n} connection(s) "
@@ -394,7 +401,7 @@ class TlsServer::Front final : public httplib::TaskQueue
 			return;
 		}
 		SSL_set_accept_state(c->ssl);
-		c->deadline = Clock::now() + readTimeout;
+		expire(*c, readTimeout);
 		park(std::move(c));
 	}
 
@@ -544,6 +551,14 @@ class TlsServer::Front final : public httplib::TaskQueue
 			drop(std::move(c));
 	}
 
+	/* a new deadline; a full queue ahead, each entry a read_timeout_s
+	 * long, is the longest wait for a worker it is credited with */
+	void expire(Connection &c, std::chrono::seconds in)
+	{
+		c.deadline = Clock::now() + in;
+		c.credit = maxCredit;
+	}
+
 	void dispatch(std::unique_ptr<Connection> c)
 	{
 		/* a std::function is copied, so not a unique_ptr; the pool
@@ -552,8 +567,12 @@ class TlsServer::Front final : public httplib::TaskQueue
 		Clock::time_point queued = Clock::now();
 		if (!pool.enqueue([this, p, queued]() {
 			    /* the wait for a worker is the server's time,
-			     * not the peer's */
-			    p->deadline += Clock::now() - queued;
+			     * not the peer's. Limited: a peer that sends a
+			     * byte at a time is queued for each one */
+			    Clock::duration wait = std::min(p->credit,
+					    Clock::now() - queued);
+			    p->deadline += wait;
+			    p->credit -= wait;
 			    run(std::unique_ptr<Connection>(p));
 		    }))
 			drop(std::unique_ptr<Connection>(p));
@@ -595,7 +614,7 @@ class TlsServer::Front final : public httplib::TaskQueue
 			}
 			c->state = Connection::idle;
 			c->events = POLLIN;
-			c->deadline = Clock::now() + readTimeout;
+			expire(*c, readTimeout);
 			if (!SSL_has_pending(c->ssl)) {
 				park(std::move(c));
 				return;
@@ -604,7 +623,7 @@ class TlsServer::Front final : public httplib::TaskQueue
 		if (c->state == Connection::idle) {
 			/* the request starts with its first byte */
 			c->state = Connection::request;
-			c->deadline = Clock::now() + readTimeout;
+			expire(*c, readTimeout);
 		}
 		serve(std::move(c));
 	}
@@ -616,11 +635,18 @@ class TlsServer::Front final : public httplib::TaskQueue
 	 * in the request line or the headers holds no thread */
 	Collected collect(Connection &c)
 	{
-		c.buffer.erase(0, c.offset);
-		c.offset = 0;
+		if (c.offset) {
+			c.buffer.erase(0, c.offset);
+			c.offset = 0;
+			c.scanned = 0;
+		}
 		for (;;) {
-			if (c.buffer.find("\r\n\r\n") != std::string::npos)
+			/* only what is new, so dripped bytes cost little */
+			if (c.buffer.find("\r\n\r\n", c.scanned) !=
+					std::string::npos)
 				return ready;
+			c.scanned = c.buffer.size() < 3 ? 0 :
+					c.buffer.size() - 3;
 			if (c.buffer.size() > headerCap)
 				return gone;
 			char data[4096];
@@ -670,12 +696,12 @@ class TlsServer::Front final : public httplib::TaskQueue
 			c->served++;
 			if (!ok || closed || last || isStopping())
 				break;
-			c->deadline = Clock::now() + readTimeout;
+			expire(*c, readTimeout);
 			/* a pipelined request is read already */
 			if (!c->hasBuffered() && !SSL_has_pending(c->ssl)) {
 				c->state = Connection::idle;
 				c->events = POLLIN;
-				c->deadline = Clock::now() + idleTimeout;
+				expire(*c, idleTimeout);
 				if (!hasCertificate(*c))
 					offer(*c);
 				park(std::move(c));
@@ -689,6 +715,7 @@ class TlsServer::Front final : public httplib::TaskQueue
 	/* more without the end of a header is not a request */
 	const size_t headerCap;
 	const std::chrono::seconds readTimeout;
+	const std::chrono::seconds maxCredit;
 	const std::chrono::seconds writeTimeout;
 	const std::chrono::seconds idleTimeout;
 	Throttled full;

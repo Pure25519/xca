@@ -23,8 +23,9 @@
  *                  once its whole header has arrived; until then it waits
  *                  at the gate. A silent peer, or one that drips the
  *                  request line or the headers, holds no worker. A worker
- *                  waits only for a body, which the access check of the
- *                  routes precedes, and for the peer to take the response.
+ *                  waits only for the body of an authenticated request (a
+ *                  refused one is answered without it, the role check comes
+ *                  after it), and for the peer to take the response.
  *
  * Deadlines, each over all the bytes, however they are spread:
  *   TLS handshake                     limits.read_timeout_s
@@ -32,6 +33,8 @@
  *   one request: line, headers, body  limits.read_timeout_s
  *   one response                      limits.write_timeout_s
  *   idle between two requests         the keep-alive timeout of the library
+ * The time a connection waits for a worker is added to its deadline, up to
+ * read_timeout_s for each full round of the queue ahead of it.
  *
  * A stop closes every waiting connection at once and ends a read in
  * progress; a request that is being handled gets its response.
