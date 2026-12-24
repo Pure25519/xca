@@ -304,6 +304,8 @@ void test_service_foreign_values::foreignValue()
 	int nid = 0;
 	void *value = foreignExtension(which, &nid);
 	pki_x509super *src = foreign(request, nid, value);
+	ASN1_item_free((ASN1_VALUE *)value,
+		ASN1_ITEM_ptr(X509V3_EXT_get_nid(nid)->it));
 	extList el = src->getV3ext();
 	QCOMPARE(el.size(), 1);
 	X509_EXTENSION *want = el[0].get();
@@ -575,7 +577,7 @@ void test_service_foreign_values::opensslExport()
 {
 	pki_x509 *ca = root();
 	QVERIFY(ca);
-	IssuanceSpec spec = baseSpec("a%1b%2c", key("leaf key"));
+	IssuanceSpec spec = baseSpec("a%1b%2c$ENV::x", key("leaf key"));
 	spec.name = "leaf";
 	spec.signer = ca;
 	spec.extensions.subjectAltName = "URI:http://x.example/%2F";
@@ -584,7 +586,7 @@ void test_service_foreign_values::opensslExport()
 	QBuffer out;
 	out.open(QIODevice::WriteOnly);
 	cert->opensslConf(out);
-	QVERIFY(out.data().contains("a%1b%2c"));
+	QVERIFY(out.data().contains("a%1b%2c\\$ENV::x"));
 	QVERIFY(out.data().contains("http://x.example/%2F"));
 	QVERIFY(!out.data().contains("%3"));
 }

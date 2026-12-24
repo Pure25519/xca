@@ -180,10 +180,13 @@ QString ResultCollector::text() const
 		s += "\n";
 		for (const QJsonValue &x : o["extensions"].toArray()) {
 			QJsonObject e = x.toObject();
-			/* a value with line breaks stays one extension */
+			/* a value of a foreign request: no line break or
+			 * escape sequence reaches the terminal */
+			static const QRegularExpression control(
+				"[\\x00-\\x1f\\x7f-\\x9f]");
 			s += QString("  %1%2: %3\n").arg(e["name"].toString(),
 				e["critical"].toBool() ? " critical" : "",
-				e["value"].toString().replace('\n', ' '));
+				e["value"].toString().replace(control, " "));
 		}
 	}
 	QJsonObject b = extra["bootstrap"].toObject();

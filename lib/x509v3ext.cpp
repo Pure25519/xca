@@ -51,8 +51,7 @@ QStringList splitSanEntries(const QString &text)
  * further entries (BTD-369) */
 static void expandCopyCn(QStringList &entries, X509 *subject)
 {
-	int at = entries.indexOf("DNS:copycn");
-	if (at < 0)
+	if (!entries.contains("DNS:copycn"))
 		return;
 	x509name xn(X509_get_subject_name(subject));
 	QStringList names;
@@ -70,9 +69,14 @@ static void expandCopyCn(QStringList &entries, X509 *subject)
 	}
 	if (names.isEmpty())
 		return;
-	entries.removeAt(at);
-	for (const QString &name : names)
-		entries.insert(at++, name);
+	QStringList expanded;
+	for (const QString &entry : entries) {
+		if (entry == "DNS:copycn")
+			expanded << names;
+		else
+			expanded << entry;
+	}
+	entries = expanded;
 }
 
 /*
