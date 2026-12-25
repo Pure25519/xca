@@ -598,14 +598,14 @@ if start h9 "$WORK/h9.json"; then
     send "$R/h9-unlisted" unlistedclient GET /v1/status -cert_chain "$P/unlisted.pem"
     refused "H9 a renewed CA that only the client sends" "$R/h9-unlisted"
 
-    made=$(date +%s)
     crl sub3 h9-sub -crlsec 30
     crl next h9-next -crlexts aki -crlsec 30
+    made=$(date +%s)
     h9crl h9-crl
     send "$R/h9-short" admin POST /v1/reload
     expect "H9 reload of CRLs that expire soon" "$R/h9-short" 200
     warned() { [ "$(grep '"client_crl_expired"' "$WORK/srv/h9.err" | grep -c "$SUB")" = "$1" ]; }
-    left=$((made + 34 - $(date +%s)))
+    left=$((made + 32 - $(date +%s)))
     [ "$left" -gt 0 ] && sleep "$left"
     for n in subclient nextclient nextrevoked; do
         send "$R/h9-exp-$n" "$n" GET /v1/status

@@ -77,7 +77,9 @@ bool verifyWith(X509_STORE_CTX *x, const ClientCrls *crls)
  * tls.client_ca could never be revoked. And for a certificate it also takes
  * the CRL of another CA in the chain with the name of the issuer if that fits
  * better than the one of the issuer itself, which may have expired: the CRL
- * of the issuer's own key decides, and it must be in force now */
+ * of the issuer's own key decides, and it must be in force now. The loader
+ * refuses the CRLs known to lose that choice; the lookup here does not rely
+ * on it */
 int chainError(X509_STORE_CTX *x, const ClientCrls *crls)
 {
 	X509 *leaf = X509_STORE_CTX_get0_cert(x);
