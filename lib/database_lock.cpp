@@ -109,14 +109,19 @@ QString repairCommand(const QString &lockFile, const QString &dbFile)
 	QByteArray database = QFile::encodeName(dbFile);
 	if (::stat(database.constData(), &db) != 0)
 		return QString();
-	if (hasAcl(database))
-		return QString("getfacl -cp %1 | setfacl --set-file=- %2 && "
-			"chmod o= %2").arg(quoted(dbFile), quoted(lockFile));
 	QString cmd;
 	if (::lstat(QFile::encodeName(lockFile).constData(), &lock) != 0 ||
 	    lock.st_uid != db.st_uid || lock.st_gid != db.st_gid)
 		cmd = QString("chown %1:%2 %3 && ").arg(db.st_uid)
 			.arg(db.st_gid).arg(quoted(lockFile));
+#ifndef Q_OS_MACOS
+	/* macOS has no such tools: there the mode has to do */
+	if (hasAcl(database))
+		return cmd + QString("getfacl -cp %1 | setfacl --set-file=- %2 "
+			"&& chmod o= %2").arg(quoted(
+			QFileInfo(dbFile).canonicalFilePath()),
+			quoted(lockFile));
+#endif
 	return cmd + QString("chmod %1 %2")
 		.arg(QString::number(lockMode(db), 8), quoted(lockFile));
 }

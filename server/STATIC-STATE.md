@@ -93,7 +93,8 @@ An existing lock file is never changed, not even by root:
 - **After `chown`, `chgrp` or `chmod` of the database**, also of one that root has just created for a service user, do
   the same with the lock file. Until then a user who cannot read it is refused with `database_lock_unavailable`, and
   the message names the command.
-- With an ACL on the database, copy it to the lock file; the warning prints the `getfacl | setfacl` command.
+- With an ACL on the database, give the lock file its owner and group first, then copy the ACL: the entry `user::` is
+  the one of the owner of the file. The warning prints both, `chown` and `getfacl | setfacl`, as one command.
 
 The lock file does not protect against users who may **read** the database: an open read transaction on it blocks every
 COMMIT, so the server cannot start or write. Give read access (0640, 0644) only to users you trust.

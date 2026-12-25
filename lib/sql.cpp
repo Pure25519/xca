@@ -122,6 +122,29 @@ bool DbTransaction::begin(const char *file, int line)
 	return ret;
 }
 
+/* The stamp tells other processes which items changed */
+void DbTransaction::setStamps()
+{
+	mutex++;
+	XSqlQuery q;
+	SQL_PREPARE(q, "SELECT MAX(stamp) +1 from items");
+	q.exec();
+	if (q.first())
+		DatabaseStamp = q.value(0).toULongLong();
+
+	SQL_PREPARE(q, "UPDATE items SET stamp=? WHERE stamp=0");
+	q.bindValue(0, DatabaseStamp);
+	q.exec();
+
+	SQL_PREPARE(q, "UPDATE items SET stamp=? WHERE id=?");
+	q.bindValue(0, DatabaseStamp);
+	foreach(quint64 id, DbTransaction::items) {
+		q.bindValue(1, id);
+		q.exec();
+	}
+	mutex--;
+}
+
 bool DbTransaction::finish(bool commit, const char *file, int line)
 {
 	const char *oper = commit ? "Commit" : "Rollback";
@@ -153,24 +176,11 @@ bool DbTransaction::finish(bool commit, const char *file, int line)
 			<< "rolled back after the rollback at" << firstRollback;
 		return false;
 	}
-	mutex++;
-	XSqlQuery q;
-	SQL_PREPARE(q, "SELECT MAX(stamp) +1 from items");
-	q.exec();
-	if (q.first())
-		DatabaseStamp = q.value(0).toULongLong();
-
-	SQL_PREPARE(q, "UPDATE items SET stamp=? WHERE stamp=0");
-	q.bindValue(0, DatabaseStamp);
-	q.exec();
-
-	SQL_PREPARE(q, "UPDATE items SET stamp=? WHERE id=?");
-	q.bindValue(0, DatabaseStamp);
-	foreach(quint64 id, DbTransaction::items) {
-		q.bindValue(1, id);
-		q.exec();
-	}
-	mutex--;
+	/* a read transaction changed nothing, and SQLite refuses it the write
+	 * lock at once, without the busy timeout, while another process has
+	 * it (BTD-346) */
+	if (kind != read)
+		setStamps();
 	items.clear();
 
 	bool ret = hasTransaction ? db.commit() : true;

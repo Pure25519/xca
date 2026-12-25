@@ -279,6 +279,9 @@ void settings::update(const ServiceContext &ctx,
 {
 	Transaction;
 	TransThrow();
+	/* old_value is what the database holds under the write lock, not
+	 * what this process read at the open (BTD-346) */
+	clear();
 	for (auto i = changes.cbegin(); i != changes.cend(); ++i) {
 		QString old = get(i.key());
 		set(i.key(), i.value());

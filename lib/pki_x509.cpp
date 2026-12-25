@@ -368,13 +368,20 @@ QString pki_x509::getTaKey()
 	if (owner != this)
 		return owner->getTaKey();
 
-	ReadTransaction;
-	TransThrow();
-
-	SQL_PREPARE(q, "SELECT value FROM takeys WHERE item = ?");
-	q.bindValue(0, sqlItemId);
-	q.exec();
-	if (q.next()) {
+	auto load = [&]() {
+		SQL_PREPARE(q, "SELECT value FROM takeys WHERE item = ?");
+		q.bindValue(0, sqlItemId);
+		return q.exec() && q.next();
+	};
+	bool stored = load();
+	/* only a new key needs the write lock; asked again under it, another
+	 * process may have been quicker (BTD-346) */
+	Transaction;
+	if (!stored) {
+		TransThrow();
+		stored = load();
+	}
+	if (stored) {
 		b = QByteArray::fromBase64(q.value(0).toByteArray());
 		qDebug() << "Loaded TA key" << this << b.size() << QString::fromLatin1(b.toHex()).left(6);
 	} else {
