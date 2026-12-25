@@ -20,7 +20,7 @@
 # SERVER_TEST_DIR.
 
 set -u
-for v in SERVER BXC_PKI SQL_EXEC OPENSSL WORK CMAKE SERVER_TEST_DIR; do
+for v in SERVER BXC_PKI XCA SQL_EXEC OPENSSL WORK CMAKE SERVER_TEST_DIR; do
     eval "val=\${$v:-}"
     [ -n "$val" ] || { echo "FAIL: $v is not set" >&2; exit 1; }
 done
@@ -35,7 +35,7 @@ P="$WORK/pki"
 R="$WORK/r"
 DB="$WORK/metrics.xdb"
 export XCA_SERVER_DB_PASSWORD="Server-Db-Pw-163m"
-PORT=$((20000 + $$ % 20000))
+PORT=$((31000 + $$ % 1000))
 PID=""
 fails=0
 
@@ -86,13 +86,42 @@ cli sign device --ca "No Such CA" && die "sign with an unknown CA succeeded"
 sql() { "$SQL_EXEC" "$DB" -c "$1" 2>&1; }
 [ "$(sql "SELECT COUNT(*) FROM audit_log WHERE action = 'certificate.issue' AND result = 'failure' AND channel = 'cli'")" = 1 ] ||
     die "the failed issuance wrote no failure entry"
+# of ca-a: one certificate valid for 5 days, one for 3 days that is revoked and
+# one that has expired; ca-a renewed with its key, with a certificate of the
+# new generation
+for n in short gone expired second; do
+    cli request-cert --cn "$n" --key ec-p256 || die "request-cert $n: $(cat "$WORK/cli.err")"
+done
+cli sign short --ca "Metrics CA A" --validity P5D || die "sign short: $(cat "$WORK/cli.err")"
+cli sign gone --ca "Metrics CA A" --validity P3D || die "sign gone: $(cat "$WORK/cli.err")"
+cli revoke gone --reason superseded || die "revoke gone: $(cat "$WORK/cli.err")"
+cli sign expired --ca "Metrics CA A" --not-before 2025-01-01T00:00:00Z --not-after 2025-02-01T00:00:00Z ||
+    die "sign expired: $(cat "$WORK/cli.err")"
+cli renew "Metrics CA A" --name "Metrics CA A 2" || die "renew: $(cat "$WORK/cli.err")"
+cli sign second --ca "Metrics CA A 2" || die "sign second: $(cat "$WORK/cli.err")"
+# of two issuers that are not in the database: the same serial, one without
+# an expiry (RFC 5280: 99991231235959Z)
+for n in one two; do
+    o req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout "$P/out-$n.key" \
+        -out "$P/out-$n.pem" -subj "/CN=outside $n" -days 9
+    o req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout "$P/ext-$n.key" \
+        -out "$P/ext-$n.csr" -subj "/CN=ext-$n"
+done
+o x509 -req -in "$P/ext-one.csr" -CA "$P/out-one.pem" -CAkey "$P/out-one.key" -set_serial 0x4711 \
+    -out "$P/ext-one.pem" -days 20
+o x509 -req -in "$P/ext-two.csr" -CA "$P/out-two.pem" -CAkey "$P/out-two.key" -set_serial 0x4711 \
+    -out "$P/ext-two.pem" -not_before 20250101000000Z -not_after 99991231235959Z
+QT_QPA_PLATFORM=offscreen "$XCA" --no-gui --database="$DB" $PW --import "$P/ext-one.pem" "$P/ext-two.pem" \
+    > "$WORK/import.out" 2>&1 || die "xca --import: $(cat "$WORK/import.out")"
 SERIAL=$(sql "SELECT serial FROM certs JOIN items ON items.id = certs.item WHERE items.name = 'device'")
 # bxc-pki bootstrap issues the two CA certificates with certificate.issue too
-ISSUED=$(sql "SELECT COUNT(*) FROM audit_log WHERE action = 'certificate.issue' AND result = 'success' AND channel = 'cli'")
+# and a renewal is an issuance
+ISSUED=$(sql "SELECT COUNT(*) FROM audit_log WHERE action IN ('certificate.issue', 'certificate.renew') AND result = 'success' AND channel = 'cli'")
 [ -n "$SERIAL" ] || die "no serial of the issued certificate"
 
 # --- configuration, requests --------------------------------------------------------
 . "$SERVER_TEST_DIR/config/lib.sh"
+xs_crl "$P" ca "$P/ca.crl.pem" || die "no CRL of the client CA"
 cc() { printf '[ { "subject": "CN=%s", "issuer": "%s" } ]' "$1" "$CA1"; }
 ROLES="[ $(xs_role ca-admin "\"client_certs\": $(cc admin)"),
   $(xs_role auditor "\"client_certs\": $(cc auditor)"),
@@ -102,7 +131,8 @@ ROLES="[ $(xs_role ca-admin "\"client_certs\": $(cc admin)"),
 config() {
     xs_config listen/port "$PORT" database/path "$(xs_str "$DB")" \
         tls/cert "$(xs_str "$P/server.pem")" tls/key "$(xs_str "$P/server.key")" \
-        tls/client_ca "$(xs_str "$P/ca.pem")" metrics/certificates_max "$1" \
+        tls/client_ca "$(xs_str "$P/ca.pem")" tls/client_crl "$(xs_str "$P/ca.crl.pem")" \
+        metrics/certificates_max "$1" \
         metrics/audit_cache_s 2 roles "$ROLES"
 }
 # send <out> <cert> <path>: one GET over mTLS, the raw answer
@@ -144,7 +174,7 @@ send "$R/status" admin /v1/status
 send "$R/m1" admin /v1/metrics
 [ "$(status "$R/m1")" = 200 ] || die "metrics as ca_admin: $(head -1 "$R/m1")"
 grep -qi '^content-type: text/plain' "$R/m1" || fail "metrics are not text/plain"
-for s in "xca_issuances_total{channel=\"cli\"} $ISSUED" 'xca_revocations_total{channel="cli"} 1' \
+for s in "xca_issuances_total{channel=\"cli\"} $ISSUED" 'xca_revocations_total{channel="cli"} 2' \
          'xca_errors_total{channel="cli",action="certificate.issue"} 1'; do
     grep -qF "$s" "$R/m1" || fail "no '$s': $(grep -E '^xca_(issuances|revocations|errors)' "$R/m1")"
 done
@@ -152,17 +182,40 @@ ok "1. issuance, revocation and failure of the command line counted"
 
 # 2. remaining lifetime
 n=$(grep -c '^xca_ca_certificate_expiry_seconds{' "$R/m1")
-[ "$n" = 2 ] || fail "$n CA certificate expiry series, expected 2"
+[ "$n" = 3 ] || fail "$n CA certificate expiry series, expected 3"
+n=$(grep -c '^xca_ca_certificate_expiry_seconds{ca_id="ca-a"' "$R/m1")
+[ "$n" = 2 ] || fail "$n certificates of ca-a, expected 2 (it was renewed)"
 for ca in ca-a ca-b; do
     grep -q "^xca_ca_certificate_expiry_seconds{ca_id=\"$ca\",fingerprint=\"[0-9a-f]\{64\}\"} [0-9]" "$R/m1" ||
         fail "no expiry of the CA certificate of $ca"
 done
-a=$(grep "^xca_ca_certificate_expiry_seconds{ca_id=\"ca-a\"" "$R/m1" | sed 's/.* //')
+a=$(grep "^xca_ca_certificate_expiry_seconds{ca_id=\"ca-a\"" "$R/m1" | head -1 | sed 's/.* //')
 b=$(grep "^xca_ca_certificate_expiry_seconds{ca_id=\"ca-b\"" "$R/m1" | sed 's/.* //')
 [ "${a%.*}" -gt 0 ] 2> /dev/null && [ "${b%.*}" -gt "${a%.*}" ] 2> /dev/null ||
     fail "expiry of ca-a ($a) and ca-b ($b, one year longer)"
-grep -q "^xca_certificate_expiry_seconds{ca_id=\"ca-a\",serial=\"$SERIAL\"} " "$R/m1" ||
+grep -q "^xca_certificate_expiry_seconds{ca_id=\"ca-a\",serial=\"$SERIAL\",fingerprint=\"[0-9a-f]\{64\}\"} " "$R/m1" ||
     fail "no expiry of the issued certificate $SERIAL"
+# every series once
+twice=$(grep -v '^#' "$R/m1" | grep '^xca_' | sed 's/ [^ ]*$//' | sort | uniq -d)
+[ -z "$twice" ] || fail "series more than once: $twice"
+n=$(grep -c '^xca_certificate_expiry_seconds{ca_id="none"' "$R/m1")
+[ "$n" = 1 ] || fail "$n series of the certificates of unknown issuers, expected 1 (the other one never expires)"
+[ "$(value "$R/m1" 'xca_certificates{ca_id="none"}')" = 2 ] ||
+    fail "certificates of unknown issuers: $(value "$R/m1" 'xca_certificates{ca_id="none"}'), expected 2"
+[ "$(value "$R/m1" 'xca_certificates_expiring{ca_id="none",within="30d"}')" = 1 ] ||
+    fail "expiring, unknown issuers: $(value "$R/m1" 'xca_certificates_expiring{ca_id="none",within="30d"}'), expected 1"
+# the certificate of 5 days counts, not the revoked one of 3 days
+[ "$(value "$R/m1" 'xca_certificates_expiring{ca_id="ca-a",within="7d"}')" = 1 ] ||
+    fail "expiring in 7 days, ca-a: $(value "$R/m1" 'xca_certificates_expiring{ca_id="ca-a",within="7d"}'), expected 1"
+m=$(value "$R/m1" 'xca_certificate_min_expiry_seconds{ca_id="ca-a"}')
+[ "${m:-0}" -gt $((4 * 86400)) ] && [ "$m" -le $((5 * 86400)) ] ||
+    fail "shortest lifetime of ca-a: $m s, expected that of the certificate of 5 days"
+grep -q 'ca_id="item-' "$R/m1" && fail "a certificate of the renewed CA has no bootstrap id: $(grep -m 2 'ca_id="item-' "$R/m1")"
+# the CRL of the client CA: 2 days
+FP=$("$OPENSSL" x509 -in "$P/ca.pem" -outform DER | "$OPENSSL" dgst -sha256 -r | cut -d' ' -f1)
+c=$(value "$R/m1" "xca_client_crl_expiry_seconds{fingerprint=\"$FP\"}")
+[ "${c:-0}" -gt 86400 ] && [ "$c" -le $((2 * 86400)) ] || fail "time to the nextUpdate of the client CRL: '$c'"
+sed -n '/^\r\{0,1\}$/,$p' "$R/m1" | tail -n +2 > "$WORK/metrics.txt"
 grep -q 'CN=\|Metrics CA\|device' "$R/m1" && fail "a subject or a name in the metrics: $(grep 'CN=\|Metrics CA\|device' "$R/m1" | head -2)"
 ok "2. remaining lifetime of the CA certificates and the issued certificate"
 
@@ -199,14 +252,14 @@ send "$R/m5" admin /v1/metrics
 grep -q '^xca_certificate_expiry_seconds{' "$R/m5" &&
     fail "per-certificate values above certificates_max"
 [ "$(value "$R/m5" 'xca_metrics_certificates_limited')" = 1 ] || fail "no xca_metrics_certificates_limited 1"
-[ "$(value "$R/m5" 'xca_certificates{ca_id="ca-a"}')" = 2 ] ||
-    fail "xca_certificates of ca-a: $(value "$R/m5" 'xca_certificates{ca_id="ca-a"}'), expected 2"
+# itself, its renewal and five of its own
+[ "$(value "$R/m5" 'xca_certificates{ca_id="ca-a"}')" = 7 ] ||
+    fail "xca_certificates of ca-a: $(value "$R/m5" 'xca_certificates{ca_id="ca-a"}'), expected 7"
 for s in 'xca_certificate_min_expiry_seconds{ca_id="ca-a"}' \
          'xca_certificates_expiring{ca_id="ca-a",within="30d"}'; do
     [ -n "$(value "$R/m5" "$s")" ] || fail "no $s"
 done
 grep -qF "xca_issuances_total{channel=\"cli\"} $ISSUED" "$R/m5" || fail "the issuance counter after the restart"
-sed -n '/^\r\{0,1\}$/,$p' "$R/m5" | tail -n +2 > "$WORK/metrics.txt"
 ok "5. certificates_max 1: per-CA aggregates, counters kept"
 stop
 

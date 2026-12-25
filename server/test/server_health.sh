@@ -10,6 +10,14 @@
 #     503 while it stalls, /health 200, ready again afterwards
 #  4. without BXC_PKI_TEST_SEAMS the seam path is 404 like any other
 #  5. without "health" in xca-server.json nothing listens on that port
+#  6. an audit entry was lost while the database was locked: ready again as
+#     soon as it can be written, without a further entry
+#  7. silent connections: their number is bounded, /health answers
+#  8. a second server on the port of the TLS or the health listener does
+#     not start (listen_failed)
+#  9. while the server waits for the database at its start: /health 200,
+#     /ready 503
+# The probes write nothing to stderr.
 # Environment: SERVER, BXC_PKI, SQL_EXEC, OPENSSL, WORK, CMAKE,
 # SERVER_TEST_DIR, CURL.
 
@@ -28,7 +36,7 @@ cd "$WORK" || exit 1
 P="$WORK/pki"
 DB="$WORK/health.xdb"
 export XCA_SERVER_DB_PASSWORD="Server-Db-Pw-163"
-PORT=$((20000 + $$ % 20000))
+PORT=$((30000 + ($$ % 500) * 2))
 HPORT=$((PORT + 1))
 PID=""
 fails=0
@@ -56,15 +64,19 @@ o x509 -req -in "$P/server.csr" -CA "$P/ca.pem" -CAkey "$P/ca.key" -CAcreateseri
     die "bxc-pki init failed: $(cat "$WORK/init.err")"
 
 . "$SERVER_TEST_DIR/config/lib.sh"
-# config [<health JSON>]: the base config with this test's members; a job
+xs_crl "$P" ca "$P/ca.crl.pem" || die "no CRL of the client CA"
+# config [<health JSON> [<pointer> <value>]...]: the base config with this test's members; a job
 # timeout of 2 s, so a stuck worker shows quickly
 config() {
     if [ $# -ge 1 ]; then
-        set -- health "$1"
+        xs_health=$1
+        shift
+        set -- health "$xs_health" "$@"
     fi
     xs_config listen/port "$PORT" database/path "$(xs_str "$DB")" \
         tls/cert "$(xs_str "$P/server.pem")" tls/key "$(xs_str "$P/server.key")" \
-        tls/client_ca "$(xs_str "$P/ca.pem")" limits/job_timeout_s 2 "$@"
+        tls/client_ca "$(xs_str "$P/ca.pem")" tls/client_crl "$(xs_str "$P/ca.crl.pem")" \
+        limits/job_timeout_s 2 "$@"
 }
 
 # get <out> <method> <path> [curl options]: one plain HTTP request to the
@@ -185,6 +197,74 @@ get "$WORK/n" GET /health --max-time 3
 [ "$(code "$WORK/n")" = 000 ] || fail "something answers on $HPORT without a health listener: $(code "$WORK/n")"
 stop
 ok "5. no health listener unless configured"
+
+# 6. an audit entry is lost: the entry of a refused handshake waits 10 s for
+# the lock and fails; nothing else is written afterwards
+config "$HEALTH" > "$WORK/xca-server.json" || die "no configuration"
+start
+"$SQL_EXEC" "$DB" -c 'BEGIN IMMEDIATE' --sleep 14 > "$WORK/lock6.out" 2>&1 &
+LOCK=$!
+sleep 1
+timeout 20 "$OPENSSL" s_client -connect "127.0.0.1:$PORT" -CAfile "$P/ca.pem" \
+    < /dev/null > /dev/null 2>&1
+i=0
+while [ $i -lt 13 ] && ! grep -q audit_entry_lost "$WORK/server.err"; do sleep 1; i=$((i + 1)); done
+grep -q audit_entry_lost "$WORK/server.err" || fail "the audit entry was not lost: $(cat "$WORK/server.err")"
+wait "$LOCK"
+entries=$("$SQL_EXEC" "$DB" -c "SELECT COUNT(*) FROM audit_log" 2>&1)
+until_code "audit entry lost" /ready 200 15
+[ "$("$SQL_EXEC" "$DB" -c "SELECT COUNT(*) FROM audit_log" 2>&1)" = "$entries" ] ||
+    fail "/ready wrote an audit entry"
+grep -q 'MISSING Transaction' "$WORK/server.err" &&
+    fail "the probes write to stderr: $(grep -m 2 'MISSING Transaction' "$WORK/server.err")"
+ok "6. ready again after a lost audit entry"
+
+# 7. sixty connections that send nothing
+fds() { ls "/proc/$PID/fd" | wc -l; }
+before=$(fds)
+SILENT=""
+for _ in $(seq 1 60); do
+    sleep 12 | timeout 20 "$CURL" -s "telnet://127.0.0.1:$HPORT" > /dev/null 2>&1 &
+    SILENT="$SILENT $!"
+done
+sleep 1
+n=$(($(fds) - before))
+[ "$n" -le 30 ] || fail "$n of 60 silent connections are kept"
+until_code "silent connections" /health 200 15
+# shellcheck disable=SC2086
+wait $SILENT
+ok "7. silent connections are bounded"
+
+# 8. a second server with a database of its own on one of the ports
+"$BXC_PKI" init --db "$WORK/second.xdb" --password env:XCA_SERVER_DB_PASSWORD \
+    --cn "Second CA" --validity P1Y > "$WORK/init2.json" 2> "$WORK/init2.err" ||
+    die "bxc-pki init of the second database: $(cat "$WORK/init2.err")"
+second() {
+    config "{ \"address\": \"127.0.0.1\", \"port\": $3 }" listen/port "$2" \
+        database/path "$(xs_str "$WORK/second.xdb")" > "$WORK/second.json" || die "no configuration"
+    timeout -s KILL 8 "$SERVER" --config "$WORK/second.json" > "$WORK/second.out" 2> "$WORK/second.err"
+    grep -q '"listen_failed"' "$WORK/second.err" || fail "a second server on the $1 port: $(cat "$WORK/second.err")"
+}
+second TLS "$PORT" $((PORT + 1000))
+second health $((PORT + 1000)) "$HPORT"
+ok "8. no second server on a port in use"
+stop
+
+# 9. the database is locked at the start
+"$SQL_EXEC" "$DB" -c 'BEGIN EXCLUSIVE' --sleep 6 > "$WORK/lock9.out" 2>&1 &
+LOCK=$!
+sleep 1
+"$SERVER" --config "$WORK/xca-server.json" > "$WORK/server.out" 2> "$WORK/server.err" &
+PID=$!
+sleep 2
+get "$WORK/h9" GET /health --max-time 1
+[ "$(code "$WORK/h9")" = 200 ] || fail "/health while the database is opened: $(code "$WORK/h9")"
+get "$WORK/r9" GET /ready --max-time 1
+[ "$(code "$WORK/r9")" = 503 ] || fail "/ready while the database is opened: $(code "$WORK/r9")"
+wait "$LOCK"
+until_code "database free at the start" /ready 200 20
+ok "9. the probes answer while the database is opened"
+stop
 
 [ "$fails" -eq 0 ] || { log "FAIL: $fails check(s)"; exit 1; }
 log "ok: xca-server health listener"
