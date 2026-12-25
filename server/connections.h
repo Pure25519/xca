@@ -36,8 +36,10 @@
  *                  a request beyond that waits in the queue and holds no
  *                  worker. So one client whose requests wait for the
  *                  database stops neither the handshakes nor /v1/health,
- *                  which is not counted (BTD-156). With one or two workers
- *                  it can.
+ *                  which is not counted unless its peer leaves earlier
+ *                  answers unread (BTD-156). With one or two workers it can.
+ *                  A request whose client has gone while it waited for its
+ *                  share is not run
  *                  A refused handshake does not wait for the DB worker,
  *                  which writes its auth.denied entry
  *

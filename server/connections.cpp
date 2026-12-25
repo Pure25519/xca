@@ -124,6 +124,27 @@ bool waitFor(int fd, short events, Clock::time_point deadline, int stopFd)
 
 }
 
+/* The peer has closed the connection or its half of it. The unread
+ * close_notify of TLS hides that from httplib::detail::is_socket_alive() */
+static bool peerGone(int fd)
+{
+#ifdef POLLRDHUP
+	const short closed = POLLRDHUP;
+#else
+	const short closed = 0;
+#endif
+	pollfd p{ fd, closed, 0 };
+	return poll(&p, 1, 0) > 0 &&
+		(p.revents & (closed | POLLHUP | POLLERR));
+}
+
+/* A short answer can be sent without waiting for the peer */
+static bool writable(int fd)
+{
+	pollfd p{ fd, POLLOUT, 0 };
+	return poll(&p, 1, 0) > 0 && (p.revents & POLLOUT);
+}
+
 bool reserveDescriptors(const Limits &limits, QString *why)
 {
 	/* one per connection, and the listener, the database with its
@@ -728,6 +749,12 @@ class TlsServer::Front final : public httplib::TaskQueue
 	void run(std::unique_ptr<Connection> c)
 	{
 		if (c->whole) {
+			/* nobody waits for the answer any more */
+			if (peerGone(c->fd)) {
+				endRequest(*c);
+				drop(std::move(c));
+				return;
+			}
 			answer(std::move(c), true);
 			return;
 		}
@@ -812,8 +839,8 @@ class TlsServer::Front final : public httplib::TaskQueue
 				reinterpret_cast<const char *>(md), len);
 	}
 
-	/* A /v1/health without a body: its answer waits for nothing, so it
-	 * needs no share of the workers */
+	/* A /v1/health without a body: its answer waits for the peer only,
+	 * so it needs no share of the workers while the peer reads */
 	static bool isHealth(const Connection &c)
 	{
 		std::string head = c.buffer.substr(0,
@@ -840,7 +867,7 @@ class TlsServer::Front final : public httplib::TaskQueue
 			drop(std::move(c));
 			return;
 		}
-		bool counted = !isHealth(*c);
+		bool counted = !isHealth(*c) || !writable(c->fd);
 		if (counted) {
 			std::lock_guard<std::mutex> lock(mutex);
 			c->whole = true;

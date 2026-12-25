@@ -189,6 +189,9 @@ static x509v3ext authorityKeyId(pki_x509 *ca, X509V3_CTX *ctx)
 bool db_crl::crlNumberValue(const a1int &num, qint64 *number)
 {
 	bool numeric;
+	/* no 64 bit, and toDec() of a very long one takes minutes */
+	if (num.octets() > 8)
+		return false;
 	qint64 n = num.toDec().toLongLong(&numeric);
 	if (!numeric || n < 0 || n > maxCrlNumber)
 		return false;

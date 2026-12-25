@@ -110,7 +110,7 @@ QMap<QString, qint64> bootstrapCas()
 	SQL_PREPARE(q, "SELECT value FROM settings WHERE key_ LIKE "
 		"'bootstrap_%'");
 	execOrThrow(q, "CA scope");
-	while (q.next()) {
+	while (nextOrThrow(q, "CA scope")) {
 		QJsonObject row = QJsonDocument::fromJson(
 			q.value(0).toString().toUtf8()).object();
 		if (row.value("kind").toString() == "ca")
@@ -282,7 +282,7 @@ QJsonObject caScopeJob(const QJsonValue &reference, bool issuerOf)
 	bool byId = digits.match(text).hasMatch();
 	bool byFingerprint = !reference.isDouble() &&
 				hex.match(fingerprint).hasMatch();
-	while (q.next()) {
+	while (nextOrThrow(q, "CA scope")) {
 		qint64 id = q.value(0).toLongLong();
 		if ((byId && QString::number(id) == text) ||
 		    (!reference.isDouble() && q.value(1).toString() == text)) {

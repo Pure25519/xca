@@ -26,7 +26,8 @@ class DbTransaction
 		 * on SQLite, lockForWrite() on the other drivers. Another
 		 * process then waits for the busy timeout, instead of failing
 		 * at its first write after it read under a deferred BEGIN. A
-		 * read transaction takes no lock and must not write. A nested
+		 * read transaction takes no lock, must not write and reads one
+		 * snapshot, on PostgreSQL by REPEATABLE READ. A nested
 		 * transaction is part of the outermost one: a write inside a read
 		 * transaction holds no lock. */
 		enum Kind { write, read };
@@ -166,5 +167,9 @@ class XSqlQuery: public QSqlQuery
 /* Executes q; a failure is throwSqlError() with what, or "Database
  * error" (BTD-50) */
 void execOrThrow(XSqlQuery &q, const QString &what = QString());
+/* q.next(), but an error is thrown as execOrThrow() does it. SQLite reads the
+ * rows one by one: a damaged page behind the first row ends a plain
+ * "while (q.next())" like the end of the rows (BTD-156) */
+bool nextOrThrow(XSqlQuery &q, const QString &what = QString());
 
 #endif

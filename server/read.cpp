@@ -121,7 +121,7 @@ QList<qint64> ids(const QString &sql, const QList<QVariant> &values)
 		q.bindValue(i, values[i]);
 	execOrThrow(q, "read");
 	QList<qint64> out;
-	while (q.next())
+	while (nextOrThrow(q, "read"))
 		out << q.value(0).toLongLong();
 	return out;
 }
@@ -214,7 +214,7 @@ class Bindings
 			"ip.policy_names FROM issued_profiles ip LEFT JOIN certs c "
 			"ON c.item = ip.item");
 		execOrThrow(q, "read");
-		while (q.next()) {
+		while (nextOrThrow(q, "read")) {
 			qint64 ca = q.value(0).toLongLong();
 			cas["profile"][q.value(1).toString()] << ca;
 			for (const QString &p :
@@ -225,7 +225,7 @@ class Bindings
 		SQL_PREPARE(q, "SELECT owner_type, owner, kind, name FROM "
 			"assignments");
 		execOrThrow(q, "read");
-		while (q.next()) {
+		while (nextOrThrow(q, "read")) {
 			QString owner = q.value(1).toString();
 			QString name = q.value(3).toString();
 			if (q.value(0).toString() == "ca")
