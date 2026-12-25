@@ -90,7 +90,16 @@ namespace ProfileStore
 			const QString &kind, const QString &name);
 	void assignToProfile(const ServiceContext &ctx, const QString &profile,
 			const QString &policy);
+	/* The assignments of the issuer: the union over every CA item with
+	 * the name and key of ca (BTD-344); assign() and unassign() see the
+	 * same */
 	QStringList assigned(const pki_x509 *ca, const QString &kind);
+	/* The renewal of a CA with a new key: to gets the assignments of
+	 * from, with an audit entry each. A profile without a signature for
+	 * the new key is left behind, with a "failure" entry
+	 * profile_signature_mismatch. In the caller's transaction */
+	void inherit(const ServiceContext &ctx, const pki_x509 *from,
+			pki_x509 *to);
 	/* The policies db_x509::newCert() checks for every issuance under
 	 * ca (GUI, CLI, REST, EST, CMP): those assigned to the CA and, for a
 	 * stored profile, to the profile; retired ones are left out. Empty

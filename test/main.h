@@ -141,6 +141,8 @@ class test_main: public QObject
 	/* renewal.cpp */
 	void revoke();
 	void renewalSigningFails();
+	void renewalDigest_data();
+	void renewalDigest();
 
 	/* renewalService.cpp */
 	void renewalThroughService();

@@ -464,6 +464,26 @@ export password, PKCS#12 included; `--interactive` asks for a new password twice
   key identifier); all other extensions are copied as they are.
 - A predecessor revoked for keyCompromise is never renewed with its own key (`key_compromised`);
   with a new key the result carries the warning `predecessor_key_compromised`.
+- Only a certificate whose signature verifies with the key of its issuer is renewed or re-keyed
+  (`signature_not_verified`, BTD-344). One that cannot be checked (signature that is no valid
+  encoding, algorithm this build has disabled or cannot compute) stays listed under the issuer it
+  names but is never renewed. With a signature OID that OpenSSL does not know at all it gets no
+  issuer (`unknown_issuer`). The same holds for the renewal dialog.
+- The profiles and policies assigned to a CA are the issuer's: every CA certificate with its name
+  and key has all of them, so a renewed or imported generation keeps them; where generations
+  differ, all assignments count (every policy applies). Unassigning removes them from all. A
+  re-key of a CA copies them to the new CA (`profile.assign`, `policy.assign`). The uniqueness
+  rule of scope `issuer` counts the certificates of all generations, too. A new key is a new
+  issuer: the rule does not count what the old key signed. A profile assigned to any generation
+  is allowed on all of them; `unassign` takes it from all. A re-key leaves a profile without a
+  signature for the new key type behind (warning `profile_not_inherited`, a failed
+  `profile.assign` in the audit log); policies are always copied.
+- The issuer of a renewal is the newest CA certificate with the issuer's name and key that is
+  valid now, also when the certificate names an older or a deleted generation. A certificate
+  that names itself and verifies with its own key is renewed as self-signed.
+- An authority key identifier with issuer and serial names the certificate that signs now, for a
+  self-signed certificate the new one. The digest is the default of the signing key or `--hash`
+  (dialog: the digest box); the digest of the old certificate is not taken over.
 - The issuer checks, the profile and the policies of `sign` apply: a predecessor issued under a
   stored profile is renewed under that profile version again (OPC UA chain rules included).
 - The predecessor stays; revoking it is `bxc-pki revoke`. The audit entry is `certificate.renew`
