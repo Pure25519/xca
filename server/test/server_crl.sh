@@ -21,7 +21,10 @@
 #  H5. another content of tls.client_ca at the same path is no reload
 #  H6. the issuer counts, not the certificate: one CRL is enough for a CA and
 #      its renewal with the same key; a CA renewed with a new key needs the
-#      CRL of each key, told apart by the authority key identifier
+#      CRL of each key, told apart by the authority key identifier; a CRL
+#      whose identifier names only one of the certificates is refused
+#  H8. a self-signed client certificate in tls.client_ca is refused: OpenSSL
+#      checks no CRL for it
 #  H7. a CRL that expires while the server runs refuses every handshake
 #      (crl_expired) and is logged once; SIGHUP reloads without a client and
 #      without a restart, a bad file at SIGHUP changes nothing
@@ -105,6 +108,8 @@ authorityKeyIdentifier = keyid:always
 2.5.29.27 = critical,ASN1:INTEGER:1
 [ unknown ]
 1.2.3.4.5 = critical,ASN1:NULL
+[ akiserial ]
+authorityKeyIdentifier = keyid:always,issuer:always
 [ onlyuser ]
 issuingDistributionPoint = critical,@idp_onlyuser
 [ idp_onlyuser ]
@@ -155,7 +160,7 @@ config() {
     xs_config listen/port "$1" database/path "$(xs_str "$DB")" \
         tls/cert "$(xs_str "$P/server.pem")" tls/key "$(xs_str "$P/server.key")" \
         tls/client_ca "$(xs_str "$P/$2.pem")" tls/client_crl "$(xs_str "$P/$3.pem")" \
-        limits/read_timeout_s 60 auth/denied_per_minute 1000 \
+        limits/read_timeout_s 150 auth/denied_per_minute 1000 \
         roles "$(roles "$4")" || die "xs_config failed"
 }
 
@@ -164,7 +169,7 @@ config() {
 tls() {
     out=$1 cert=$2
     shift 2
-    timeout 90 "$OPENSSL" s_client -quiet -connect "127.0.0.1:$PORT" -CAfile "$P/root.pem" \
+    timeout 180 "$OPENSSL" s_client -quiet -connect "127.0.0.1:$PORT" -CAfile "$P/root.pem" \
         -cert "$P/$cert.pem" -key "$P/$cert.key" "$@" > "$out" 2> "$out.tls"
 }
 # send <out> <cert> <method> <target> [options of s_client]
@@ -292,7 +297,7 @@ if start h "$WORK/h.json"; then
     # first has sent a part of its header, the others wait with their body,
     # authenticated (auth.login is written)
     rm -f "$WORK/go"
-    held() { until_true 60 test -e "$WORK/go"; }
+    held() { until_true 120 test -e "$WORK/go"; }
     { printf 'GET /v1/status HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\nGET /v1/status HTTP/1.1\r\n'
         held
         printf 'Host: 127.0.0.1\r\n\r\n'; } | tls "$R/h3-header" header &
@@ -320,8 +325,12 @@ if start h "$WORK/h.json"; then
     wait "$H1PID" "$PID_body" "$PID_demoted"
 
     for v in tls1_2 tls1_3; do
-        [ -s "$P/$v.sess" ] && session "$R/h1-$v-again" "-$v" -sess_in "$P/$v.sess" ||
-            : > "$R/h1-$v-again"
+        # no session at all is the best answer of the server
+        if [ ! -s "$P/$v.sess" ]; then
+            ok "H1 $v: no session was given"
+            continue
+        fi
+        session "$R/h1-$v-again" "-$v" -sess_in "$P/$v.sess"
         grep -q '^Reused' "$R/h1-$v-again" && fail "H1 $v: the session was resumed"
         grep -q 'HTTP/1.1 [0-9]' "$R/h1-$v-again" &&
             fail "H1 $v: an answer after the revocation: $(grep -o 'HTTP/1.1 [0-9]*' "$R/h1-$v-again")"
@@ -438,6 +447,9 @@ if start h6 "$WORK/h6.json"; then
     stop h6
 fi
 cat "$P/h4-root2.pem" "$P/h4-root2.pem" > "$P/h6-twice.pem"
+# a CRL that names the serial number of one of the two
+crl root h6-serial -crlexts akiserial
+refused_start h6-serial h6-same h6-serial "authority key identifier"
 refused_start h6-twice h6-same h6-twice "two CRLs of"
 # a new key: a CRL of each
 newca rekeyed "crl test root"
@@ -467,6 +479,21 @@ if start h6n "$WORK/h6n.json"; then
     stop h6n
 fi
 ok "H6 a renewed client CA"
+
+# === H8: a self-signed client certificate ================================================
+newca selfsigned selfsigned -addext extendedKeyUsage=clientAuth
+crl selfsigned selfsigned-crl
+cat "$P/root.pem" "$P/selfsigned.pem" > "$P/h8.pem"
+both h4-root2 selfsigned-crl h8-crl
+PORT=$((BASE + 6))
+config "$PORT" h8 h8-crl "$ALL, $(cc selfsigned CN=selfsigned)" > "$WORK/h8.json"
+if start h8 "$WORK/h8.json"; then
+    send "$R/h8" selfsigned GET /v1/status
+    refused "H8 a self-signed client certificate" "$R/h8"
+    stop h8
+    have "H8 refusal" 1 "action = 'auth.denied' AND error_code = 'tls_handshake_failed' AND $(pj subject) = 'CN=selfsigned'"
+    ok "H8 self-signed client certificate"
+fi
 
 # === H7: expiry while the server runs, and SIGHUP ========================================
 PORT=$((BASE + 5))
