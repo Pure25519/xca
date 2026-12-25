@@ -221,8 +221,7 @@ int serve(const Config &config, const OperationTable &operations)
 	Readiness readiness(worker, config.limits.jobTimeoutS);
 	std::unique_ptr<httplib::Server> health;
 	if (config.health.enabled) {
-		health.reset(new httplib::Server());
-		installHealth(*health, readiness, worker, config.limits);
+		health = healthServer(readiness, worker, config.limits);
 		if (!health->bind_to_port(config.health.address.toStdString(),
 					config.health.port))
 			return fail("listen_failed", QObject::tr("Cannot "
@@ -251,8 +250,8 @@ int serve(const Config &config, const OperationTable &operations)
 		return openSession(config, httpLibrary());
 	});
 	if (opened.state != JobResult::done) {
-		stopHealth();
 		worker.shutdown([]() { return closeSession(); });
+		stopHealth();
 		return fail(opened.code, opened.detail);
 	}
 
@@ -325,7 +324,6 @@ int serve(const Config &config, const OperationTable &operations)
 	bool ok = srv.listen_after_bind();
 	listening = false;
 	watcher.join();
-	stopHealth();
 	setRefusalHook(nullptr);
 	std::signal(SIGTERM, SIG_DFL);
 	std::signal(SIGINT, SIG_DFL);
@@ -335,6 +333,9 @@ int serve(const Config &config, const OperationTable &operations)
 	audit.flush();
 
 	JobResult closed = worker.shutdown([]() { return closeSession(); });
+	/* the entries above may wait for the database: until they are written
+	 * the process is alive for its probes, and not ready */
+	stopHealth();
 	lock.reset();
 	if (closed.state != JobResult::done)
 		return fail(closed.code, closed.detail);

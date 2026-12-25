@@ -122,7 +122,11 @@ QMap<QString, qint64> bootstrapCas()
 
 QList<qint64> caItems(const QStringList &ids)
 {
-	QMap<QString, qint64> cas = bootstrapCas();
+	return caItems(ids, bootstrapCas());
+}
+
+QList<qint64> caItems(const QStringList &ids, const QMap<QString, qint64> &cas)
+{
 	QList<qint64> items;
 	for (const QString &id : ids) {
 		pki_x509 *ca = dynamic_cast<pki_x509 *>(
@@ -250,13 +254,43 @@ QJsonObject statusJob(const QString &actor, const CaScope &scope)
  * DB worker only */
 static bool auditWritten = true;
 
+/* A shorter wait for the lock of another process than the connection has;
+ * PostgreSQL waits for no such lock */
+class ShortBusyTimeout
+{
+	static void set(int ms)
+	{
+		if (QSqlDatabase::database().driverName() != "QSQLITE")
+			return;
+		XSqlQuery q;
+		if (!q.exec(QString("PRAGMA busy_timeout = %1").arg(ms)))
+			qWarning() << "PRAGMA busy_timeout:"
+				<< q.lastError().text();
+	}
+
+  public:
+	explicit ShortBusyTimeout(int ms)
+	{
+		set(ms);
+	}
+	~ShortBusyTimeout()
+	{
+		set(DbTransaction::busyTimeoutMs);
+	}
+	ShortBusyTimeout(const ShortBusyTimeout &) = delete;
+	ShortBusyTimeout &operator=(const ShortBusyTimeout &) = delete;
+};
+
 QJsonObject readyJob()
 {
 	if (!Database.isOpen())
 		throw serviceError("no_database",
 			QObject::tr("No database is open"));
+	/* the probe has given up after two seconds; the requests behind it
+	 * need the worker. Declared first: restored after the transaction */
+	ShortBusyTimeout shortWait(1000);
 	/* the write lock an audit entry needs; waits at most the busy
-	 * timeout of the connection while another process holds it. A
+	 * timeout while another process holds it. A
 	 * read-only database gets no lock and no error here, read_only tells */
 	Transaction;
 	TransThrow();
@@ -291,7 +325,10 @@ QJsonObject appendEntry(const QString &actor, const QString &action,
 		AuditEntry e = AuditLog::append(ctx, action, objectType,
 				objectId, AuditParams::fromMap(params), result,
 				errorCode);
-		auditWritten = true;
+		/* inside the transaction of a caller the entry is written
+		 * with its COMMIT, or lost with it */
+		DbTransaction::onRollback([]() { auditWritten = false; });
+		DbTransaction::afterCommit([]() { auditWritten = true; });
 		return QJsonObject{ { "seq", e.seq } };
 	} catch (...) {
 		auditWritten = false;

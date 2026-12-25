@@ -8,11 +8,13 @@
 #include <algorithm>
 #include <ctime>
 #include <limits>
-#include <set>
+#include <optional>
 
 #include <QCryptographicHash>
 #include <QDateTime>
+#include <QHash>
 #include <QMap>
+#include <QSet>
 #include <QStringList>
 
 #include "lib/database_model.h"
@@ -38,13 +40,6 @@ QString label(const QString &value)
 	QString v = value;
 	v.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n");
 	return "\"" + v + "\"";
-}
-
-/* SHA-256 of a certificate, lowercase hex */
-QString fingerprint(const QByteArray &der)
-{
-	return QString::fromLatin1(QCryptographicHash::hash(der,
-				QCryptographicHash::Sha256).toHex());
 }
 
 /* The HELP and TYPE lines of a family */
@@ -115,6 +110,34 @@ void Metrics::refreshAudit()
 	auditAt = now;
 }
 
+const Metrics::Certificate &Metrics::certificate(const pki_x509 *c)
+{
+	Certificate &e = certificates[c->getSqlItemId().toLongLong()];
+	if (e.object == c)
+		return e;
+	e = Certificate();
+	e.object = c;
+	e.ca = c->isCA();
+	a1time notAfter = c->getNotAfter();
+	/* isUndefined() is also true for a time that cannot be read */
+	if (!notAfter.isValid())
+		e.expiry = Certificate::unreadable;
+	else if (notAfter.isUndefined())
+		e.expiry = Certificate::never;
+	else
+		e.notAfter = notAfter.toSecsSinceEpoch();
+	return e;
+}
+
+QString Metrics::fingerprint(const pki_x509 *c)
+{
+	Certificate &e = certificates[c->getSqlItemId().toLongLong()];
+	if (e.fingerprint.isEmpty())
+		e.fingerprint = QString::fromLatin1(QCryptographicHash::hash(
+			c->i2d(), QCryptographicHash::Sha256).toHex());
+	return e.fingerprint;
+}
+
 QString Metrics::databaseText()
 {
 	if (!Database.isOpen())
@@ -167,9 +190,10 @@ QString Metrics::databaseText()
 
 	/* the remaining lifetime; a CA is named by its bootstrap id, which
 	 * all its certificates share (caItems()), else by its item id */
-	QMap<qint64, QString> bootstrapIds;
-	for (const QString &id : bootstrapCas().keys())
-		for (qint64 item : caItems({ id }))
+	QHash<qint64, QString> bootstrapIds;
+	const QMap<QString, qint64> bootstrap = bootstrapCas();
+	for (const QString &id : bootstrap.keys())
+		for (qint64 item : caItems({ id }, bootstrap))
 			if (!bootstrapIds.contains(item))
 				bootstrapIds[item] = id;
 	auto caId = [&bootstrapIds](const pki_x509 *ca) {
@@ -178,39 +202,64 @@ QString Metrics::databaseText()
 		qint64 item = ca->getSqlItemId().toLongLong();
 		return bootstrapIds.value(item, QString("item-%1").arg(item));
 	};
-	QDateTime now = QDateTime::currentDateTimeUtc();
+	/* the values per issuing CA, and where those of an issuer are: its id
+	 * is looked up once, not for each of its certificates */
+	class Issuer
+	{
+	  public:
+		qint64 count{}, unreadable{}, within7{}, within30{};
+		std::optional<qint64> minimum{};
+	};
+	std::map<QString, Issuer> issuers;
+	QHash<const pki_x509 *, std::map<QString, Issuer>::iterator> issuerOf;
+	const qint64 now = QDateTime::currentSecsSinceEpoch();
 	QList<pki_x509 *> certs = Store.getAll<pki_x509>();
 	bool limited = qint64(certs.size()) > limits.certificatesMax;
 	QStringList caLines, certLines;
-	std::map<QString, qint64> count, within7, within30;
-	std::map<QString, qint64> minimum;
-	for (pki_x509 *c : certs) {
-		QString issuer = caId(c->getSigner());
-		count[issuer]++;
-		/* no expiry (RFC 5280: 99991231235959Z): no lifetime */
-		if (c->getNotAfter().isUndefined())
+	for (const pki_x509 *c : certs) {
+		const pki_x509 *signer = c->getSigner();
+		auto known = issuerOf.constFind(signer);
+		if (known == issuerOf.constEnd())
+			known = issuerOf.insert(signer,
+				issuers.try_emplace(caId(signer)).first);
+		const QString &issuerId = known.value()->first;
+		Issuer &issuer = known.value()->second;
+		issuer.count++;
+		const Certificate &cert = certificate(c);
+		if (cert.expiry == Certificate::unreadable)
+			issuer.unreadable++;
+		if (cert.expiry != Certificate::at)
 			continue;
-		qint64 left = now.secsTo(c->getNotAfter());
-		QString fp = fingerprint(c->i2d());
+		qint64 left = cert.notAfter - now;
 		/* what still has to be renewed: neither expired nor revoked */
 		if (left >= 0 && !c->isRevoked()) {
 			if (left <= 7 * 86400)
-				within7[issuer]++;
+				issuer.within7++;
 			if (left <= 30 * 86400)
-				within30[issuer]++;
-			if (!minimum.count(issuer) || left < minimum[issuer])
-				minimum[issuer] = left;
+				issuer.within30++;
+			if (!issuer.minimum || left < *issuer.minimum)
+				issuer.minimum = left;
 		}
-		if (c->isCA())
+		if (cert.ca)
 			caLines << QString("xca_ca_certificate_expiry_seconds{"
 				"ca_id=%1,fingerprint=%2} %3").arg(label(caId(c)),
-				label(fp)).arg(left);
+				label(fingerprint(c))).arg(left);
 		if (!limited)
 			certLines << QString("xca_certificate_expiry_seconds{"
 				"ca_id=%1,serial=%2,fingerprint=%3} %4")
-				.arg(label(issuer),
-				label(c->getSerial().toHex()), label(fp))
-				.arg(left);
+				.arg(label(issuerId),
+				label(c->getSerial().toHex()),
+				label(fingerprint(c))).arg(left);
+	}
+	/* every one of certs has its entry: more are of deleted ones */
+	if (certificates.size() > certs.size()) {
+		QSet<qint64> present;
+		for (const pki_x509 *c : certs)
+			present << c->getSqlItemId().toLongLong();
+		certificates.removeIf([&present](
+				QHash<qint64, Certificate>::iterator it) {
+			return !present.contains(it.key());
+		});
 	}
 	family(out, "xca_ca_certificate_expiry_seconds", "gauge",
 		"Seconds until the CA certificate expires (negative: expired).");
@@ -226,24 +275,32 @@ QString Metrics::databaseText()
 	out << QString("xca_metrics_certificates_limited %1").arg(limited ? 1 : 0);
 	family(out, "xca_certificates", "gauge",
 		"Certificates by issuing CA.");
-	for (const auto &e : count)
+	for (const auto &e : issuers)
 		out << QString("xca_certificates{ca_id=%1} %2")
-			.arg(label(e.first)).arg(e.second);
+			.arg(label(e.first)).arg(e.second.count);
+	family(out, "xca_certificates_unreadable_expiry", "gauge",
+		"Certificates whose notAfter cannot be read, by issuing CA: they "
+		"are in no other value of the lifetime.");
+	for (const auto &e : issuers)
+		out << QString("xca_certificates_unreadable_expiry{ca_id=%1} %2")
+			.arg(label(e.first)).arg(e.second.unreadable);
 	family(out, "xca_certificates_expiring", "gauge",
 		"Certificates that expire within 7 or 30 days and are not revoked, "
 		"by issuing CA.");
-	for (const auto &e : count) {
+	for (const auto &e : issuers) {
 		out << QString("xca_certificates_expiring{ca_id=%1,within=\"7d\"} %2")
-			.arg(label(e.first)).arg(within7[e.first]);
+			.arg(label(e.first)).arg(e.second.within7);
 		out << QString("xca_certificates_expiring{ca_id=%1,within=\"30d\"} %2")
-			.arg(label(e.first)).arg(within30[e.first]);
+			.arg(label(e.first)).arg(e.second.within30);
 	}
 	family(out, "xca_certificate_min_expiry_seconds", "gauge",
 		"The shortest remaining lifetime of the certificates of a CA that "
 		"are neither expired nor revoked.");
-	for (const auto &e : minimum)
-		out << QString("xca_certificate_min_expiry_seconds{ca_id=%1} %2")
-			.arg(label(e.first)).arg(e.second);
+	for (const auto &e : issuers)
+		if (e.second.minimum)
+			out << QString("xca_certificate_min_expiry_seconds{"
+				"ca_id=%1} %2").arg(label(e.first))
+				.arg(*e.second.minimum);
 
 	/* the last audit checkpoint (BTD-148) */
 	XSqlQuery q;
@@ -257,7 +314,7 @@ QString Metrics::databaseText()
 			family(out, "xca_audit_checkpoint_age_seconds", "gauge",
 				"Seconds since the last audit checkpoint entry.");
 			out << QString("xca_audit_checkpoint_age_seconds %1")
-				.arg(at.secsTo(now));
+				.arg(now - at.toSecsSinceEpoch());
 		}
 	}
 	return out.join('\n') + '\n';

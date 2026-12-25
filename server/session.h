@@ -42,6 +42,8 @@ class CaScope
  * certificate of it counts, also a renewed one the row does not name. A CA
  * whose certificate of the row was deleted has none. */
 QList<qint64> caItems(const QStringList &ids);
+/* The same with cas, the bootstrapCas() the caller has already */
+QList<qint64> caItems(const QStringList &ids, const QMap<QString, qint64> &cas);
 /* GET /v1/status: database, schema versions, object counts, the CA scope
  * and whether it ran on the DB worker; actor is the caller. For a scope of
  * some CAs (BTD-311) the counts are those of their CA certificates, the
@@ -71,7 +73,7 @@ QMap<QString, qint64> bootstrapCas();
  * needs and answers {read_only}. If the last audit entry of the server
  * (appendEntry) was lost, it also commits a write that leaves nothing
  * behind. Throws when the database is not open, cannot be written, or
- * another process holds its lock past the busy timeout */
+ * another process holds its lock for more than a second */
 QJsonObject readyJob();
 /* server.stop, then the database is closed, also when the entry fails;
  * throws its error then. Nothing without an open database. */

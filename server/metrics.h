@@ -8,7 +8,9 @@
  *   (cached for metrics.audit_cache_s; after the first full count only
  *   the entries after the last counted seq are read, the log is
  *   append-only), the remaining lifetime of the certificates and the age
- *   of the last audit checkpoint;
+ *   of the last audit checkpoint. A certificate does not change: what is
+ *   parsed, encoded or hashed of it is kept, so a scrape only goes over
+ *   the list and asks for the issuer and the revocation;
  * - processText() runs on the request thread: request latency per
  *   operation, the time to the nextUpdate of the client CRLs, the DB queue
  *   length and how the worker calls ended.
@@ -24,9 +26,12 @@
 #include <tuple>
 #include <vector>
 
+#include <QHash>
 #include <QString>
 
 #include "config.h"
+
+class pki_x509;
 
 namespace xcaserver {
 
@@ -56,7 +61,26 @@ class Metrics
 	bool auditCounted{};
 	std::chrono::steady_clock::time_point auditAt{};
 
+	/* what does not change of a certificate, by item id; on the DB worker
+	 * only */
+	class Certificate
+	{
+	  public:
+		enum Expiry { at, never, unreadable };
+		/* another object with this item id is another certificate */
+		const pki_x509 *object{};
+		enum Expiry expiry{ at };
+		qint64 notAfter{};
+		bool ca{};
+		/* empty until it is printed */
+		QString fingerprint{};
+	};
+	QHash<qint64, Certificate> certificates{};
+
 	void refreshAudit();
+	const Certificate &certificate(const pki_x509 *c);
+	/* SHA-256 of c, lowercase hex */
+	QString fingerprint(const pki_x509 *c);
 
   public:
 	static const std::vector<double> latencyBuckets;

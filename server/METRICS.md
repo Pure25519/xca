@@ -7,9 +7,10 @@ The probes run on the health listener, which is optional and set in `xca-server.
 - it uses plain HTTP and needs no client certificate;
 - its address is a loopback address unless `allow_remote` is `true`;
 - its port must differ from the port of the TLS listener, and no other process may listen on it;
-- it has four threads and room for 16 waiting connections, and closes further ones. A read or write takes at most two seconds, or `limits.read_timeout_s` and `limits.write_timeout_s` if they are shorter.
+- a connection has two seconds (or `limits.read_timeout_s` if that is shorter) to send its whole header, however the bytes are spread. Until then it holds no thread. At most 16 connections wait like this; a new one takes the place of the oldest, so a peer that fills the places does not shut out the probes. The limit does not depend on the address, because behind a proxy all probes come from one;
+- four threads answer whole requests, and 16 more may wait for them; further ones are closed. A write takes at most two seconds, or `limits.write_timeout_s` if that is shorter.
 
-It answers from before the database is opened until the last request of a stop is done.
+It answers from before the database is opened until `server.stop` is written and the database is closed. While a stop waits for the lock of another process, `/health` is `200` and `/ready` is `503`.
 
 | Request | Answer |
 |---|---|
@@ -22,9 +23,11 @@ It answers from before the database is opened until the last request of a stop i
 - the database is open, the TLS listener is bound and the server is not stopping;
 - a job on the database worker takes and gives back the write lock that an audit entry needs, within `min(limits.job_timeout_s, 2)` seconds;
 - the database is not read-only;
-- if the last audit entry of the server failed in the database, that job could also commit a write (which leaves nothing behind).
+- if the last audit entry of the server was lost in the database, also because the transaction around it failed, that job could also commit a write (which leaves nothing behind).
 
-While another process holds the database lock, or the worker is busy, the answer is not ready. Only one readiness job waits at a time. `/ready` writes no audit entry.
+While another process holds the database lock, or the worker is busy, the answer is not ready. The job waits for that lock for one second, so it does not keep the worker from the requests.
+
+Only one readiness job waits at a time. Requests that arrive meanwhile get its answer. At most three wait, so that a thread is left for `/health`; a further one gets `503` at once. `/ready` writes no audit entry.
 
 ## Metrics
 
@@ -50,6 +53,7 @@ Labels hold ids, serials and fingerprints, never a subject or a name.
 | `xca_certificate_expiry_seconds` | gauge | `ca_id` (issuer), `serial`, `fingerprint` | the same for every certificate, only up to `metrics.certificates_max` certificates |
 | `xca_metrics_certificates_limited` | gauge | | `1` when the per-certificate values are left out |
 | `xca_certificates` | gauge | `ca_id` (issuer) | certificates per issuing CA |
+| `xca_certificates_unreadable_expiry` | gauge | `ca_id` (issuer) | certificates whose `notAfter` cannot be read; they have no value in the lifetime metrics |
 | `xca_certificates_expiring` | gauge | `ca_id`, `within` (`7d`, `30d`) | certificates that expire within 7 or 30 days, without the revoked ones |
 | `xca_certificate_min_expiry_seconds` | gauge | `ca_id` | the shortest remaining lifetime per issuing CA, without expired and revoked certificates; absent if there is no other |
 | `xca_client_crl_expiry_seconds` | gauge | `fingerprint` (of the client CA; if `tls.client_ca` has several certificates of one CA, with the same name and key, only one of them) | seconds until the `nextUpdate` of the CRL in use for a client CA; negative: its clients are refused until a new CRL is loaded |
@@ -70,6 +74,10 @@ The counters are read from the audit log. The log is append-only, so the counter
 
 The latency, queue and job values belong to the process and start at zero.
 A request that waits for the share of its client (`server/connections.h`) is not in the queue length, and its 503 after `job_timeout_s` is in no metric.
+
+### The cost of a scrape
+
+`GET /v1/metrics` runs on the database worker. What does not change of a certificate (`notAfter`, the fingerprint, whether it is a CA) is read once and kept until the certificate is deleted. A fingerprint is only made for a value that prints it: above `metrics.certificates_max` those of the CA certificates. The first scrape after the start is therefore slower than the following ones.
 
 ### Configuration
 
