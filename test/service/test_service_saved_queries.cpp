@@ -10,9 +10,16 @@
 #include <QJsonDocument>
 #include <QSqlQuery>
 
+#include <openssl/obj_mac.h>
+
 #include "lib/audit.h"
+#include "lib/db_key.h"
+#include "lib/db_x509.h"
 #include "lib/exception.h"
 #include "lib/inventory_filter.h"
+#include "lib/issuance.h"
+#include "lib/pki_evp.h"
+#include "lib/pki_x509.h"
 #include "lib/saved_queries.h"
 
 #include "ServiceTestCase.h"
@@ -52,6 +59,9 @@ class test_service_saved_queries : public ServiceTestCase
 	void refusals();
 	void duplicateAndUnknown();
 	void changedRowIsInvalidFilter();
+	void unreadableRowIsListedAroundAndDeletable();
+	void unusualSubjectReadsBack();
+	void caSurvivesItsGeneration();
 };
 
 void test_service_saved_queries::saveListGetDelete()
@@ -105,6 +115,7 @@ void test_service_saved_queries::refusals_data()
 	QTest::newRow("leading dash") << "-a";
 	QTest::newRow("too long") << QString(65, 'a');
 	QTest::newRow("slash") << "a/b";
+	QTest::newRow("line feed at the end") << "expiring\n";
 }
 
 void test_service_saved_queries::refusals()
@@ -145,6 +156,81 @@ void test_service_saved_queries::changedRowIsInvalidFilter()
 		"WHERE name = 'edited'"));
 	QCOMPARE(code([&]() { SavedQueries::get("edited"); }),
 		 QString("invalid_filter"));
+}
+
+/* DATA-9, M3: a row this build cannot read, e.g. with a field of a newer
+ * one, hides no other query and can be deleted */
+void test_service_saved_queries::unreadableRowIsListedAroundAndDeletable()
+{
+	SavedQueries::save(ctx, "a-good", filter("keys", "{}"));
+	SavedQueries::save(ctx, "b-newer", filter("keys", "{}"));
+	SavedQueries::save(ctx, "c-good", filter("crls", "{}"));
+	QSqlQuery q(QSqlDatabase::database());
+	QVERIFY(q.exec("UPDATE saved_queries SET filter = '{\"colour\": 1}' "
+		"WHERE name = 'b-newer'"));
+	QStringList names;
+	QCOMPARE(code([&]() {
+		for (const SavedQueries::Query &s : SavedQueries::list())
+			names << s.name;
+	}), QString("<ok>"));
+	QCOMPARE(names, QStringList() << "a-good" << "c-good");
+	QCOMPARE(code([&]() { SavedQueries::remove(ctx, "b-newer"); }),
+		 QString("<ok>"));
+	QCOMPARE(rows(), 2);
+	QCOMPARE(AuditLog::entries().last().params.value("collection").toString(),
+		 QString("keys"));
+}
+
+/* DATA-8: what was saved reads back */
+void test_service_saved_queries::unusualSubjectReadsBack()
+{
+	SavedQueries::save(ctx, "private", filter("certificates",
+		"{\"subject\": \"1.2.3.4=foo,CN=x\"}"));
+	QCOMPARE(code([&]() { SavedQueries::get("private"); }), QString("<ok>"));
+}
+
+/* DATA-5: --ca is the issuer, so the query outlives the generation it was
+ * saved with; without any generation it is an error, not an empty list */
+void test_service_saved_queries::caSurvivesItsGeneration()
+{
+	db_x509 *certs = Database.model<db_x509>();
+	IssuanceSpec spec;
+	spec.name = "Query CA";
+	spec.subject.addEntryByNid(NID_commonName, "Query CA");
+	spec.key = Database.model<db_key>()->newKey(keyjob("EC:prime256v1"),
+			"Query CA key");
+	spec.notBefore = a1time(QDateTime::currentDateTimeUtc().addDays(-2));
+	spec.notAfter = a1time(QDateTime::currentDateTimeUtc().addDays(900));
+	spec.hashAlgo = digest(NID_sha256);
+	spec.extensions.basicCA = ExtensionSpec::bc_ca;
+	spec.extensions.keyUsage << "keyCertSign" << "cRLSign";
+	pki_x509 *old = certs->newCert(ctx, spec);
+	QVERIFY(old);
+	InventoryFilter f = InventoryFilter::fromJson("certificates", {
+		{ "ca", old->getSqlItemId().toLongLong() } });
+	SavedQueries::save(ctx, "of-ca", f);
+	SavedQueries::save(ctx, "other", filter("keys", "{}"));
+
+	RenewalSpec r;
+	r.predecessor = old;
+	r.notBefore = a1time(QDateTime::currentDateTimeUtc().addDays(-1));
+	r.validity = IsoDuration::parse("P20Y");
+	r.hashAlgo = digest(NID_sha256);
+	pki_x509 *renewed = certs->renew(ctx, { r }).value(0);
+	QVERIFY(renewed);
+	qint64 newId = renewed->getSqlItemId().toLongLong();
+	certs->deleteItems(ctx, { old });
+	QCOMPARE(SavedQueries::get("of-ca").filter.toJson()["ca"].toInteger(),
+		 newId);
+	QCOMPARE(SavedQueries::get("of-ca").filter.page(0, 10, QString(),
+		QDateTime::currentSecsSinceEpoch()), QList<qint64>{ newId });
+
+	certs->deleteItems(ctx, { renewed });
+	QCOMPARE(code([&]() { SavedQueries::get("of-ca"); }),
+		 QString("unknown_reference"));
+	QCOMPARE(SavedQueries::list().size(), 1);
+	QCOMPARE(code([&]() { SavedQueries::remove(ctx, "of-ca"); }),
+		 QString("<ok>"));
 }
 
 XCA_SERVICE_TEST_MAIN(test_service_saved_queries)

@@ -60,6 +60,11 @@ class test_service_cert_index : public ServiceTestCase
 	void sanRowsPerEntry();
 	void deletedCertificateLosesItsRows();
 	void rsaKeyTypeAndSize();
+	void timesOutsideTheUsualRange();
+	void timeColumnsHold64Bits();
+	void subjectLoweredByQt();
+	void schemaStepRepeats();
+	void backfillSkipsARowThatFails();
 	void backfillInBatches();
 	void openBackfillsMissingRows();
 	void auditCheckOpenWritesNoRows();
@@ -271,6 +276,112 @@ void test_service_cert_index::rsaKeyTypeAndSize()
 	QCOMPARE(rows(QString("SELECT key_type, key_bits FROM cert_index WHERE "
 			"item = %1").arg(ca->getSqlItemId().toLongLong())),
 			QStringList() << "RSA|2048");
+}
+
+/* 99991231235959Z (RFC 5280: no well-defined expiry) is the last second of
+ * 9999, not the epoch 0 a1time keeps it as; a time that cannot be read is
+ * NULL and matches no time (review of xca#220, DATA-1) */
+void test_service_cert_index::timesOutsideTheUsualRange()
+{
+	IssuanceSpec spec;
+	spec.name = "No Expiry";
+	spec.subject.addEntryByNid(NID_commonName, "No Expiry");
+	spec.key = newKey("No Expiry key", "EC:prime256v1");
+	spec.notBefore = a1time(QDateTime::currentDateTimeUtc().addDays(-1));
+	spec.notAfter.setUndefined();
+	spec.hashAlgo = digest(NID_sha256);
+	spec.extensions.basicCA = ExtensionSpec::bc_ca;
+	pki_x509 *c = issue(spec);
+	QVERIFY(c);
+	qint64 item = c->getSqlItemId().toLongLong();
+	QCOMPARE(value(QString("SELECT not_after FROM cert_index WHERE item = %1")
+			.arg(item)).toLongLong(), Q_INT64_C(253402300799));
+
+	/* the same certificate with a notAfter that is no time */
+	X509 *x = X509_dup(c->getCert());
+	ASN1_TIME *bad = ASN1_STRING_type_new(V_ASN1_UTCTIME);
+	ASN1_STRING_set1_string(bad, "991399");
+	X509_set1_notAfter(x, bad);
+	ASN1_STRING_free(bad);
+	unsigned char *der = nullptr;
+	int len = i2d_X509(x, &der);
+	X509_free(x);
+	QVERIFY(len > 0);
+	QByteArray b64 = QByteArray(reinterpret_cast<char *>(der), len).toBase64();
+	OPENSSL_free(der);
+	exec(QString("UPDATE certs SET cert = '%1' WHERE item = %2")
+		.arg(QString::fromLatin1(b64)).arg(item));
+	exec("DELETE FROM cert_index");
+	QCOMPARE(CertIndex::backfill(), 1);
+	QCOMPARE(value("SELECT not_after IS NULL FROM cert_index").toInt(), 1);
+	QCOMPARE(value("SELECT not_before IS NULL FROM cert_index").toInt(), 0);
+}
+
+/* INTEGER has 32 bits on PostgreSQL and MariaDB: the end of 2038-01-19
+ * (DATA-2) */
+void test_service_cert_index::timeColumnsHold64Bits()
+{
+	QCOMPARE(rows("SELECT name, type FROM pragma_table_info('cert_index') "
+			"WHERE name LIKE 'not%'"), QStringList()
+		<< "not_after|BIGINT" << "not_before|BIGINT");
+}
+
+/* lower() of SQLite knows ASCII only (DATA-4) */
+void test_service_cert_index::subjectLoweredByQt()
+{
+	pki_x509 *ca = rootCa(QString::fromUtf8("M\xc3\x9cLLER Root"));
+	QVERIFY(ca);
+	QCOMPARE(rows("SELECT subject_lower FROM cert_index"), QStringList()
+		<< QString::fromUtf8("cn=m\xc3\xbcller root,o=bxc security"));
+}
+
+/* MariaDB commits DDL at once: a step that stopped half way runs again
+ * over its tables and indexes (DATA-6) */
+void test_service_cert_index::schemaStepRepeats()
+{
+	QVERIFY(rootCa("Repeat Root"));
+	exec("UPDATE settings SET value='5' WHERE key_='bxc_schema'");
+	exec("DROP INDEX i_cert_san_value");
+	Database.close();
+	QString error;
+	try {
+		openDatabase();
+	} catch (errorEx &e) {
+		error = e.getString();
+	}
+	QCOMPARE(error, QString());
+	QCOMPARE(value("SELECT value FROM settings WHERE key_='bxc_schema'")
+			.toString(), QString("6"));
+	QCOMPARE(value("SELECT count(*) FROM sqlite_master WHERE type='index' "
+			"AND name='i_cert_san_value'").toInt(), 1);
+	QCOMPARE(CertIndex::missing(), 0);
+}
+
+/* One row the database refuses does not cost the other certificates
+ * their rows (DATA-2) */
+void test_service_cert_index::backfillSkipsARowThatFails()
+{
+	pki_x509 *ca = rootCa("Skip Root");
+	QList<pki_x509 *> leafs;
+	for (int i = 0; i < 6; i++)
+		leafs << leaf(QString("s%1.example").arg(i), ca,
+				QString("DNS:s%1.example").arg(i));
+	QVERIFY(!leafs.contains(nullptr));
+	exec("DELETE FROM cert_index");
+	exec("DELETE FROM cert_san");
+	qint64 bad = leafs[1]->getSqlItemId().toLongLong();
+	exec(QString("CREATE TRIGGER refuse BEFORE INSERT ON cert_san "
+		"WHEN NEW.item = %1 BEGIN SELECT RAISE(ABORT, 'refused'); END")
+		.arg(bad));
+	QCOMPARE(CertIndex::backfill(3), 6);
+	QCOMPARE(CertIndex::missing(), 1);
+	QCOMPARE(value("SELECT count(*) FROM cert_san").toInt(), 5);
+	/* nothing half written */
+	QCOMPARE(value(QString("SELECT count(*) FROM cert_index WHERE item = %1")
+			.arg(bad)).toInt(), 0);
+	exec("DROP TRIGGER refuse");
+	QCOMPARE(CertIndex::backfill(3), 1);
+	QCOMPARE(CertIndex::missing(), 0);
 }
 
 void test_service_cert_index::backfillInBatches()

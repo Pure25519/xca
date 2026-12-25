@@ -12,7 +12,10 @@
 #include <QJsonDocument>
 #include <QSqlQuery>
 
+#include <openssl/ec.h>
 #include <openssl/obj_mac.h>
+#include <openssl/pem.h>
+#include <openssl/x509v3.h>
 
 #include "lib/audit.h"
 #include "lib/db_crl.h"
@@ -38,6 +41,7 @@ class test_service_inventory_filter : public ServiceTestCase
 	pki_x509 *caA{}, *caB{}, *valid{}, *expired{}, *revoked{}, *future{},
 		*rsaLeaf{}, *edLeaf{};
 	pki_key *unusedKey{};
+	static constexpr int noExpiry = 0x7fffffff;
 
 	static db_x509 *certs()
 	{
@@ -48,7 +52,16 @@ class test_service_inventory_filter : public ServiceTestCase
 		return Database.model<db_key>()->newKey(keyjob(job), name);
 	}
 	pki_x509 *cert(const QString &cn, pki_x509 *ca, const QString &job,
-			int fromDays, int toDays, const QString &san = QString());
+			int fromDays, int toDays, const QString &san = QString(),
+			const x509name *subject = nullptr);
+	/* a certificate and a CRL of another PKI: names and times this build
+	 * would not issue. nextUpdate nullptr: none */
+	pki_x509 *foreignCert(const x509name &subject,
+			const QList<QPair<int, QByteArray>> &sans = {});
+	pki_crl *foreignCrl(const char *nextUpdate);
+	static QString canonical(const char *filter, const char *field);
+	static x509name name(const QList<QPair<QString, QString>> &entries,
+			int type = V_ASN1_UTF8STRING);
 	pki_x509 *renew(pki_x509 *old);
 	static qint64 id(pki_base *p)
 	{
@@ -82,19 +95,40 @@ class test_service_inventory_filter : public ServiceTestCase
 	void subjectAndSanAreNormalized();
 	void caMeansEveryGeneration();
 	void revokedUnderAnotherGeneration();
+	void noExpiryIsNotExpired();
+	void unreadableTimeHasNoTimeStatus();
+	void crlWithoutNextUpdateIsNeverDue();
+	void subjectContainsUmlautInAnyCase();
+	void likeEscapeCharacterIsLiteral();
+	void certificatesWithoutARow();
+	void keyTypeInAnyCase();
+	void keyWithoutAStoredType();
+	void timesAreCanonical();
+	void fractionsOfASecond();
+	void subjectOfUnknownAttribute();
+	void subjectOutsideTheIssuanceRules();
+	void sanOutsideTheIssuanceRules();
+	void limitBelowOne();
 };
 
 pki_x509 *test_service_inventory_filter::cert(const QString &cn, pki_x509 *ca,
-		const QString &job, int fromDays, int toDays, const QString &san)
+		const QString &job, int fromDays, int toDays, const QString &san,
+		const x509name *subject)
 {
 	IssuanceSpec spec;
 	spec.name = cn;
 	spec.subject.addEntryByNid(NID_organizationName, "BxC Security");
 	spec.subject.addEntryByNid(NID_commonName, cn);
+	if (subject)
+		spec.subject = *subject;
 	spec.key = newKey(cn + " key", job);
 	spec.signer = ca;
 	spec.notBefore = a1time(QDateTime::currentDateTimeUtc().addDays(fromDays));
-	spec.notAfter = a1time(QDateTime::currentDateTimeUtc().addDays(toDays));
+	if (toDays == noExpiry)
+		spec.notAfter.setUndefined();
+	else
+		spec.notAfter = a1time(QDateTime::currentDateTimeUtc()
+			.addDays(toDays));
 	spec.hashAlgo = digest(NID_sha256);
 	ExtensionSpec &e = spec.extensions;
 	if (ca) {
@@ -211,7 +245,17 @@ void test_service_inventory_filter::rejectsWhatDoesNotFit_data()
 	QTest::newRow("empty key type") << "keys" << "{\"key_type\": [\"\"]}";
 	QTest::newRow("subject no RFC 4514") << "certificates"
 		<< "{\"subject\": \"CN\"}";
-	QTest::newRow("san of no kind") << "certificates" << "{\"san\": \"a b\"}";
+	QTest::newRow("empty san") << "certificates" << "{\"san\": \"\"}";
+	QTest::newRow("key type of an option") << "certificates"
+		<< "{\"key_type\": [\"rsa-2048\"]}";
+	QTest::newRow("key type unknown") << "keys"
+		<< "{\"key_type\": [\"RSA\", \"ROT13\"]}";
+	QTest::newRow("subject_contains too long") << "certificates"
+		<< QString("{\"subject_contains\": \"%1\"}").arg(QString(4097, 'a'));
+	QTest::newRow("profile too long") << "certificates"
+		<< QString("{\"profile\": \"%1\"}").arg(QString(4097, 'a'));
+	QTest::newRow("time before year 1") << "certificates"
+		<< "{\"expires_before\": \"0000-01-01T00:00:00+01:00\"}";
 }
 
 void test_service_inventory_filter::rejectsWhatDoesNotFit()
@@ -473,6 +517,305 @@ void test_service_inventory_filter::revokedUnderAnotherGeneration()
 		 ids({ revoked }));
 	QCOMPARE(ids("certificates", "{\"status\": [\"valid\"]}"),
 		 ids({ caA, renewed, caB, valid, rsaLeaf, edLeaf }));
+}
+
+/* --- review of xca#220 -------------------------------------------------- */
+
+QString test_service_inventory_filter::canonical(const char *filter,
+		const char *field)
+{
+	try {
+		return InventoryFilter::fromJson("certificates", json(filter))
+			.toJson()[field].toString();
+	} catch (serviceError &e) {
+		return "<" + e.code + ">";
+	}
+}
+
+/* DATA-1: notAfter 99991231235959Z means no expiry */
+void test_service_inventory_filter::noExpiryIsNotExpired()
+{
+	pki_x509 *c = cert("No Expiry", nullptr, "EC:prime256v1", -1, noExpiry);
+	QVERIFY(c);
+	QVERIFY(ids("certificates", "{\"status\": [\"valid\"]}")
+		.contains(id(c)));
+	QCOMPARE(ids("certificates", "{\"status\": [\"expired\"]}"),
+		 ids({ expired }));
+	QCOMPARE(ids("certificates",
+		"{\"expires_after\": \"2200-01-01T00:00:00Z\"}"), ids({ c }));
+	QCOMPARE(ids("certificates",
+		"{\"expires_before\": \"1980-01-01T00:00:00Z\"}"),
+		QList<qint64>());
+}
+
+/* A time that cannot be read is NULL in the index: only revoked is known */
+void test_service_inventory_filter::unreadableTimeHasNoTimeStatus()
+{
+	QSqlQuery q(QSqlDatabase::database());
+	QVERIFY(q.exec(QString("UPDATE cert_index SET not_after = NULL WHERE "
+		"item IN (%1, %2)").arg(id(valid)).arg(id(revoked))));
+	QCOMPARE(ids("certificates", "{\"status\": [\"valid\", \"expired\", "
+		"\"not_yet_valid\"]}"), ids({ caA, caB, expired, future, rsaLeaf,
+		edLeaf }));
+	QCOMPARE(ids("certificates", "{\"status\": [\"revoked\"]}"),
+		 ids({ revoked }));
+	QVERIFY(!ids("certificates",
+		"{\"expires_before\": \"9999-12-31T00:00:00Z\"}")
+		.contains(id(valid)));
+}
+
+pki_x509 *test_service_inventory_filter::foreignCert(const x509name &subject,
+		const QList<QPair<int, QByteArray>> &sans)
+{
+	EVP_PKEY *key = EVP_EC_gen("P-256");
+	X509 *x = X509_new();
+	X509_set_version(x, X509_VERSION_3);
+	ASN1_INTEGER *serial = ASN1_INTEGER_new();
+	ASN1_INTEGER_set(serial, 4711);
+	X509_set_serialNumber(x, serial);
+	ASN1_INTEGER_free(serial);
+	X509_set_subject_name(x, subject.get0());
+	X509_set_issuer_name(x, subject.get0());
+	ASN1_TIME *t = ASN1_TIME_new();
+	ASN1_TIME_set_string_X509(t, "20260101000000Z");
+	X509_set1_notBefore(x, t);
+	ASN1_TIME_set_string_X509(t, "20360101000000Z");
+	X509_set1_notAfter(x, t);
+	ASN1_TIME_free(t);
+	X509_set_pubkey(x, key);
+	if (!sans.isEmpty()) {
+		GENERAL_NAMES *names = GENERAL_NAMES_new();
+		for (const auto &san : sans) {
+			GENERAL_NAME *n = GENERAL_NAME_new();
+			ASN1_IA5STRING *v = ASN1_IA5STRING_new();
+			ASN1_STRING_set1_string(v, san.second.constData());
+			GENERAL_NAME_set0_value(n, san.first, v);
+			sk_GENERAL_NAME_push(names, n);
+		}
+		X509_add1_ext_i2d(x, NID_subject_alt_name, names, 0, 0);
+		GENERAL_NAMES_free(names);
+	}
+	X509_sign(x, key, EVP_sha256());
+	BIO *bio = BIO_new(BIO_s_mem());
+	PEM_write_bio_X509(bio, x);
+	pki_x509 *cert = new pki_x509("foreign");
+	cert->fromPEM_BIO(bio, "foreign");
+	BIO_free(bio);
+	X509_free(x);
+	EVP_PKEY_free(key);
+	return dynamic_cast<pki_x509 *>(certs()->insert(cert));
+}
+
+pki_crl *test_service_inventory_filter::foreignCrl(const char *nextUpdate)
+{
+	EVP_PKEY *key = EVP_EC_gen("P-256");
+	X509_CRL *c = X509_CRL_new();
+	X509_CRL_set_version(c, X509_CRL_VERSION_2);
+	X509_CRL_set_issuer_name(c, X509_get_subject_name(caB->getCert()));
+	ASN1_TIME *t = ASN1_TIME_new();
+	ASN1_TIME_set_string_X509(t, "20261101000000Z");
+	X509_CRL_set1_lastUpdate(c, t);
+	if (nextUpdate) {
+		ASN1_TIME_set_string_X509(t, nextUpdate);
+		X509_CRL_set1_nextUpdate(c, t);
+	}
+	X509_CRL_sign(c, key, EVP_sha256());
+	BIO *bio = BIO_new(BIO_s_mem());
+	PEM_write_bio_X509_CRL(bio, c);
+	QString name = QString("foreign %1").arg(nextUpdate ? nextUpdate : "none");
+	pki_crl *crl = new pki_crl(name);
+	crl->fromPEM_BIO(bio, name);
+	BIO_free(bio);
+	ASN1_TIME_free(t);
+	X509_CRL_free(c);
+	EVP_PKEY_free(key);
+	return dynamic_cast<pki_crl *>(Database.model<db_crl>()->insert(crl));
+}
+
+/* L1: no nextUpdate, or the last second of 9999, is never due */
+void test_service_inventory_filter::crlWithoutNextUpdateIsNeverDue()
+{
+	pki_crl *none = foreignCrl(nullptr);
+	pki_crl *never = foreignCrl("99991231235959Z");
+	pki_crl *due = foreignCrl("20261108000000Z");
+	QVERIFY(none && never && due);
+	QCOMPARE(ids("crls", "{\"next_update_before\": "
+		"\"2000-01-01T00:00:00Z\"}"), QList<qint64>());
+	QCOMPARE(ids("crls", "{\"next_update_before\": "
+		"\"2200-01-01T00:00:00Z\"}"), ids({ due }));
+}
+
+/* DATA-4: the search text and the column are lowered by the same function */
+void test_service_inventory_filter::subjectContainsUmlautInAnyCase()
+{
+	x509name n = name({ { "O", QString::fromUtf8("M\xc3\x9cLLER GmbH") },
+			{ "CN", "plc1" } });
+	pki_x509 *c = cert("plc1", caA, "EC:prime256v1", -1, 90, QString(), &n);
+	QVERIFY(c);
+	for (const char *text : { "M\xc3\x9cLLER", "m\xc3\xbcller",
+				"M\xc3\xbcLLer gmbh" })
+		QCOMPARE(ids("certificates", QByteArray("{\"subject_contains\": "
+			"\"" + QByteArray(text) + "\"}").constData()), ids({ c }));
+}
+
+/* DATA-7: whatever escapes the wildcards is no wildcard itself */
+void test_service_inventory_filter::likeEscapeCharacterIsLiteral()
+{
+	x509name n = name({ { "CN", "wow! 100%_a\\b" } });
+	pki_x509 *c = cert("literal", caA, "EC:prime256v1", -1, 90, QString(), &n);
+	QVERIFY(c);
+	for (const char *text : { "!", "wow! 1", "0%_a", "\\\\" })
+		QCOMPARE(ids("certificates", QByteArray("{\"subject_contains\": "
+			"\"" + QByteArray(text) + "\"}").constData()), ids({ c }));
+}
+
+/* DATA-3: without its row a certificate still matches what the other
+ * tables know */
+void test_service_inventory_filter::certificatesWithoutARow()
+{
+	QSqlQuery q(QSqlDatabase::database());
+	QVERIFY(q.exec(QString("DELETE FROM cert_index WHERE item IN (%1, %2)")
+		.arg(id(revoked)).arg(id(valid))));
+	QCOMPARE(ids("certificates", "{\"status\": [\"revoked\"]}"),
+		 ids({ revoked }));
+	QCOMPARE(ids("certificates", "{\"profile\": \"tls-server\"}"),
+		 ids({ valid }));
+	QCOMPARE(ids("certificates", QString("{\"ca\": %1}").arg(id(caA))
+		.toUtf8().constData()),
+		 ids({ caA, valid, expired, revoked, future }));
+}
+
+/* M8: any case of a known type, stored as the index has it */
+void test_service_inventory_filter::keyTypeInAnyCase()
+{
+	InventoryFilter f = InventoryFilter::fromJson("certificates",
+		json("{\"key_type\": [\"rsa\", \"Ed25519\", \"RSA\", "
+			"\"ml-dsa-65\", \"rsa-pss\"]}"));
+	QCOMPARE(f.toJson()["key_type"].toArray(), QJsonArray({ "ED25519",
+		"ML-DSA-65", "RSA", "RSA-PSS" }));
+	QCOMPARE(ids("certificates", "{\"key_type\": [\"ed25519\"]}"),
+		 ids({ edLeaf }));
+}
+
+/* DATA-12, L6: public_keys.type is empty for a type XCA did not know when
+ * it stored the key; the key itself has it */
+void test_service_inventory_filter::keyWithoutAStoredType()
+{
+	QSqlQuery q(QSqlDatabase::database());
+	QVERIFY(q.exec(QString("UPDATE public_keys SET type = '' WHERE item = %1")
+		.arg(id(unusedKey))));
+	QCOMPARE(ids("keys", "{\"key_type\": [\"RSA\"]}").size(), 3);
+	QCOMPARE(ids("keys", "{\"key_type\": [\"RSA\"], \"used\": false}"),
+		 ids({ unusedKey }));
+	QVERIFY(!ids("keys", "{\"key_type\": [\"EC\"]}")
+		.contains(id(unusedKey)));
+}
+
+/* L5: one spelling of a time, the one the JSON schema allows */
+void test_service_inventory_filter::timesAreCanonical()
+{
+	QCOMPARE(canonical("{\"expires_before\": \"2027-01-01t00:00:00z\"}",
+		"expires_before"), QString("2027-01-01T00:00:00Z"));
+	QCOMPARE(canonical("{\"expires_before\": \"2027-01-01T01:30:00+01:30\"}",
+		"expires_before"), QString("2027-01-01T00:00:00Z"));
+	QCOMPARE(canonical("{\"expires_after\": \"9999-12-31T23:59:59.5Z\"}",
+		"expires_after"), QString("9999-12-31T23:59:59Z"));
+}
+
+/* DATA-11: validity has whole seconds, so a fraction rounds up: before T
+ * and at or after T stay exact */
+void test_service_inventory_filter::fractionsOfASecond()
+{
+	QCOMPARE(canonical("{\"expires_before\": \"2027-01-01T00:00:00.5Z\"}",
+		"expires_before"), QString("2027-01-01T00:00:01Z"));
+	QCOMPARE(canonical("{\"expires_before\": "
+		"\"2027-01-01T00:00:00.0000001Z\"}", "expires_before"),
+		QString("2027-01-01T00:00:01Z"));
+	QCOMPARE(canonical("{\"expires_before\": \"2027-01-01T00:00:00.000Z\"}",
+		"expires_before"), QString("2027-01-01T00:00:00Z"));
+	QString end = valid->getNotAfter().toUTC().toString(Qt::ISODate);
+	end.replace("Z", ".5Z");
+	QVERIFY(ids("certificates", QString("{\"expires_before\": \"%1\"}")
+		.arg(end).toUtf8().constData()).contains(id(valid)));
+	QVERIFY(!ids("certificates", QString("{\"expires_after\": \"%1\"}")
+		.arg(end).toUtf8().constData()).contains(id(valid)));
+}
+
+x509name test_service_inventory_filter::name(
+		const QList<QPair<QString, QString>> &entries, int type)
+{
+	X509_NAME *n = X509_NAME_new();
+	for (const auto &e : entries) {
+		QByteArray v = e.second.toUtf8();
+		ASN1_OBJECT *o = OBJ_txt2obj(e.first.toLatin1().constData(), 0);
+		X509_NAME_add_entry_by_OBJ(n, o, type,
+			reinterpret_cast<const unsigned char *>(v.constData()),
+			v.size(), -1, 0);
+		ASN1_OBJECT_free(o);
+	}
+	x509name r(n);
+	X509_NAME_free(n);
+	return r;
+}
+
+/* DATA-8, M4: an attribute OpenSSL has no name for; the string type of the
+ * certificate does not matter, and the canonical text reads back */
+void test_service_inventory_filter::subjectOfUnknownAttribute()
+{
+	x509name printable = name({ { "CN", "private" }, { "1.2.3.4", "foo" } },
+			V_ASN1_PRINTABLESTRING);
+	pki_x509 *c = cert("private", caA, "EC:prime256v1", -1, 90, QString(),
+			&printable);
+	QVERIFY(c);
+	QString text = canonical("{\"subject\": \"1.2.3.4=foo,CN=private\"}",
+			"subject");
+	QCOMPARE(text, QString("1.2.3.4=foo,CN=private"));
+	QCOMPARE(canonical(QString("{\"subject\": \"%1\"}").arg(text).toUtf8()
+		.constData(), "subject"), text);
+	QCOMPARE(ids("certificates",
+		"{\"subject\": \"1.2.3.4=foo,CN=private\"}"), ids({ c }));
+	/* as show prints it */
+	QCOMPARE(ids("certificates", QString("{\"subject\": \"%1\"}")
+		.arg(c->getSubject().rfc4514()).toUtf8().constData()),
+		ids({ c }));
+}
+
+/* DATA-10: a certificate from elsewhere need not follow the rules for new
+ * names */
+void test_service_inventory_filter::subjectOutsideTheIssuanceRules()
+{
+	x509name n = name({ { "C", "DEU" }, { "serialNumber", "AB_1" },
+			{ "CN", "foreign" } });
+	pki_x509 *c = foreignCert(n);
+	QVERIFY(c);
+	QCOMPARE(ids("certificates", QString("{\"subject\": \"%1\"}")
+		.arg(c->getSubject().rfc4514()).toUtf8().constData()),
+		ids({ c }));
+	QCOMPARE(canonical("{\"subject\": \"OU=,CN=x\"}", "subject"),
+		QString("OU=,CN=x"));
+}
+
+/* L8: so do its alternative names */
+void test_service_inventory_filter::sanOutsideTheIssuanceRules()
+{
+	pki_x509 *c = foreignCert(name({ { "CN", "odd" } }), {
+		{ GEN_DNS, "Plc_10.lab" },
+		{ GEN_URI, "urn:PLC 10:Vendor:UaServer" } });
+	QVERIFY(c);
+	for (const char *san : { "Plc_10.lab", "plc_10.LAB",
+				"urn:PLC 10:Vendor:UaServer" })
+		QCOMPARE(ids("certificates", QByteArray("{\"san\": \"" +
+			QByteArray(san) + "\"}").constData()), ids({ c }));
+	/* a URI compares with case */
+	QCOMPARE(ids("certificates",
+		"{\"san\": \"urn:plc 10:vendor:uaserver\"}"), QList<qint64>());
+}
+
+/* L3: asked for nothing */
+void test_service_inventory_filter::limitBelowOne()
+{
+	QCOMPARE(ids("certificates", "{}", QString(), 0, 0), QList<qint64>());
+	QCOMPARE(ids("certificates", "{}", QString(), 0, -1), QList<qint64>());
 }
 
 XCA_SERVICE_TEST_MAIN(test_service_inventory_filter)

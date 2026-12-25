@@ -186,6 +186,21 @@ void test_service_inventory_budget::budget()
 				"filter '%1' took %2 ms over %3 certificates")
 				.arg(f.first).arg(ms).arg(n)));
 	}
+	/* the whole list: page by page as REST reads it, each page a new
+	 * query, and at once as the command line does (review of xca#220, L2) */
+	InventoryFilter valid = InventoryFilter::fromJson("certificates",
+		QJsonDocument::fromJson("{\"status\": [\"valid\"]}").object());
+	t.restart();
+	QList<qint64> paged, part;
+	do {
+		part = valid.page(paged.isEmpty() ? 0 : paged.last(), 100,
+				QString(), now);
+		paged << part;
+	} while (part.size() == 100);
+	qint64 pagedMs = t.restart();
+	QCOMPARE(valid.page(0, 0x7fffffff, QString(), now), paged);
+	record(QString("budget list n=%1 found=%2 paged_ms=%3 at_once_ms=%4")
+		.arg(n).arg(paged.size()).arg(pagedMs).arg(t.elapsed()));
 	/* the filters select what the spread says */
 	QCOMPARE(InventoryFilter::fromJson("certificates", QJsonDocument::fromJson(
 		"{\"status\": [\"revoked\"]}").object()).page(0, 1000000,

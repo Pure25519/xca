@@ -130,3 +130,32 @@ bxc("time without zone" 2 list --db "${DB}" ${PW} --type certificate
 expect_error("time without zone" invalid_filter)
 bxc("unknown ca" 1 list --db "${DB}" ${PW} --type certificate --ca "No Such CA")
 expect_error("unknown ca" unknown_reference)
+bxc("key type as --key spells it" 2 list --db "${DB}" ${PW} --type certificate
+    --key-type rsa-2048)
+expect_error("key type as --key spells it" invalid_filter)
+expect_ids("key type in any case" "${rootB};${b1}" --type certificate
+    --key-type rsa)
+
+# --- certificates without filter columns -----------------------------------------
+# an older build or upstream XCA stored a1: a command that writes nothing
+# says that a filtered list may lack certificates (review of xca#220, DATA-3)
+bxc("complete" 0 list --db "${DB}" --type certificate --status valid)
+if(err MATCHES "filter_index_incomplete")
+  fail("a warning without a missing row: ${err}")
+endif()
+sql("a1 without a row" "DELETE FROM cert_index WHERE item=${a1}")
+bxc("incomplete" 0 list --db "${DB}" --type certificate --status valid)
+if(NOT err MATCHES "warning filter_index_incomplete: 1 ")
+  fail("no warning filter_index_incomplete: ${err}")
+endif()
+bxc("incomplete, keys" 0 list --db "${DB}" --type key --key-type RSA)
+if(err MATCHES "filter_index_incomplete")
+  fail("the warning on a list of keys: ${err}")
+endif()
+bxc("incomplete, no filter" 0 list --db "${DB}" --type certificate)
+if(err MATCHES "filter_index_incomplete")
+  fail("the warning without a filter: ${err}")
+endif()
+# with the password the open writes the row
+expect_ids("completed" "${rootA};${rootB};${a1};${b1}"
+    --type certificate --status valid)
