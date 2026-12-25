@@ -54,7 +54,9 @@ checkpoint if the current key signed it; otherwise, e.g. after a rotation by a v
 it checks the whole log with the rules of `--audit-verify`. So damage before the last checkpoint
 does not stop the next checkpoints. A rotation always checks the whole log first and is refused with
 the damaged entry named: the old key is gone after it, and with old damage nothing would be signed
-any more. Entries that do not chain, a checkpoint or announcement that is not valid, and answers
+any more. A key of a damaged log can therefore be replaced only after a backup of the database was
+restored. An entry that another process writes during this check makes the rotation fail with
+`database_error` and changes nothing; repeat it while nobody writes. Entries that do not chain, a checkpoint or announcement that is not valid, and answers
 of the database that contradict each other are refused with `audit_chain_broken`. In the last case
 the message names the way out: rebuild the indexes (SQLite: `REINDEX`) and run `--audit-verify`; if
 that does not help, restore a backup. A refusal skips only the checkpoint, the entries are written.
@@ -83,13 +85,14 @@ on request, after it was checked:
 xca --no-gui --database pki.xdb --password file:db.pass --audit-adopt --audit-verify
 ```
 
-In a log that has its key, the entries a process wrote itself do not count towards the limit: a bulk writer (`AuditBatch`, e.g. a CRL imported with many revocations), a
-checkpoint that failed with a database error, or entries written before the password was there. The
-process keeps the hashes of its own entries; since each covers everything before it, one that is
-still in its place proves that nothing before it changed. The checkpoint then carries their number
-as `own_entries`. The entries of others, before, between and after them, still have to be within the
-limit, e.g. those of `xca --no-gui` calls without the password beside an open GUI; more of them, or a
-process that wrote none itself, need `--audit-adopt`.
+In a log that has its key, the entries a process wrote itself do not count towards the limit: a bulk
+writer (`AuditBatch`, e.g. a CRL imported with many revocations), a checkpoint that failed with a
+database error, or entries written before the password was there. The process keeps the hashes of its
+own entries; since each covers everything before it, one that is still in its place proves that nothing
+before it changed. The checkpoint then carries their number as `own_entries`. The entries of others,
+before, between and after them, still have to be within the limit of interval + 1 (the last checkpoint
+is one of them if another process wrote it), e.g. those of `xca --no-gui` calls without the password
+beside an open GUI. More of them, or a process that wrote none itself, need `--audit-adopt`.
 
 An `audit.key_create` and the checkpoint after it are written together. One without the other proves
 a deletion, however short the log is. And only the key the chain leads to signs: if the current key

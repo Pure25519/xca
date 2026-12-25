@@ -190,6 +190,7 @@ class test_service_checkpoint : public ServiceTestCase
 	void entriesOfOthersBetween();
 	void rotationOfDamagedLog_data();
 	void rotationOfDamagedLog();
+	void rotationLateAndBesideAWriter();
 	void adoptionBeforeRotation();
 	void orphanAnnouncement_data();
 	void orphanAnnouncement();
@@ -2578,15 +2579,15 @@ void test_service_checkpoint::entriesOfOthersBetween_data()
 {
 	QTest::addColumn<int>("others");
 	QTest::addColumn<bool>("rotated");
-	QTest::newRow("within the limit") << 5 << false;
-	QTest::newRow("within the limit, after a rotation") << 5 << true;
-	QTest::newRow("one more than the limit") << 6 << false;
+	QTest::newRow("at the limit") << 6 << false;
+	QTest::newRow("at the limit, after a rotation") << 6 << true;
+	QTest::newRow("one more than the limit") << 7 << false;
 }
 
 /* A process with the password beside calls without it (BTD-351): each own
  * entry at its place counts, not only those after the last foreign one, and
- * the entries of the others have to stay within the limit. The signed
- * checkpoint before them counts as one of the interval + 1. */
+ * the entries of the others have to stay within the limit, interval + 1.
+ * The checkpoint before them is an own entry, too. */
 void test_service_checkpoint::entriesOfOthersBetween()
 {
 	QFETCH(int, others);
@@ -2604,7 +2605,7 @@ void test_service_checkpoint::entriesOfOthersBetween()
 		forgeEntry("key.generate", "1", QVariantMap());
 	}
 	KeyContext::session()->password = dbPassword;
-	bool late = others > 5;
+	bool late = others > 6;
 	QCOMPARE(errorCode([&]() { AuditLog::checkpoint(ctx); }),
 		QString(late ? "audit_checkpoint_missing" : ""));
 	QCOMPARE(byAction(AuditLog::actionCheckpoint).size(),
@@ -2651,6 +2652,36 @@ void test_service_checkpoint::rotationOfDamagedLog()
 	QCOMPARE(AuditKey::current(), key);
 	QCOMPARE(sqlValue("SELECT COUNT(*) FROM audit_keys").toInt(), 1);
 	QCOMPARE(errorCode([&]() { AuditLog::checkpoint(ctx); }), QString());
+}
+
+/* A rotation signs a late tail of its own process like any checkpoint. If
+ * another process writes while the log is checked, it fails as a whole and
+ * the next one works (BTD-351). */
+void test_service_checkpoint::rotationLateAndBesideAWriter()
+{
+	Settings["audit_checkpoint_interval"] = 5;
+	appendSample(5);
+	QString key = AuditKey::current();
+	KeyContext::session()->password.cleanse();
+	appendSample(20);
+	KeyContext::session()->password = dbPassword;
+	TestSeams::duringAuditSign = []() {
+		TestSeams::duringAuditSign = nullptr;
+		forgeEntry("key.generate", "1", QVariantMap());
+	};
+	QString code = errorCode([&]() { AuditLog::rotateKey(ctx); });
+	TestSeams::duringAuditSign = nullptr;
+	QCOMPARE(code, QString("database_error"));
+	QCOMPARE(AuditKey::current(), key);
+	QCOMPARE(sqlValue("SELECT COUNT(*) FROM audit_keys").toInt(), 1);
+
+	AuditEntry rot = AuditLog::rotateKey(ctx);
+	QVERIFY(rot.params.value("own_entries").toInt() > 20);
+	QVERIFY(AuditKey::current() != key);
+	AuditVerifyResult r = AuditLog::verify();
+	QVERIFY2(r.ok(), r.toJson().constData());
+	QVERIFY2(r.gaps.isEmpty(), r.toJson().constData());
+	QCOMPARE(r.checkpoints, qint64(3));
 }
 
 /* Two gaps, then a rotation: the numbers add up */
