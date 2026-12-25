@@ -47,10 +47,11 @@ bool JsonReport::active()
  * a1time keeps it as "undefined") is the last second of 9999 */
 QJsonValue JsonReport::timestamp(const a1time &t)
 {
-	if (t.isUndefined())
-		return QString("9999-12-31T23:59:59Z");
+	/* first: an unreadable date is undefined too */
 	if (!t.isValid())
 		return QJsonValue();
+	if (t.isUndefined())
+		return QString("9999-12-31T23:59:59Z");
 	return AuditLog::rfc3339(t);
 }
 
@@ -385,12 +386,14 @@ QJsonObject JsonReport::crl(const pki_crl *crl)
 	const ASN1_TIME *next = X509_CRL_get0_nextUpdate(c);
 	o["next_update"] = next ? timestamp(a1time(next)) : QJsonValue();
 	/* exact: an integer up to 2^53-1, which every JSON parser keeps,
-	 * the decimal string beyond (BTD-182) */
-	if (crl->getCrlNumber(&number)) {
+	 * the decimal string beyond (BTD-182); null for one that RFC 5280
+	 * does not allow, its conversion can take minutes */
+	if (crl->getCrlNumber(&number) && number.octets() <= 20) {
 		bool ok;
-		qint64 n = number.toDec().toLongLong(&ok);
+		QString dec = number.toDec();
+		qint64 n = dec.toLongLong(&ok);
 		o["crl_number"] = ok && n <= (Q_INT64_C(1) << 53) - 1 ?
-			QJsonValue(n) : QJsonValue(number.toDec());
+			QJsonValue(n) : QJsonValue(dec);
 	} else {
 		o["crl_number"] = QJsonValue();
 	}
@@ -581,16 +584,35 @@ static QJsonArray indexEntries(const QList<pki_x509 *> &certs,
 	return a;
 }
 
+/* The certificates whose item ids sql selects; an error is thrown, never a
+ * short list (BTD-156) */
+static QList<pki_x509 *> certificates(const QString &sql,
+		const QList<QVariant> &values = QList<QVariant>())
+{
+	QList<pki_x509 *> certs;
+	XSqlQuery q;
+	SQL_PREPARE(q, sql);
+	for (int i = 0; i < values.size(); i++)
+		q.bindValue(i, values[i]);
+	execOrThrow(q);
+	while (nextOrThrow(q)) {
+		pki_x509 *cert = Store.lookupPki<pki_x509>(q.value(0));
+		if (cert)
+			certs << cert;
+	}
+	return certs;
+}
+
 QJsonObject JsonReport::index(const QSet<qint64> *only)
 {
-	return list("index", indexEntries(Store.sqlSELECTpki<pki_x509>(
+	return list("index", indexEntries(certificates(
 				"SELECT item FROM certs"), only));
 }
 
 QJsonObject JsonReport::hierarchy(const QSet<qint64> *only)
 {
 	QJsonArray a;
-	QList<pki_x509 *> issuers = Store.sqlSELECTpki<pki_x509>(
+	QList<pki_x509 *> issuers = certificates(
 		"SELECT DISTINCT issuer FROM certs WHERE issuer != item");
 	for (pki_x509 *ca : issuers) {
 		QJsonObject node, issuer;
@@ -598,9 +620,9 @@ QJsonObject JsonReport::hierarchy(const QSet<qint64> *only)
 		issuer["name"] = ca->getIntName();
 		node["issuer"] = !only || only->contains(
 			ca->getSqlItemId().toLongLong()) ? issuer : QJsonValue();
-		node["entries"] = indexEntries(Store.sqlSELECTpki<pki_x509>(
+		node["entries"] = indexEntries(certificates(
 			"SELECT item FROM certs WHERE issuer=?",
-			QList<QVariant>() << QVariant(ca->getSqlItemId())), only);
+			{ ca->getSqlItemId() }), only);
 		/* a CA none of whose certificates is listed is left out */
 		if (only && node["entries"].toArray().isEmpty())
 			continue;

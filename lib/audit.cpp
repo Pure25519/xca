@@ -1526,12 +1526,9 @@ AuditVerifyResult AuditLog::verify(const AuditVerifyPins &pins)
 
 	/* The end of the log, its keys and the revocations of one moment: a
 	 * revocation between two reads was reported as unaudited (BTD-346).
-	 * On SQLite the transaction makes them one; PostgreSQL reads each
-	 * statement afresh (READ COMMITTED), there they are read again until
-	 * the log did not grow meanwhile. The entries up to last never
-	 * change, so they are read afterwards, in parts and without the
-	 * transaction, which would keep other processes from committing
-	 * (BTD-156). */
+	 * The entries up to last never change, so they are read afterwards,
+	 * in parts and without the transaction, which would keep other
+	 * processes from committing (BTD-156). */
 	qint64 last = 0;
 	QStringList keys;
 	/* caId, serial, date, invaldate, crlNo, reasonBit */
@@ -1540,38 +1537,29 @@ AuditVerifyResult AuditLog::verify(const AuditVerifyPins &pins)
 		ReadTransaction;
 		TransThrow();
 		XSqlQuery q;
-		auto end = [&q]() {
-			SQL_PREPARE(q, "SELECT MAX(seq) FROM audit_log");
-			q.exec();
-			throwOnError(q);
-			return q.next() ? q.value(0).toLongLong() : 0;
-		};
-		for (qint64 now = end(); ; ) {
-			last = now;
-			keys.clear();
-			revocations.clear();
+		SQL_PREPARE(q, "SELECT MAX(seq) FROM audit_log");
+		q.exec();
+		throwOnError(q);
+		last = q.next() ? q.value(0).toLongLong() : 0;
 #ifdef BXC_PKI_TEST_SEAMS
-			if (TestSeams::duringAuditVerify)
-				TestSeams::duringAuditVerify();
+		if (TestSeams::duringAuditVerify)
+			TestSeams::duringAuditVerify();
 #endif
-			SQL_PREPARE(q, "SELECT key_id FROM audit_keys");
-			q.exec();
-			throwOnError(q);
-			while (q.next())
-				keys << q.value(0).toString();
-			SQL_PREPARE(q, "SELECT caId, serial, date, invaldate, "
-				"crlNo, reasonBit FROM revocations");
-			q.exec();
-			throwOnError(q);
-			while (q.next())
-				revocations << QList<QVariant> { q.value(0),
-					q.value(1), q.value(2), q.value(3),
-					q.value(4), q.value(5) };
-			now = end();
-			/* less: entries are gone, found as missing below */
-			if (now <= last)
-				break;
-		}
+		SQL_PREPARE(q, "SELECT key_id FROM audit_keys");
+		q.exec();
+		throwOnError(q);
+		while (q.next())
+			keys << q.value(0).toString();
+		throwOnError(q);
+		SQL_PREPARE(q, "SELECT caId, serial, date, invaldate, "
+			"crlNo, reasonBit FROM revocations");
+		q.exec();
+		throwOnError(q);
+		while (q.next())
+			revocations << QList<QVariant> { q.value(0),
+				q.value(1), q.value(2), q.value(3),
+				q.value(4), q.value(5) };
+		throwOnError(q);
 		q.finish();
 		TransCommitThrow();
 	}

@@ -37,6 +37,8 @@ class a1int
 	const ASN1_INTEGER *get0() const;
 	QByteArray i2d();
 	int derSize() const;
+	/* the length of the magnitude, without a conversion */
+	int octets() const;
 
 	a1int &operator ++ (void);
 	a1int operator ++ (int);

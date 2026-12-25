@@ -93,9 +93,12 @@ class x509rev
 		}
 		x509rev(QSqlRecord rec, int offset = 0);
 		void executeQuery(XSqlQuery &q);
+		/* Whether this is a revocation. Its date does not count: an
+		 * unreadable one, also undefined, does not make the
+		 * certificate valid again (BTD-156) */
 		bool isValid() const
 		{
-			return serial != a1int(0L) && !date.isUndefined();
+			return serial != a1int(0L);
 		}
 		x509rev &set(const X509_REVOKED *r)
 		{

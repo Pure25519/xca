@@ -47,7 +47,7 @@ namespace TestSeams
 	extern std::function<void()> duringMigration;
 	/* AuditLog::verify() (BTD-346): called after the end of the log
 	 * is read, before the audit keys and the revocations, inside the
-	 * read transaction, each time these are read */
+	 * read transaction */
 	extern std::function<void()> duringAuditVerify;
 	/* AuditLog::verify() (BTD-346): called after that transaction,
 	 * before the entries are read and computed */

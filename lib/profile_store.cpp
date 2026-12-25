@@ -274,6 +274,7 @@ QList<ProfileStore::Document> ProfileStore::list(const QString &kind)
 	throwOnError(q);
 	while (q.next())
 		docs << read(q, kind);
+	throwOnError(q);
 	return docs;
 }
 

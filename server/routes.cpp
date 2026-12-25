@@ -523,9 +523,11 @@ bool readOperation(Context &ctx, Authorized &authorized, const Operation &op,
 	} else if (o == "exportAudit") {
 		/* in parts, X-Next-After names the after of the next one; the
 		 * audit.export entry says what was sent, so a Range header is
-		 * not used */
+		 * not used. A part writes entries itself (audit.export, and
+		 * auth.login of a new connection): one of one or two entries
+		 * would never reach the end */
 		qint64 limit, after;
-		if (!queryInt(req, res, "limit", 1, 10000, 1000, &limit) ||
+		if (!queryInt(req, res, "limit", 10, 10000, 1000, &limit) ||
 		    !queryInt(req, res, "after", 0, maxJsonInteger, 0, &after))
 			return true;
 		const_cast<httplib::Request &>(req).ranges.clear();
