@@ -101,9 +101,9 @@ jget(first "${doc}" libraries 0)
 # fixed modes refuses a secret one; the group never writes it
 file(WRITE "${WORK}/plain" "")
 file_mode("${WORK}/plain" plain)
-string(REPLACE 6 4 plain_read "${plain}")
-string(REGEX REPLACE "^." 6 plain_read "${plain_read}")
-if(NOT mode STREQUAL plain_read OR NOT first STREQUAL real)
+string(SUBSTRING "${plain}" 1 2 others)
+string(REPLACE 6 4 others "${others}")
+if(NOT mode STREQUAL "6${others}" OR NOT first STREQUAL real)
   fail("the list: mode ${mode}, content ${doc}")
 endif()
 
