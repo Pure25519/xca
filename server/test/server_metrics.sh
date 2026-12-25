@@ -133,7 +133,7 @@ config() {
         tls/cert "$(xs_str "$P/server.pem")" tls/key "$(xs_str "$P/server.key")" \
         tls/client_ca "$(xs_str "$P/ca.pem")" tls/client_crl "$(xs_str "$P/ca.crl.pem")" \
         metrics/certificates_max "$1" \
-        metrics/audit_cache_s 2 roles "$ROLES"
+        metrics/audit_cache_s 10 roles "$ROLES"
 }
 # send <out> <cert> <path>: one GET over mTLS, the raw answer
 send() {
@@ -234,7 +234,7 @@ send "$R/m2" admin /v1/metrics
 d1=$(value "$R/m1" "$denied")
 d2=$(value "$R/m2" "$denied")
 [ "${d2:-0}" = "${d1:-0}" ] || fail "the audit counters were not cached: $d1, then $d2"
-sleep 3
+sleep 11
 send "$R/m3" admin /v1/metrics
 d3=$(value "$R/m3" "$denied")
 [ "${d3:-0}" -ge $((${d1:-0} + 2)) ] 2> /dev/null ||
@@ -242,7 +242,7 @@ d3=$(value "$R/m3" "$denied")
 for s in xca_db_queue_length xca_db_jobs_total 'xca_http_request_duration_seconds_count{operation_id="getStatus"}'; do
     grep -q "^$s" "$R/m3" || fail "no $s"
 done
-ok "4. audit counters cached for 2 s, then current; latency and queue"
+ok "4. audit counters cached for 10 s, then current; latency and queue"
 stop
 
 # 5. above certificates_max: per-CA aggregates only; the counters are kept

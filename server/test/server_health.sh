@@ -12,17 +12,17 @@
 #  5. without "health" in xca-server.json nothing listens on that port
 #  6. an audit entry was lost while the database was locked: ready again as
 #     soon as it can be written, without a further entry
-#  7. silent connections: their number is bounded, /health answers
+#  7. silent connections: their number is bounded, and /health answers
+#     within seconds while four of them hold the threads
 #  8. a second server on the port of the TLS or the health listener does
 #     not start (listen_failed)
 #  9. while the server waits for the database at its start: /health 200,
 #     /ready 503
-# The probes write nothing to stderr.
 # Environment: SERVER, BXC_PKI, SQL_EXEC, OPENSSL, WORK, CMAKE,
-# SERVER_TEST_DIR, CURL.
+# SERVER_TEST_DIR, CURL, PYTHON.
 
 set -u
-for v in SERVER BXC_PKI SQL_EXEC OPENSSL WORK CMAKE SERVER_TEST_DIR CURL; do
+for v in SERVER BXC_PKI SQL_EXEC OPENSSL WORK CMAKE SERVER_TEST_DIR CURL PYTHON; do
     eval "val=\${$v:-}"
     [ -n "$val" ] || { echo "FAIL: $v is not set" >&2; exit 1; }
 done
@@ -36,7 +36,8 @@ cd "$WORK" || exit 1
 P="$WORK/pki"
 DB="$WORK/health.xdb"
 export XCA_SERVER_DB_PASSWORD="Server-Db-Pw-163"
-PORT=$((30000 + ($$ % 500) * 2))
+# four ports: TLS and health, two for the second server of section 8
+PORT=$((30000 + ($$ % 250) * 4))
 HPORT=$((PORT + 1))
 PID=""
 fails=0
@@ -120,6 +121,19 @@ until_code() {
     return 1
 }
 
+# hold <mode> <seconds>: another process holds the database lock; returns once
+# it has it. LOCK is its process id
+hold() {
+    : > "$WORK/lock.out"
+    "$SQL_EXEC" "$DB" -c "BEGIN $1" -c "SELECT 'locked'" --sleep "$2" > "$WORK/lock.out" 2>&1 &
+    LOCK=$!
+    for _ in $(seq 1 100); do
+        grep -q locked "$WORK/lock.out" && return 0
+        sleep 0.1
+    done
+    die "no database lock: $(cat "$WORK/lock.out")"
+}
+
 HEALTH="{ \"address\": \"127.0.0.1\", \"port\": $HPORT }"
 
 # 1. the two probes, nothing else
@@ -152,9 +166,7 @@ grep -q 'xca-server' "$WORK/h.body" "$WORK/r.body" && fail "the probes name the 
 ok "1. /health and /ready 200, everything else 404"
 
 # 2. the database is unavailable
-"$SQL_EXEC" "$DB" -c 'BEGIN EXCLUSIVE' --sleep 8 > "$WORK/lock.out" 2>&1 &
-LOCK=$!
-sleep 1
+hold EXCLUSIVE 8
 until_code "database locked" /ready 503 6 &&
     { [ "$(body "$WORK/poll")" = '{"status":"not_ready"}' ] ||
         fail "/ready while locked: $(body "$WORK/poll")"; }
@@ -191,8 +203,11 @@ stop
 config > "$WORK/xca-server.json" || die "no configuration"
 "$SERVER" --config "$WORK/xca-server.json" > "$WORK/server.out" 2> "$WORK/server.err" &
 PID=$!
-sleep 3
-kill -0 "$PID" 2> /dev/null || die "xca-server without health exited: $(cat "$WORK/server.err")"
+for _ in $(seq 1 60); do
+    kill -0 "$PID" 2> /dev/null || die "xca-server without health exited: $(cat "$WORK/server.err")"
+    [ "$("$SQL_EXEC" "$DB" -c "SELECT action FROM audit_log ORDER BY seq DESC LIMIT 1" 2> /dev/null)" = server.start ] && break
+    sleep 0.5
+done
 get "$WORK/n" GET /health --max-time 3
 [ "$(code "$WORK/n")" = 000 ] || fail "something answers on $HPORT without a health listener: $(code "$WORK/n")"
 stop
@@ -202,13 +217,11 @@ ok "5. no health listener unless configured"
 # the lock and fails; nothing else is written afterwards
 config "$HEALTH" > "$WORK/xca-server.json" || die "no configuration"
 start
-"$SQL_EXEC" "$DB" -c 'BEGIN IMMEDIATE' --sleep 14 > "$WORK/lock6.out" 2>&1 &
-LOCK=$!
-sleep 1
+hold IMMEDIATE 25
 timeout 20 "$OPENSSL" s_client -connect "127.0.0.1:$PORT" -CAfile "$P/ca.pem" \
     < /dev/null > /dev/null 2>&1
 i=0
-while [ $i -lt 13 ] && ! grep -q audit_entry_lost "$WORK/server.err"; do sleep 1; i=$((i + 1)); done
+while [ $i -lt 24 ] && ! grep -q audit_entry_lost "$WORK/server.err"; do sleep 1; i=$((i + 1)); done
 grep -q audit_entry_lost "$WORK/server.err" || fail "the audit entry was not lost: $(cat "$WORK/server.err")"
 wait "$LOCK"
 entries=$("$SQL_EXEC" "$DB" -c "SELECT COUNT(*) FROM audit_log" 2>&1)
@@ -216,23 +229,34 @@ until_code "audit entry lost" /ready 200 15
 [ "$("$SQL_EXEC" "$DB" -c "SELECT COUNT(*) FROM audit_log" 2>&1)" = "$entries" ] ||
     fail "/ready wrote an audit entry"
 grep -q 'MISSING Transaction' "$WORK/server.err" &&
-    fail "the probes write to stderr: $(grep -m 2 'MISSING Transaction' "$WORK/server.err")"
+    fail "the probes write outside a transaction: $(grep -m 2 'MISSING Transaction' "$WORK/server.err")"
 ok "6. ready again after a lost audit entry"
 
-# 7. sixty connections that send nothing
-fds() { ls "/proc/$PID/fd" | wc -l; }
-before=$(fds)
-SILENT=""
-for _ in $(seq 1 60); do
-    sleep 12 | timeout 20 "$CURL" -s "telnet://127.0.0.1:$HPORT" > /dev/null 2>&1 &
-    SILENT="$SILENT $!"
-done
-sleep 1
-n=$(($(fds) - before))
-[ "$n" -le 30 ] || fail "$n of 60 silent connections are kept"
-until_code "silent connections" /health 200 15
-# shellcheck disable=SC2086
-wait $SILENT
+# 7. sixty connections that send nothing: four threads and sixteen that wait,
+# the others are closed at once; then four, which hold every thread
+"$PYTHON" - "$HPORT" > "$WORK/silent.out" 2>&1 <<'EOF' || fail "silent connections: $(cat "$WORK/silent.out")"
+import http.client, select, socket, sys, time
+port = int(sys.argv[1])
+def silent(n):
+    return [socket.create_connection(("127.0.0.1", port), 10) for _ in range(n)]
+conns = silent(60)
+time.sleep(1)
+closed = len(select.select(conns, [], [], 0)[0])
+for c in conns:
+    c.close()
+if closed < 40:
+    sys.exit("only %d of 60 were closed" % closed)
+time.sleep(1)
+conns = silent(4)
+time.sleep(0.3)
+start = time.monotonic()
+probe = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+probe.request("GET", "/health")
+status = probe.getresponse().status
+took = time.monotonic() - start
+if status != 200 or took > 4:
+    sys.exit("/health beside four of them: %d after %.1f s" % (status, took))
+EOF
 ok "7. silent connections are bounded"
 
 # 8. a second server with a database of its own on one of the ports
@@ -242,24 +266,27 @@ ok "7. silent connections are bounded"
 second() {
     config "{ \"address\": \"127.0.0.1\", \"port\": $3 }" listen/port "$2" \
         database/path "$(xs_str "$WORK/second.xdb")" > "$WORK/second.json" || die "no configuration"
-    timeout -s KILL 8 "$SERVER" --config "$WORK/second.json" > "$WORK/second.out" 2> "$WORK/second.err"
-    grep -q '"listen_failed"' "$WORK/second.err" || fail "a second server on the $1 port: $(cat "$WORK/second.err")"
+    timeout -s KILL 30 "$SERVER" --config "$WORK/second.json" > "$WORK/second.out" 2> "$WORK/second.err"
+    grep '"listen_failed"' "$WORK/second.err" | grep -q "127.0.0.1:$4" || fail "a second server on the $1 port: $(cat "$WORK/second.err")"
 }
-second TLS "$PORT" $((PORT + 1000))
-second health $((PORT + 1000)) "$HPORT"
+second TLS "$PORT" $((PORT + 2)) "$PORT"
+second health $((PORT + 3)) "$HPORT" "$HPORT"
 ok "8. no second server on a port in use"
 stop
 
 # 9. the database is locked at the start
-"$SQL_EXEC" "$DB" -c 'BEGIN EXCLUSIVE' --sleep 6 > "$WORK/lock9.out" 2>&1 &
-LOCK=$!
-sleep 1
+hold EXCLUSIVE 9
 "$SERVER" --config "$WORK/xca-server.json" > "$WORK/server.out" 2> "$WORK/server.err" &
 PID=$!
-sleep 2
-get "$WORK/h9" GET /health --max-time 1
-[ "$(code "$WORK/h9")" = 200 ] || fail "/health while the database is opened: $(code "$WORK/h9")"
+for _ in $(seq 1 80); do
+    get "$WORK/h9" GET /health --max-time 1
+    [ "$(code "$WORK/h9")" = 200 ] && break
+    kill -0 "$LOCK" 2> /dev/null || break
+    sleep 0.1
+done
 get "$WORK/r9" GET /ready --max-time 1
+kill -0 "$LOCK" 2> /dev/null || fail "/health did not answer while the database was locked: $(code "$WORK/h9")"
+[ "$(code "$WORK/h9")" = 200 ] || fail "/health while the database is opened: $(code "$WORK/h9")"
 [ "$(code "$WORK/r9")" = 503 ] || fail "/ready while the database is opened: $(code "$WORK/r9")"
 wait "$LOCK"
 until_code "database free at the start" /ready 200 20

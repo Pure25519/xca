@@ -50,6 +50,9 @@ void installHealth(httplib::Server &srv, Readiness &readiness, DbWorker &worker,
 {
 	(void)worker;
 	srv.new_task_queue = []() { return new httplib::ThreadPool(4, 4, 16); };
+	/* the wait for the first byte, before the read timeout counts */
+	srv.set_keep_alive_timeout(time_t(std::min<qint64>(
+				limits.readTimeoutS, 2)));
 	srv.set_read_timeout(time_t(std::min<qint64>(limits.readTimeoutS, 2)), 0);
 	srv.set_write_timeout(time_t(std::min<qint64>(limits.writeTimeoutS, 2)), 0);
 	srv.set_socket_options(exclusivePort);

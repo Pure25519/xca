@@ -7,7 +7,7 @@
 #ifdef BXC_PKI_TEST_SEAMS
 
 #include <cstdlib>
-#include <thread>
+#include <string>
 
 #include <QJsonObject>
 #include <QThread>
@@ -34,14 +34,11 @@ bool handle(const httplib::Request &req, httplib::Response &res,
 		res.status = 400;
 		return true;
 	}
-	/* the worker runs the job; this thread only queues it */
-	std::thread([&worker, seconds]() {
-		worker.call([seconds]() {
-			QThread::sleep(seconds);
-			return QJsonObject();
-		});
-	}).detach();
-	res.status = 202;
+	enum JobResult::state queued = worker.submit([seconds]() {
+		QThread::sleep(seconds);
+		return QJsonObject();
+	}, [](const JobResult &) { });
+	res.status = queued == JobResult::done ? 202 : 503;
 	return true;
 }
 

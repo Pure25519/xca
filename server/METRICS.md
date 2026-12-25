@@ -22,7 +22,7 @@ It answers from before the database is opened until the last request of a stop i
 - the database is open, the TLS listener is bound and the server is not stopping;
 - a job on the database worker takes and gives back the write lock that an audit entry needs, within `min(limits.job_timeout_s, 2)` seconds;
 - the database is not read-only;
-- if the last audit entry of the server was lost, that job could also commit a write (which leaves nothing behind).
+- if the last audit entry of the server failed in the database, that job could also commit a write (which leaves nothing behind).
 
 While another process holds the database lock, or the worker is busy, the answer is not ready. Only one readiness job waits at a time. `/ready` writes no audit entry.
 
@@ -52,7 +52,7 @@ Labels hold ids, serials and fingerprints, never a subject or a name.
 | `xca_certificates` | gauge | `ca_id` (issuer) | certificates per issuing CA |
 | `xca_certificates_expiring` | gauge | `ca_id`, `within` (`7d`, `30d`) | certificates that expire within 7 or 30 days, without the revoked ones |
 | `xca_certificate_min_expiry_seconds` | gauge | `ca_id` | the shortest remaining lifetime per issuing CA, without expired and revoked certificates; absent if there is no other |
-| `xca_client_crl_expiry_seconds` | gauge | `fingerprint` (of the client CA) | seconds until the `nextUpdate` of the CRL in use for a client CA; negative: its clients are refused until a new CRL is loaded |
+| `xca_client_crl_expiry_seconds` | gauge | `fingerprint` (of the client CA; if `tls.client_ca` has several certificates of one CA, with the same name and key, only one of them) | seconds until the `nextUpdate` of the CRL in use for a client CA; negative: its clients are refused until a new CRL is loaded |
 | `xca_audit_checkpoint_age_seconds` | gauge | | seconds since the last `audit.checkpoint` entry; absent without one |
 | `xca_http_request_duration_seconds` | histogram | `operation_id` | from the role check to the answer |
 | `xca_db_queue_length` | gauge | | jobs waiting for the database worker |

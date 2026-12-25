@@ -119,8 +119,8 @@ on a volume of one host (one Docker host for the container).
 | Request latency histograms (`Metrics::latency`) | `server/metrics.cpp` | thread-safe: under `latencyMutex`; pool threads write, the metrics request reads |
 | Calls of the worker by how they ended (`DbWorker::ended`) | `server/worker.h` | thread-safe: `std::atomic` counters |
 | Readiness (`Readiness::started`, `pending`) | `server/health.cpp` | thread-safe: `std::atomic`; `pending` lets one readiness job wait at a time |
-| Last audit write of the server (`auditWritten`) | `server/session.cpp` | thread-safe: `std::atomic<bool>`, written on the DB worker, read by `/ready` |
-| Test seam `ServerTestSeams` (stall job) | `server/test_seams.cpp` | only with BXC_PKI_TEST_SEAMS and the environment variable `BXC_PKI_TEST_SEAMS=1`; queues a job, touches nothing else |
+| Last audit write of the server (`auditWritten`) | `server/session.cpp` | only touched on the DB worker (`appendEntry()` and the readiness job) |
+| Test seam `ServerTestSeams` (stall job) | `server/test_seams.cpp` | only with BXC_PKI_TEST_SEAMS and the environment variable `BXC_PKI_TEST_SEAMS=1`; queues a job nobody waits for, touches nothing else |
 
 ## Conclusion
 

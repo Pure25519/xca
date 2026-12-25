@@ -547,7 +547,7 @@ void handle(Context &ctx, const Operation &op, const httplib::Request &req,
 		/* the values of the database on the worker, those of the
 		 * process here (BTD-163) */
 		Metrics *m = &ctx.metrics;
-		JobResult r = ctx.worker.call([m]() {
+		JobResult r = ctx.worker.read([m]() {
 			return QJsonObject{ { "text", m->databaseText() } };
 		}, ctx.timeout);
 		if (r.state != JobResult::done) {

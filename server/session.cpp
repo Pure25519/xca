@@ -254,7 +254,8 @@ QJsonObject readyJob()
 		throw serviceError("no_database",
 			QObject::tr("No database is open"));
 	/* the write lock an audit entry needs; waits at most the busy
-	 * timeout of the connection while another process holds it */
+	 * timeout of the connection while another process holds it. A
+	 * read-only database gets no lock and no error here, read_only tells */
 	Transaction;
 	TransThrow();
 	if (auditWritten) {
