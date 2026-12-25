@@ -5,6 +5,7 @@ slow_clients.py <xca-server> <config> <port> <pki dir> <server stderr file>
                 <config for the stop> <config for the queue credit>
                 <config for a proxy> <config for late bodies> <database>
                 <config for one worker and short deadlines>
+                <config for answers that are not read>
 
 The attacking connections come from 127.0.0.2 and up, the valid client from
 127.0.0.1. The config has read_timeout_s 5, worker_threads 2,
@@ -13,8 +14,9 @@ accept_queue_max 64 and leaves connections_per_peer_max to its default; the
 one for the stop has read_timeout_s 60, the one for the queue credit
 worker_threads 1, accept_queue_max 5 and read_timeout_s 2; the one for a
 proxy has connections_per_peer_max = worker_threads + accept_queue_max, the
-one for late bodies write_timeout_s 1; the last one worker_threads 1,
-accept_queue_max 1 and read_timeout_s 3. The limits of the connections are
+one for late bodies write_timeout_s 1; the next one worker_threads 1,
+accept_queue_max 1 and read_timeout_s 3; the last one worker_threads 4 and
+write_timeout_s 30. The limits of the connections are
 checked on the server for the stop: nothing there expires while a check
 prepares its connections. A closed connection is counted until the server
 has handled its end: a check that counts waits for that (settle).
@@ -698,6 +700,37 @@ try:
           "a body that arrived in time, read after %.1f s: %r" % (took, reply[:30]))
     close([first.s, second.s])
     stop(server, "the server for short deadlines")
+
+    # a client that asks for /v1/health and does not read the answers: they
+    # take no share of the workers only while they can be sent at once
+    server = launch(sys.argv[14], "for answers that are not read")
+    unread = []
+    for _ in range(4):
+        s = socket.socket()
+        # small segments and a small window keep the send buffer small
+        s.setsockopt(socket.IPPROTO_TCP, socket.TCP_MAXSEG, 536)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 2048)
+        s.settimeout(10)
+        s.bind(("127.0.0.12", 0))
+        s.connect(("127.0.0.1", PORT))
+        c = Tls.__new__(Tls)
+        c.s, c.i, c.o = s, ssl.MemoryBIO(), ssl.MemoryBIO()
+        c.t = context().wrap_bio(c.i, c.o)
+        c.handshake()
+        unread.append(c)
+    for c in unread:
+        c.s.settimeout(2)
+        try:
+            for _ in range(200):
+                c.s.sendall(c.record((REQUEST + b"\r\n") * 100))
+        except OSError:
+            pass  # the server reads no more
+    end = endpoint(("127.0.0.1", PORT))
+    wait(lambda: sum(1 for local, _, _, tx, _ in tcp_table()
+                     if local == end and tx > 0) == 4, "4 connections with unread answers")
+    check(health(5), "4 clients that do not read /v1/health do not hold 4 workers")
+    close([c.s for c in unread])
+    stop(server, "the server for answers that are not read")
 
     # 10. the default of connections_per_peer_max, and a soft limit of
     # descriptors that is raised

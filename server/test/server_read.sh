@@ -33,6 +33,7 @@
 #     checkpoint at its end, the server's GET signs nothing), with
 #     X-Unanchored-Entries; after and limit select a part; each export
 #     writes one audit.export with its range and count, and no checkpoint;
+#     a limit below 10 is refused, such parts would never reach the end;
 #     HEAD is 405, a Range header changes nothing; a failed export has an
 #     entry too; a connection closed without close_notify is no refusal
 #  E. another process holds the database: a refused handshake does not keep
@@ -590,6 +591,41 @@ for _ in $(seq 1 60); do [ "$(names)" = 128 ] && break; sleep 0.5; done
 grep -q 'audit_entry_lost' "$WORK"/srv/*.err && fail "an auth.denied was lost: $(grep -h audit_entry_lost "$WORK"/srv/*.err)"
 ok "C3 documents bound to a CA, one answer for hidden and missing"
 
+# a table whose rows cannot all be read, as with a damaged page: SQLite gives
+# the first rows and then an error. broken <table> <column> <key> <key value>:
+# a view in the place of the table whose <column> fails in that row
+broken() {
+    cols=$(sql "SELECT group_concat(CASE name WHEN '$2' THEN 'CASE WHEN $3 = $4 THEN abs(-9223372036854775807 - ($3 > 0)) ELSE $2 END AS $2' ELSE name END, ', ') FROM pragma_table_info('$1')")
+    out=$("$SQL_EXEC" "$DB" -c "BEGIN IMMEDIATE" -c "ALTER TABLE $1 RENAME TO $1_real" \
+        -c "CREATE VIEW $1 AS SELECT $cols FROM $1_real" \
+        -c "CREATE TRIGGER $1_stamp INSTEAD OF UPDATE ON $1 BEGIN SELECT 1; END" -c "COMMIT" 2>&1) ||
+        die "view of $1: $out"
+}
+mended() {
+    out=$("$SQL_EXEC" "$DB" -c "BEGIN IMMEDIATE" -c "DROP VIEW $1" \
+        -c "ALTER TABLE $1_real RENAME TO $1" -c "COMMIT" 2>&1) || die "table $1: $out"
+}
+LAST_CERT=$(echo $ALL_CERTS | sed 's/.* //')
+broken items del id "$LAST_CERT"
+get "$R/e-list" admin /v1/certificates
+expect "list with an unreadable row" "$R/e-list" 500 database_error
+mended items
+broken certs item item "$LAST_CERT"
+for q in "" "?hierarchy=true"; do
+    get "$R/e-idx" admin "/v1/export/index$q"
+    expect "index$q with an unreadable row" "$R/e-idx" 500 database_error
+done
+mended certs
+# the row that binds gone-profile: without it scoped would see the profile
+broken issued_profiles profile item 999998
+get "$R/e-prof" scoped /v1/profiles/gone-profile
+expect "a binding that cannot be read" "$R/e-prof" 500 database_error
+mended issued_profiles
+list admin certificates "$ALL_CERTS"
+get "$R/e-prof" scoped /v1/profiles/gone-profile
+expect "the binding is read again" "$R/e-prof" 404 document_not_found
+ok "C4 an error while the rows are read is no short list"
+
 # === D. the audit log ===================================================================
 cli_db() {
     cp "$DB" "$WORK/$1.xdb" || die "copy of the database"
@@ -631,7 +667,7 @@ n=$(wc -l < "$R/export-after.body")
 # the last two of the first export, its audit.export and the auth.login of the connection
 [ "$n" -ge 3 ] || fail "audit export after $((last - 2)): $n lines"
 grep -q "\"seq\":$((last - 2))," "$R/export-after.body" && fail "audit export after: the entry after itself"
-for q in after=x after=9007199254740992 limit=0; do
+for q in after=x after=9007199254740992 limit=0 limit=9; do
     get "$R/export-bad" auditor "/v1/audit?$q"
     expect "audit export $q" "$R/export-bad" 400 invalid_value
 done
@@ -641,17 +677,17 @@ send "$R/export-head" auditor HEAD /v1/audit
 expect "HEAD of the audit export" "$R/export-head" 405
 [ "$(header "$R/export-head" allow)" = GET ] || fail "HEAD of the audit export: Allow '$(header "$R/export-head" allow)'"
 [ "$(exports)" = 2 ] || fail "HEAD of the audit export wrote an audit.export"
-send "$R/export-range" auditor GET "/v1/audit?after=1&limit=2" "Range: bytes=0-9"
+send "$R/export-range" auditor GET "/v1/audit?after=1&limit=10" "Range: bytes=0-9"
 expect "audit export with Range" "$R/export-range" 200
-sed -n 2,3p "$R/export.body" | cmp -s - "$R/export-range.body" ||
-    fail "audit export after=1 limit=2: $(cat "$R/export-range.body")"
+sed -n 2,11p "$R/export.body" | cmp -s - "$R/export-range.body" ||
+    fail "audit export after=1 limit=10: $(cat "$R/export-range.body")"
 [ "$(header "$R/export-range" x-unanchored-entries)" -ge "$unanchored" ] 2> /dev/null ||
     fail "a part of the export: X-Unanchored-Entries $(header "$R/export-range" x-unanchored-entries)"
 # a log longer than one part: 1000 entries by default, X-Next-After names the
 # after of the next part, the last part has none
 [ -z "$(header "$R/export" x-next-after)" ] || fail "audit export of the whole log: X-Next-After"
-[ "$(header "$R/export-range" x-next-after)" = 3 ] ||
-    fail "audit export after=1 limit=2: X-Next-After '$(header "$R/export-range" x-next-after)'"
+[ "$(header "$R/export-range" x-next-after)" = 11 ] ||
+    fail "audit export after=1 limit=10: X-Next-After '$(header "$R/export-range" x-next-after)'"
 sql "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1200) INSERT INTO audit_log (seq, created, actor, channel, action, object_type, object_id, params, result, error_code, prev_hash, hash) SELECT (SELECT MAX(seq) FROM audit_log) + i, '2026-01-01T00:00:00Z', 'filler', 'cli', 'object.create', 'key', '1', '{}', 'success', '', '00', '00' FROM n"
 get "$R/part-1" auditor /v1/audit
 expect "first part" "$R/part-1" 200
@@ -718,7 +754,7 @@ marks=$(refused)
     printf 'GET /v1/audit/verify HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n'
     until [ -f "$WORK/held" ]; do sleep 0.1; done
     sleep 1
-    printf 'GET /v1/audit?limit=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n'
+    printf 'GET /v1/audit?limit=10 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n'
 } | timeout 60 "$OPENSSL" s_client -quiet -connect "127.0.0.1:$PORT" -CAfile "$P/ca.pem" \
     -cert "$P/auditor.pem" -key "$P/auditor.key" > "$R/late" 2> /dev/null &
 late=$!
@@ -847,6 +883,22 @@ wait $jobs "$hold"
 for i in $(seq 1 10); do expect "read $i after the wait" "$R/place$i" 200; done
 ok "F1 one client leaves threads to the others"
 
+# two exports of a client have a thread, two wait for their share: these are
+# not done when the client has gone meanwhile
+before=$(exports)
+for i in 4 5 6 7; do open "$i" auditor; done
+hold 6
+for i in 4 5 6 7; do say "$i" "/v1/audit?limit=10"; done
+sleep 2
+for i in 4 5 6 7; do hangup "$i"; done
+wait "$hold"
+# its share is free after them
+get "$R/gone-after" auditor /v1/status
+expect "after the client has gone" "$R/gone-after" 200
+[ "$(exports)" = $((before + 2)) ] ||
+    fail "$(($(exports) - before)) of 4 exports done for a client that has gone, expected 2"
+ok "F1a a waiting request of a client that has gone"
+
 # one verification of the whole log at a time
 open 4 auditor
 open 5 auditor
@@ -872,7 +924,7 @@ start giveup
 open 4 auditor
 given_up() { sql "SELECT COUNT(*) FROM audit_log WHERE action = 'audit.export' AND result = 'failure' AND error_code = 'job_timeout'"; }
 hold 7
-say 4 "/v1/audit?limit=2"
+say 4 "/v1/audit?limit=10"
 wait "$hold"
 for _ in $(seq 1 60); do [ "$(given_up)" -ge 1 ] && break; sleep 0.5; done
 [ "$(given_up)" = 1 ] || fail "$(given_up) exports recorded as given up, expected 1"
