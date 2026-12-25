@@ -10,6 +10,9 @@
 #include <limits>
 #include <optional>
 
+#include <openssl/asn1.h>
+#include <openssl/x509.h>
+
 #include <QCryptographicHash>
 #include <QDateTime>
 #include <QHash>
@@ -41,6 +44,9 @@ QString label(const QString &value)
 	v.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n");
 	return "\"" + v + "\"";
 }
+
+/* 99991231235959Z: no well-defined expiration date (RFC 5280, 4.1.2.5) */
+const qint64 noExpiry = 253402300799;
 
 /* The HELP and TYPE lines of a family */
 void family(QStringList &out, const char *name, const char *type,
@@ -118,14 +124,15 @@ const Metrics::Certificate &Metrics::certificate(const pki_x509 *c)
 	e = Certificate();
 	e.object = c;
 	e.ca = c->isCA();
-	a1time notAfter = c->getNotAfter();
-	/* isUndefined() is also true for a time that cannot be read */
-	if (!notAfter.isValid())
+	/* not a1time: it takes 0.1 ms, for 100000 certificates ten seconds of
+	 * the DB worker */
+	const ASN1_TIME *notAfter = X509_get0_notAfter(c->getCert());
+	struct tm tm;
+	/* without a time ASN1_TIME_to_tm() returns now */
+	if (!notAfter || ASN1_TIME_to_tm(notAfter, &tm) != 1)
 		e.expiry = Certificate::unreadable;
-	else if (notAfter.isUndefined())
+	else if ((e.notAfter = timegm(&tm)) == noExpiry)
 		e.expiry = Certificate::never;
-	else
-		e.notAfter = notAfter.toSecsSinceEpoch();
 	return e;
 }
 
