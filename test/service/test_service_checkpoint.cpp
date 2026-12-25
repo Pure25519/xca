@@ -3568,8 +3568,8 @@ void test_service_checkpoint::opensslCli()
 #ifndef OPENSSL_PROGRAM
 	QSKIP("openssl program not found");
 #else
-	/* Checkpoints of the old key, the rotation, the new key and the
-	 * export; the file as xca --audit-export writes it */
+	/* Checkpoints of the old key, the rotation (both keys), the new key
+	 * and the export; the file as xca --audit-export writes it */
 	Settings["audit_checkpoint_interval"] = 4;
 	appendSample(4);
 	AuditLog::rotateKey(ctx);
@@ -3581,9 +3581,9 @@ void test_service_checkpoint::opensslCli()
 	f.close();
 	QVERIFY(f.open(QIODevice::ReadOnly));
 	QByteArray jsonl = f.readAll();
-	QCOMPARE(byAction(AuditLog::actionCheckpoint).size(), 4);
+	QCOMPARE(byAction(AuditLog::actionCheckpoint).size(), 5);
 	QCOMPARE(byAction(AuditLog::actionKeyCreate).size(), 2);
-	opensslVerifiesExport(jsonl, 4);
+	opensslVerifiesExport(jsonl, 5);
 	QVERIFY(AuditLog::verify().ok());
 #endif
 }

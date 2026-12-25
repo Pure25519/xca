@@ -2,8 +2,9 @@
 # refuses every failure entry. A refused issuance (bxc-pki sign by a CA
 # that is no CA) and a refused key generation (xca --keygen with an
 # unknown curve) then fail with audit_entry_lost, exit code 1, and
-# the detail still names the original error. Success entries are not
-# affected.
+# the detail still names the original error. A successful operation fails
+# with audit_entry_not_stored and is rolled back: while the database has a
+# trigger on audit_log nothing is written (BTD-351).
 
 include("${LIB}")
 
@@ -36,5 +37,8 @@ xca_run("keygen unknown curve" 1 --database "${DB}" ${PW} --json
     --keygen EC:nocurve --name no-curve)
 lost("keygen unknown curve" invalid_curve)
 
-# a success entry is still written: the trigger refuses failures only
-bxc("sign by the root" 0 sign victim --db "${DB}" ${PW} --ca "Lost Root")
+bxc("sign by the root" 1 sign victim --db "${DB}" ${PW} --ca "Lost Root")
+lost("sign by the root" audit_entry_not_stored)
+
+sql("no trigger" "DROP TRIGGER refuse_failures")
+bxc("sign without the trigger" 0 sign victim --db "${DB}" ${PW} --ca "Lost Root")
