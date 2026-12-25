@@ -48,3 +48,12 @@ INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
 CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
 ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 POSSIBILITY OF SUCH DAMAGE.
+
+## boringssl/
+
+Unchanged copies of `crypto/x509/test/mtc` of
+https://github.com/google/boringssl at commit
+2e33b24cdb5b021c07990dc6d0191ae4a1480cfb, under the Apache License 2.0
+(`boringssl/LICENSE`, the `LICENSE` of that repository). Copyright of the
+BoringSSL authors. The JSON configurations of that directory (they hold
+private test keys) and its two large text files are not copied.

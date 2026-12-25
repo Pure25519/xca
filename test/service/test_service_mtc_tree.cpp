@@ -18,6 +18,16 @@
 
 using namespace mtc;
 
+/* Under AddressSanitizer the three accumulated tests of Appendix C.1 run a
+ * sample of the tree sizes and do not compare the draft's hash over all of
+ * them: every size takes above ten minutes there on a loaded host
+ * (BTD-337). The normal build runs and compares all sizes. */
+#ifdef __SANITIZE_ADDRESS__
+static constexpr bool everySize = false;
+#else
+static constexpr bool everySize = true;
+#endif
+
 class test_service_mtc_tree : public QObject
 {
 	Q_OBJECT
@@ -42,6 +52,10 @@ class test_service_mtc_tree : public QObject
 		for (const QByteArray &h : proof)
 			line += " " + h.toHex();
 		return line + "\n";
+	}
+	bool sampled(int n) const
+	{
+		return everySize || n <= 17 || n % 32 <= 1 || n >= maxSize - 1;
 	}
 	static QByteArray flipped(QByteArray h)
 	{
@@ -133,6 +147,8 @@ class test_service_mtc_tree : public QObject
 	{
 		QCryptographicHash h(QCryptographicHash::Sha256);
 		for (int end = 0; end <= maxSize; end++) {
+			if (!sampled(end))
+				continue;
 			for (int start = 0; start <= end; start++) {
 				if (!isValidSubtree(start, end))
 					continue;
@@ -141,7 +157,9 @@ class test_service_mtc_tree : public QObject
 						.toHex() + "\n");
 			}
 		}
-		QCOMPARE(h.result().toHex(), expected("subtree_hashes"));
+		if (everySize)
+			QCOMPARE(h.result().toHex(),
+					expected("subtree_hashes"));
 	}
 
 	/* C.1.2 */
@@ -149,6 +167,8 @@ class test_service_mtc_tree : public QObject
 	{
 		QCryptographicHash h(QCryptographicHash::Sha256);
 		for (int end = 0; end <= maxSize; end++) {
+		if (!sampled(end))
+			continue;
 		for (int start = 0; start <= end; start++) {
 			if (!isValidSubtree(start, end))
 				continue;
@@ -176,7 +196,9 @@ class test_service_mtc_tree : public QObject
 						leaves.at(i), flipped(root)));
 			}
 		}}
-		QCOMPARE(h.result().toHex(), expected("inclusion_proofs"));
+		if (everySize)
+			QCOMPARE(h.result().toHex(),
+					expected("inclusion_proofs"));
 	}
 
 	/* C.1.3 */
@@ -184,6 +206,8 @@ class test_service_mtc_tree : public QObject
 	{
 		QCryptographicHash h(QCryptographicHash::Sha256);
 		for (int n = 0; n <= maxSize; n++) {
+		if (!sampled(n))
+			continue;
 		QByteArray root = subtreeHash(leaves, 0, n);
 		for (int end = 0; end <= n; end++) {
 		for (int start = 0; start <= end; start++) {
@@ -205,7 +229,9 @@ class test_service_mtc_tree : public QObject
 				QVERIFY(!verifyConsistencyProof(start, end, n,
 						p, node, flipped(root)));
 		}}}
-		QCOMPARE(h.result().toHex(), expected("consistency_proofs"));
+		if (everySize)
+			QCOMPARE(h.result().toHex(),
+					expected("consistency_proofs"));
 	}
 
 	/* C.1.4 */

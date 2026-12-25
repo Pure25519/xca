@@ -2,3 +2,7 @@
 # bxc-pki docs/dependencies.json): Git must never convert their line endings,
 # also not with core.autocrlf=true, the default of Git for Windows (BTD-154).
 server/third_party/** -text
+
+# BoringSSL corpus of MTC certificates, pinned by SHA-256 in
+# test/service/data/mtc/PROVENANCE.json (BTD-337)
+test/service/data/mtc/boringssl/** -text

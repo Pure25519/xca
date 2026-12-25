@@ -30,6 +30,8 @@ bxc-pki export "BxC OT Issuing" --format trustlist --target-format opcua-dir --o
 - stderr carries messages, warnings, prompts and errors. An error is one error object
   (`urn:bxc-pki:schema:error:v1`) with a typed `code`; with `--text` a line `Error: <detail> [<code>]`.
 - Exit code 0 ok, 1 failure, 2 usage error (unknown option, wrong value, conflicting options).
+  `mtc-verify` is the exception: it prints its result document also with exit code 1, and its
+  `--ca` is a certificate file, not a database reference (section "mtc-verify").
 - Secrets only as `pass:`, `env:`, `file:`, `fd:` or `stdin`; an unprefixed value is rejected
   (`invalid_secret_source`), `pass:` warns. One option per purpose: `--password` (database and
   key passwords), `--sqlpass`, `--import-pass`, `--export-pass`; `--pin`, `--so-pin`, `--new-pin`,
@@ -562,6 +564,51 @@ unchecked database: '/data/lab.xdb' does not exist: every object would be create
   `/cas/2/subject` for an attribute of `subject`): `/cas/2/subject: 'CN=R,O=' is no RFC 4514
   distinguished name: the value of O is empty`; on the command line the source is the option
   (`--subject 'CN=x,C=DEU' is no RFC 4514 distinguished name: ...`).
+
+## mtc-verify (BTD-337, experimental)
+
+Offline verification of Merkle Tree Certificates, `draft-ietf-plants-merkle-tree-certs-09`
+section 7.2. No database, no network.
+
+```
+bxc-pki mtc-verify --ca <file> [--at <RFC 3339 time>] [--text] <certificate>...
+```
+
+`--ca` is the MTC CA certificate; naming it makes it trusted. The result has **no transparency**:
+only the CA cosignature is required, other cosigners are ignored, and no trusted subtrees are
+configured, so a landmark-relative certificate does not verify.
+
+| Exit | Meaning | stdout |
+|---|---|---|
+| 0 | every certificate is valid | result document (`urn:bxc-pki:schema:mtc-verify:v1`) |
+| 1 | at least one certificate is invalid | result document |
+| 2 | no `--ca`, bad `--at`, no file, a file that cannot be read, a refused `--ca` | nothing; error object on stderr |
+
+A file is DER or PEM; in a PEM file only `CERTIFICATE` blocks count, and a file holds one
+certificate. `reason` of an invalid certificate is the first check that failed:
+
+- `proof_malformed`: the MTCProof does not decode, or its inclusion proof cannot be evaluated
+  (invalid subtree, index outside the subtree, wrong number of hashes); `detail` says which.
+- `signature_invalid`: the proof evaluates, but the CA cosignature does not verify over the
+  resulting subtree hash. This includes a signature made with a timestamp or for another log: an
+  MTCProof carries neither value.
+
+Accepted CA cosigner algorithms: ML-DSA-44/65/87, ECDSA P-256 with SHA-256, ECDSA P-384 with
+SHA-384, Ed25519. The log number and the issuer are checked before the serial range (steps 5 and
+6 of section 7.2 before step 4): a range belongs to one CA, and log number 0 is always below it.
+
+Not checked, listed in `not_checked`: revocation, trusted subtrees, external cosigners, the
+signature of the CA certificate, names, key usage of the end entity.
+
+A valid certificate has more than one valid encoding (draft-09, "Certificate Malleability"), so
+**its fingerprint does not identify it**; use the TBSCertificate or `leaf_hash`. No check covers:
+
+- the cosignatures of cosigners other than the CA, ID and signature: they can be changed, added
+  or removed (section 7.2 step 12, unrecognised cosigners are ignored);
+- with an ECDSA CA key, the CA signature (r, s) has the second form (r, n - s).
+
+Of the CA certificate, which is trusted as named, only what `--ca` requires and the result rests
+on is read: its signature, serial number, issuer and unread non-critical extensions can change.
 
 ## Tests
 

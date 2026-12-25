@@ -161,6 +161,9 @@ class CommandContext
 	QString auditAction{}, auditObject{};
 	bool plan{};                // --plan: evaluate, write nothing
 	bool text{};                // --text instead of JSON
+	/* Exit code of a command that does not write and did not fail:
+	 * mtc-verify reports an invalid certificate with 1 */
+	int status{ exitOk };
 	QString database{};
 	ResultCollector *result{};
 	/* What the handler is writing now, for error messages naming
@@ -434,6 +437,7 @@ pki_x509 *selectedCertificate(const Options &o, pki_x509 **ca);
 void selectorParams(const Options &o, const pki_x509 *ca, AuditParams &p);
 void registerExportCommands(Registry &r);     // export
 void registerBootstrapCommand(Registry &r);   // bootstrap (BTD-166)
+void registerMtcCommands(Registry &r);        // mtc-verify (BTD-337)
 
 /* --- CA creation (init, bootstrap) -------------------------------------- */
 

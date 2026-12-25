@@ -617,15 +617,20 @@ class test_service_mtc_format : public QObject
 		}
 
 		p = smallProof();
-		for (int size : { 0, 33 }) {
+		/* the encoder takes IDs of 1 to 32 bytes, the decoder all
+		 * the wire type holds, 1 to 255: an unknown cosigner is
+		 * ignored, not fatal (BTD-337) */
+		for (int size : { 0, 33, 255 }) {
 			p.signatures = { { QByteArray(size, 'i'), "1" } };
 			QVERIFY(!encodeMtcProof(p, out));
 			QByteArray sigs = char(size) + QByteArray(size, 'i') +
 					QByteArray::fromHex("000131");
 			QByteArray wire = QByteArray::fromHex("0000"
-				"000000000000" "000000000001" "0000" "0000") +
-				char(sigs.size()) + sigs;
-			QVERIFY(!decodeMtcProof(wire, back));
+				"000000000000" "000000000001" "0000" "00");
+			wire += char(sigs.size() >> 8);
+			wire += char(sigs.size() & 0xff);
+			wire += sigs;
+			QCOMPARE(decodeMtcProof(wire, back), size > 0);
 		}
 		p.signatures = { { QByteArray(32, 'i'), "1" } };
 		QVERIFY(encodeMtcProof(p, out));
@@ -742,6 +747,11 @@ class test_service_mtc_format : public QObject
 				QByteArray out;
 				if (!decodeMtcProof(in, p))
 					return false;
+				/* the encoder writes no longer cosigner ID */
+				for (const Cosignature &c : p.signatures)
+					if (c.cosignerId.size() >
+					    maxTrustAnchorIdSize)
+						return true;
 				[&] { QVERIFY(encodeMtcProof(p, out));
 				      QCOMPARE(out, in); }();
 				return true;

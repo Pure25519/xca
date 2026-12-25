@@ -154,6 +154,10 @@ bool cosignedSubtree(const QByteArray &cosignerId, uint64_t timestamp,
  * MTCProof (section 6.2). The decoder checks the structure; whether
  * [start, end) is a subtree and the signatures are valid is for the
  * verifier (section 7.2).
+ *
+ * The decoder takes every cosigner ID the wire type holds, 1 to 255
+ * bytes: an unknown cosigner is ignored, not fatal (BTD-337). The
+ * encoder writes trust anchor IDs only, 1 to 32 bytes.
  */
 struct Cosignature
 {

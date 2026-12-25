@@ -12,6 +12,7 @@ set(CLI_SOURCES
 	${CLI_DIR}/commands.cpp
 	${CLI_DIR}/lifecycle.cpp
 	${CLI_DIR}/export.cpp
+	${CLI_DIR}/mtc.cpp
 	${CLI_DIR}/output.cpp
 	${CLI_DIR}/bootstrap.h
 	${CLI_DIR}/bootstrap.cpp
@@ -116,4 +117,6 @@ if(BUILD_TESTING)
   # parallel writers and lost failure entries (BTD-274)
   CliTest(cli_parallel_writes)
   CliTest(cli_audit_lost)
+  # the offline verifier of Merkle Tree Certificates (BTD-337)
+  CliTest(cli_mtc_verify)
 endif()

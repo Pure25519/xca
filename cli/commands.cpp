@@ -886,6 +886,7 @@ void registerCommands(Registry &r)
 	registerLifecycleCommands(r);
 	registerExportCommands(r);
 	registerBootstrapCommand(r);
+	registerMtcCommands(r);
 
 	c = Command();
 	c.name = "list";

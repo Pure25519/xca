@@ -362,7 +362,8 @@ static int run(const QStringList &argv)
 				console_write(stderr, QString("warning "
 					"revocations_incomplete: %1\n")
 					.arg(incompleteText()).toUtf8());
-			return lostEntries(ctx);
+			int lost = lostEntries(ctx);
+			return lost ? lost : ctx.status;
 		}
 		ResultCollector result(cmd->name, ctx.plan);
 		ctx.result = &result;
