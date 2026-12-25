@@ -75,7 +75,7 @@ o req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout "$P/ca.ke
     -out "$P/ca.pem" -subj "/CN=read test CA" -days 2
 printf 'subjectAltName=IP:127.0.0.1\nextendedKeyUsage=serverAuth\n' > "$P/server.ext"
 printf 'extendedKeyUsage=clientAuth\n' > "$P/client.ext"
-for n in server admin scoped subscoped auditor; do
+for n in server admin scoped subscoped bscoped auditor; do
     o req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout "$P/$n.key" \
         -out "$P/$n.csr" -subj "/CN=$n"
     ext=client
@@ -148,6 +148,8 @@ bxc sign-a-nokey sign a-nokey --ca "Scope CA A"
 bxc req-both request-cert --cn both --key ec-p256
 bxc sign-both-a sign both --ca "Scope CA A" --name both-a
 bxc sign-both-c sign both --ca "Scope CA C" --name both-c
+# a CRL of ca-c, a CA below ca-b
+bxc crl-c crl --ca "Scope CA C"
 id_of() { sql "SELECT id FROM items WHERE del = 0 AND name = '$1' AND type = $2"; }
 ID_A2=$(id_of "Scope CA A 2" 3)
 BOTH_REQ=$(id_of both 2)
@@ -162,7 +164,9 @@ BOTH_C=$(id_of both-c 3)
 # in a wildcard character of LIKE
 sql "INSERT INTO assignments (owner_type, owner, kind, name) VALUES ('ca', '$ID_C', 'profile', 'c-profile'), ('profile', 'c-profile', 'policy', 'c-policy')"
 sql "INSERT INTO issued_profiles (item, profile, version, policy_names) VALUES ($BOTH_C, 'issued-profile', 1, 'other,a-c')"
-for d in c-profile issued-profile; do
+# a profile whose one certificate was deleted from the database
+sql "INSERT INTO issued_profiles (item, profile, version, policy_names) VALUES (999998, 'gone-profile', 1, '')"
+for d in c-profile issued-profile gone-profile; do
     sql "INSERT INTO profiles (name, version, document, created, retired) SELECT '$d', 1, replace(document, 'free-profile', '$d'), created, 0 FROM profiles WHERE name = 'free-profile'"
 done
 for d in c-policy a-c a_c; do
@@ -192,6 +196,7 @@ xs_config listen/port "$PORT" database/path "$(xs_str "$DB")" \
     roles "[ $(xs_role ca-admin "\"client_certs\": [ $(cc admin) ]"),
              $(xs_role ca-admin "\"client_certs\": [ $(cc scoped) ]" '[ "ca-a" ]'),
              $(xs_role ca-admin "\"client_certs\": [ $(cc subscoped) ]" '[ "ca-c" ]'),
+             $(xs_role ca-admin "\"client_certs\": [ $(cc bscoped) ]" '[ "ca-b" ]'),
              $(xs_role auditor "\"client_certs\": [ $(cc auditor) ]") ]" > "$WORK/xca-server.json" ||
     die "no configuration"
 
@@ -433,6 +438,23 @@ same "certificate_count, every CA" "$(count admin requests "$BOTH_REQ" certifica
 same "certificate_count, ca-c" "$(count subscoped requests "$BOTH_REQ" certificate_count)" 1
 same "use_count, every CA" "$(count admin keys "$BOTH_KEY" use_count)" 3
 same "use_count, ca-c" "$(count subscoped keys "$BOTH_KEY" use_count)" 2
+# the comment of a request and a key names the CAs that signed the request
+comment() {
+    get "$R/m-$1-$2" "$1" "/v1/$2/$3"
+    grep -o '"comment": *"[^"]*"' "$R/m-$1-$2.body"
+}
+comment admin requests "$BOTH_REQ" | grep -q 'Scope CA C' || fail "the comment of the request does not name ca-c"
+for c in "requests $BOTH_REQ" "keys $BOTH_KEY"; do
+    # shellcheck disable=SC2086
+    same "comment of $c, ca-a" "$(comment scoped $c | sed 's/: */:/')" '"comment":""'
+done
+# crl_expiration is the nextUpdate of a CRL
+bscoped_ca() { grep -o '"crl_expiration": *[^,}]*' "$1" | sed 's/.*: *//'; }
+get "$R/x-all" admin "/v1/certificates/$ID_C"
+case "$(bscoped_ca "$R/x-all.body")" in '"'2*) ;; *) fail "crl_expiration of ca-c: $(bscoped_ca "$R/x-all.body")" ;; esac
+get "$R/x-b" bscoped "/v1/certificates/$ID_C"
+expect "ca-c as its issuer" "$R/x-b" 200
+same "crl_expiration of ca-c, ca-b" "$(bscoped_ca "$R/x-b.body")" null
 ok "C2 nothing of the issuer outside the scope"
 # doc <who> <status> <path>
 doc() {
@@ -444,6 +466,8 @@ for d in profiles/c-profile profiles/issued-profile policies/c-policy policies/a
     doc scoped 404 "$d"
 done
 doc scoped 200 policies/a_c
+doc admin 200 profiles/gone-profile
+doc scoped 404 profiles/gone-profile
 # hidden <label> <out 1> <name 1> <out 2> <name 2>: the same answer but for the name
 hidden() {
     [ "$(sed "s/$3/NAME/g" "$2.body")" = "$(sed "s/$5/NAME/g" "$4.body")" ] ||
@@ -460,6 +484,17 @@ hidden "unknown and foreign CA name" "$R/w-nosuchCA" - "$R/w-$ID_B" -
 # the renewed certificate of ca-a passes the CA check of a write
 send "$R/w-a2" scoped POST /v1/crls "" "{ \"issuer\": $ID_A2 }"
 expect "CRL of the renewed ca-a" "$R/w-a2" 501
+# a read refused by the CA scope is an auth.denied, one for a missing object
+# is not
+denials() { sql "SELECT COUNT(*) FROM audit_log WHERE action = 'auth.denied' AND json_extract(CAST(params AS TEXT), '\$.reason') = 'ca_scope' AND json_extract(CAST(params AS TEXT), '\$.$1') = $2"; }
+get "$R/h-none" scoped /v1/certificates/999999
+for c in "item_id $B_LEAF" "name 'b-profile'"; do
+    # shellcheck disable=SC2086
+    for _ in $(seq 1 60); do [ "$(denials $c)" -ge 1 ] && break; sleep 0.5; done
+    # shellcheck disable=SC2086
+    [ "$(denials $c)" -ge 1 ] || fail "no auth.denied for $c"
+done
+[ "$(denials item_id 999999)" = 0 ] || fail "auth.denied for a missing object"
 ok "C3 documents bound to a CA, one answer for hidden and missing"
 
 # === D. the audit log ===================================================================
@@ -519,6 +554,23 @@ sed -n 2,3p "$R/export.body" | cmp -s - "$R/export-range.body" ||
     fail "audit export after=1 limit=2: $(cat "$R/export-range.body")"
 [ "$(header "$R/export-range" x-unanchored-entries)" -ge "$unanchored" ] 2> /dev/null ||
     fail "a part of the export: X-Unanchored-Entries $(header "$R/export-range" x-unanchored-entries)"
+# a log longer than one part: 1000 entries by default, X-Next-After names the
+# after of the next part, the last part has none
+[ -z "$(header "$R/export" x-next-after)" ] || fail "audit export of the whole log: X-Next-After"
+[ "$(header "$R/export-range" x-next-after)" = 3 ] ||
+    fail "audit export after=1 limit=2: X-Next-After '$(header "$R/export-range" x-next-after)'"
+sql "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1200) INSERT INTO audit_log (seq, created, actor, channel, action, object_type, object_id, params, result, error_code, prev_hash, hash) SELECT (SELECT MAX(seq) FROM audit_log) + i, '2026-01-01T00:00:00Z', 'filler', 'cli', 'object.create', 'key', '1', '{}', 'success', '', '00', '00' FROM n"
+get "$R/part-1" auditor /v1/audit
+expect "first part" "$R/part-1" 200
+[ "$(wc -l < "$R/part-1.body")" = 1000 ] || fail "first part: $(wc -l < "$R/part-1.body") entries, expected 1000"
+next=$(header "$R/part-1" x-next-after)
+[ "$next" = 1000 ] || fail "first part: X-Next-After '$next'"
+get "$R/part-2" auditor "/v1/audit?after=${next:-0}&limit=10000"
+expect "second part" "$R/part-2" 200
+[ -z "$(header "$R/part-2" x-next-after)" ] || fail "last part: X-Next-After $(header "$R/part-2" x-next-after)"
+same "the parts joined" "$(cat "$R/part-1.body" "$R/part-2.body" | grep -o '^.*"seq":[0-9]*' | grep -o '[0-9]*$' | awk 'NR != $1 { print "gap at", NR; exit } END { print "end" }')" end
+get "$R/export-bad" auditor "/v1/audit?limit=10001"
+expect "audit export limit=10001" "$R/export-bad" 400 invalid_value
 # a client that is gone without close_notify is no refused handshake
 # (one per protocol); a real refusal after it marks that the server has
 # noticed the end of the connection
@@ -553,7 +605,7 @@ n=$(sql "SELECT COUNT(*) FROM audit_log WHERE action = 'audit.export' AND result
 [ "$n" = 1 ] || fail "failed audit export: $n entries"
 stop read
 n=$(sql "SELECT COUNT(*) FROM audit_log WHERE action = 'audit.export' AND channel = 'rest' AND json_extract(CAST(params AS TEXT), '\$.count') > 0 AND json_extract(CAST(params AS TEXT), '\$.last_seq') >= json_extract(CAST(params AS TEXT), '\$.first_seq')")
-[ "$n" = 3 ] || fail "audit.export entries: $n, expected 3"
+[ "$n" = 5 ] || fail "audit.export entries: $n, expected 5"
 n=$(sql "SELECT COUNT(*) FROM audit_log WHERE action = 'audit.export' AND json_extract(CAST(params AS TEXT), '\$.count') = $lines AND json_extract(CAST(params AS TEXT), '\$.after') = 0")
 [ "$n" = 1 ] || fail "audit.export of the whole log: count $lines expected"
 ok "D2 /audit is the export of --audit-export, audited, nothing signed"
@@ -562,7 +614,7 @@ ok "D2 /audit is the export of --audit-export, audited, nothing signed"
 xs_config listen/port "$PORT" database/path "$(xs_str "$DB")" \
     tls/cert "$(xs_str "$P/server.pem")" tls/key "$(xs_str "$P/server.key")" \
     tls/client_ca "$(xs_str "$P/ca.pem")" tls/client_crl "$(xs_str "$P/ca.crl.pem")" \
-    limits/job_timeout_s 3 limits/worker_threads 2 limits/queue_max 8 \
+    limits/job_timeout_s 3 limits/worker_threads 3 limits/queue_max 8 \
     roles "[ $(xs_role ca-admin "\"client_certs\": [ $(cc admin) ]"),
              $(xs_role auditor "\"client_certs\": [ $(cc auditor) ]") ]" > "$WORK/xca-server.json" ||
     die "no configuration"
@@ -633,6 +685,111 @@ held=$(sql "SELECT COALESCE(SUM(json_extract(CAST(params AS TEXT), '\$.suppresse
 [ $((single + held)) = 12 ] || fail "refused handshakes: $single entries and $held counted, expected 12"
 [ "$held" -gt 0 ] || fail "refused handshakes: none counted, the job queue was not kept free"
 ok "E the database worker is busy"
+
+
+# === F. threads that wait for the database, and a reload before a read ===================
+# open <n> <cert>: a kept connection that has its auth.login; say <n> <target>: a
+# request on it; hangup <n>
+open() {
+    rm -f "$WORK/pipe$1"
+    mkfifo "$WORK/pipe$1"
+    timeout 90 "$OPENSSL" s_client -quiet -connect "127.0.0.1:$PORT" -CAfile "$P/ca.pem" \
+        -cert "$P/$2.pem" -key "$P/$2.key" < "$WORK/pipe$1" > "$R/open$1" 2> /dev/null &
+    eval "open$1=\$!"
+    eval "exec $1> \"$WORK/pipe$1\""
+    say "$1" /v1/status
+    for _ in $(seq 1 60); do grep -q '"actor"\|"database"' "$R/open$1" && return; sleep 0.5; done
+    fail "no first answer on connection $1: $(cat "$R/open$1")"
+}
+say() { printf 'GET %s HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n' "$2" >&"$1"; }
+hangup() {
+    eval "exec $1>&-"
+    eval "kill \$open$1" 2> /dev/null
+    eval "wait \$open$1" 2> /dev/null
+}
+# hold <seconds>: the database is locked when it returns
+hold() {
+    "$SQL_EXEC" "$DB" -c "BEGIN IMMEDIATE" -c "SELECT 'locked'" --sleep "$1" -c "COMMIT" > "$WORK/hold.out" 2>&1 &
+    hold=$!
+    for _ in $(seq 1 100); do grep -q locked "$WORK/hold.out" && return; sleep 0.1; done
+    fail "the database is not locked: $(cat "$WORK/hold.out")"
+}
+# conf <job timeout> <role of admin>
+conf() {
+    xs_config listen/port "$PORT" database/path "$(xs_str "$DB")" \
+        tls/cert "$(xs_str "$P/server.pem")" tls/key "$(xs_str "$P/server.key")" \
+        tls/client_ca "$(xs_str "$P/ca.pem")" tls/client_crl "$(xs_str "$P/ca.crl.pem")" \
+        limits/job_timeout_s "$1" limits/worker_threads 4 \
+        roles "[ $(xs_role "$2" "\"client_certs\": [ $(cc admin) ]"),
+                 $(xs_role auditor "\"client_certs\": [ $(cc auditor) ]") ]" > "$WORK/xca-server.json" ||
+        die "no configuration"
+}
+conf 4 ca-admin
+start places
+hold 8
+# four threads: three may wait, two of them for one identity
+jobs=""
+for i in $(seq 1 8); do
+    get "$R/place$i" auditor /v1/status &
+    jobs="$jobs $!"
+done
+sleep 1
+t0=$(date +%s)
+get "$R/place-health" admin /v1/health
+expect "health while reads wait" "$R/place-health" 200
+[ $(($(date +%s) - t0)) -le 2 ] || fail "waiting reads held every thread: health after $(($(date +%s) - t0)) s"
+get "$R/place-admin" admin /v1/status
+expect "another identity has a place" "$R/place-admin" 503 job_timeout
+# shellcheck disable=SC2086
+wait $jobs "$hold"
+full=0
+for i in $(seq 1 8); do
+    code_is "$R/place$i" queue_full || continue
+    full=$((full + 1))
+    [ "$(header "$R/place$i" retry-after)" = 1 ] || fail "queue_full without Retry-After"
+done
+[ "$full" = 6 ] || fail "$full of 8 requests of one identity had no place, expected 6"
+get "$R/place-free" auditor /v1/status
+expect "the places are free again" "$R/place-free" 200
+ok "F1 places of the waiting threads"
+
+# one verification of the whole log at a time
+open 4 auditor
+open 5 auditor
+hold 3
+get "$R/verify-block" admin /v1/status &
+block=$!
+sleep 0.5
+say 4 /v1/audit/verify
+sleep 0.5
+say 5 /v1/audit/verify
+for _ in $(seq 1 20); do grep -q 'verification' "$R/open5" && break; sleep 0.1; done
+grep -q 'Another verification' "$R/open5" || fail "a second verification was not refused: $(tail -c 300 "$R/open5")"
+wait "$block" "$hold"
+for _ in $(seq 1 60); do grep -q '"entries"' "$R/open4" && break; sleep 0.5; done
+say 5 /v1/audit/verify
+for _ in $(seq 1 60); do grep -q '"entries"' "$R/open5" && break; sleep 0.5; done
+grep -q '"entries"' "$R/open5" || fail "no verification after the first one: $(tail -c 300 "$R/open5")"
+hangup 4
+hangup 5
+stop places
+ok "F2 one verification at a time"
+
+# a read that waited behind a reload has the rights of the new configuration
+conf 20 auditor
+start reload
+open 4 admin
+conf 20 ca-admin
+hold 4
+kill -HUP "$PID"
+sleep 1
+say 4 /v1/audit/verify
+wait "$hold"
+for _ in $(seq 1 60); do grep -q '"forbidden"\|"entries"' "$R/open4" && break; sleep 0.5; done
+grep -q '"forbidden"' "$R/open4" || fail "a read behind a reload ran with the old role: $(tail -c 300 "$R/open4")"
+hangup 4
+stop reload
+ok "F3 a read behind a reload"
 
 [ "$fails" -eq 0 ] || { log "FAIL: $fails check(s)"; exit 1; }
 log "ok: xca-server read resources"
