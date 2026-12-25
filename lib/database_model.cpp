@@ -8,6 +8,7 @@
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
+#include <QTemporaryFile>
 #include <QDebug>
 
 #include "XcaWarningCore.h"
@@ -37,11 +38,23 @@
 #include "db_temp.h"
 #include "audit.h"
 #include "cert_index.h"
+#include "staged_file.h"
 #include "test_seams.h"
+
+#ifdef Q_OS_WIN
+#include <io.h>
+#else
+#include <cerrno>
+#include <cstring>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 xca_db Database;
 
 bool database_model::refuse_schema_upgrade = false;
+bool database_model::create_remote_tables = false;
 bool database_model::open_without_password = false;
 bool database_model::read_only = false;
 
@@ -126,22 +139,117 @@ static unsigned bxcSchemaVersion()
 	return q.next() ? q.value(0).toUInt() : 0;
 }
 
+/* The data of an open file on the disk; the reason if that fails */
+static QString syncFile(QFile &file)
+{
+#ifdef Q_OS_WIN
+	if (::_commit(file.handle()) == 0)
+		return QString();
+#else
+	if (::fsync(file.handle()) == 0)
+		return QString();
+#endif
+	return QString::fromLocal8Bit(strerror(errno));
+}
+
+#ifndef Q_OS_WIN
+/* The copy holds the keys: for the users of the database and nobody else
+ * (BTD-346). Without its group, or with an ACL that says who they are, for
+ * the owner of the copy only. Nothing here stops the migration. */
+static void shareCopy(QFile &source, QFile &file, const QString &name)
+{
+	struct stat db, st;
+	if (::fstat(source.handle(), &db) != 0 ||
+	    ::fstat(file.handle(), &st) != 0)
+		return;
+	bool group = st.st_gid == db.st_gid;
+	if ((!group || st.st_uid != db.st_uid) &&
+	    !StagedFile::faultAt(StagedFile::owner_check, name))
+		group = ::fchown(file.handle(), db.st_uid, db.st_gid) == 0 ||
+			::fchown(file.handle(), uid_t(-1), db.st_gid) == 0 ||
+			group;
+	mode_t mode = db.st_mode & 0777;
+	if (!group || DatabaseLock::hasAcl(source.fileName()))
+		mode = (mode & 0700) | 0600;
+	if (StagedFile::faultAt(StagedFile::recheck, name) ||
+	    ::fchmod(file.handle(), mode) != 0)
+		qWarning().noquote() << "The copy" << name
+			<< "of the database stays readable for its owner only";
+}
+
+/* The new name on the disk, best effort: some file systems refuse it */
+static void syncDirectoryOf(const QString &name)
+{
+	int fd = ::open(QFile::encodeName(QFileInfo(name).absolutePath())
+			.constData(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	if (fd < 0)
+		return;
+	(void)::fsync(fd);
+	::close(fd);
+}
+#endif
+
 /* A copy of the SQLite file before its schema is migrated, next to it
- * as <file>.bak-<UTC time> (BTD-70): no migration without the copy.
- * Remote databases are migrated as before. */
-void database_model::backupBeforeMigration()
+ * as <file>.bak-<UTC time> (BTD-70): no migration without the copy, which
+ * is on the disk before the first change of the database. Returns its
+ * name; the caller removes it if the migration is not committed.
+ * Remote databases are migrated as before.
+ * It runs under the write lock of the migration. source is the open
+ * database file and belongs to the caller, who closes it only after the
+ * transaction: POSIX drops all locks of the process on a file as soon as
+ * any descriptor of that file is closed, also those of SQLite, and then
+ * another process writes in the middle of the migration (BTD-346). For
+ * the same reason nothing else may open and close the file until then. */
+QString database_model::backupBeforeMigration(QFile &source)
 {
 	if (isRemoteDB(dbName))
-		return;
+		return QString();
 	QString copy = QString("%1.bak-%2").arg(dbName).arg(
 		QDateTime::currentDateTimeUtc().toString("yyyyMMddTHHmmss"));
-	if (!QFile::copy(dbName, copy))
+	/* readable for the owner only until it is complete and has its name;
+	 * rename() refuses an existing file */
+	QTemporaryFile file(dbName + ".XXXXXX.tmp");
+	auto failed = [&](const QString &reason) {
 		throw errorEx(tr("No copy of the database '%1' could be written "
-			"to '%2' before its schema upgrade; it was not upgraded")
-			.arg(dbName, copy));
+			"to '%2' before its schema upgrade; it was not "
+			"upgraded: %3").arg(dbName, copy, reason));
+	};
+	if (!source.open(QIODevice::ReadOnly))
+		failed(source.errorString());
+	if (!file.open())
+		failed(file.errorString());
+	while (!source.atEnd()) {
+		QByteArray part = source.read(1 << 20);
+		if (part.isEmpty())
+			failed(source.errorString());
+		if (file.write(part) != part.size())
+			failed(file.errorString());
+	}
+	if (!file.flush())
+		failed(file.errorString());
+	if (file.size() != source.size())
+		failed(tr("it is incomplete"));
+#ifdef Q_OS_WIN
+	(void)file.setPermissions(source.permissions());
+#else
+	shareCopy(source, file, copy);
+#endif
+	QString reason = StagedFile::faultAt(StagedFile::sync, copy) ?
+		QString("EIO") : syncFile(file);
+	if (!reason.isEmpty())
+		failed(reason);
+	if (!file.rename(copy))
+		failed(file.errorString());
+	file.setAutoRemove(false);
+#ifndef Q_OS_WIN
+	syncDirectoryOf(copy);
+#endif
 	qInfo().noquote() << "Database copied to" << copy
 		<< "before the schema upgrade";
+	return copy;
 }
+
+static bool schemaUpgradeNeeded();
 
 QSqlError database_model::initSqlDB()
 {
@@ -171,9 +279,28 @@ QSqlError database_model::initSqlDB()
 	if (detect_provider() == "MARIADB")
 		b64_blob = "LONGTEXT";
 
+	/* before the transaction, so closed after it: backupBeforeMigration() */
+	QFile source(dbName);
+	/* The copy of a migration that was rolled back: the database is as
+	 * it was, and a server that is started again and again would fill
+	 * the disk with copies (BTD-346) */
+	struct UnusedCopy {
+		QString name{};
+		~UnusedCopy()
+		{
+			if (!name.isEmpty())
+				QFile::remove(name);
+		}
+	} copy;
 	Transaction;
+	/* Another process keeps the write lock: no reason to refuse a
+	 * database that needs no migration */
 	if (!TransBegin())
-		return db.lastError();
+		return schemaUpgradeNeeded() ? DbTransaction::lastFailure() :
+			QSqlError();
+	/* The settings were read before this process had the write lock;
+	 * another one may have migrated them since (BTD-346) */
+	Settings.clear();
 
 	bool existing = XSqlQuery::schemaVersion() > 0;
 	bool auditCreated = false;
@@ -191,7 +318,11 @@ QSqlError database_model::initSqlDB()
 				.arg(XSqlQuery::schemaVersion())
 				.arg(bxcSchemaVersion()));
 		}
-		backupBeforeMigration();
+		copy.name = backupBeforeMigration(source);
+#ifdef BXC_PKI_TEST_SEAMS
+		if (TestSeams::duringMigration)
+			TestSeams::duringMigration();
+#endif
 	}
 
 	for (;;) {
@@ -245,9 +376,10 @@ QSqlError database_model::initSqlDB()
 		AuditLog::writeBaseline();
 
 	if (!TransCommit())
-		return QSqlError(QString(), QObject::tr("Failed to commit "
-			"the database schema update"),
-			QSqlError::TransactionError);
+		return QSqlError(DbTransaction::lastFailure().databaseText(),
+			QObject::tr("Failed to commit the database schema "
+			"update"), QSqlError::TransactionError);
+	copy.name.clear();
 	return QSqlError();
 }
 
@@ -289,15 +421,23 @@ static void migratePkcs12Default(bool existing)
 {
 	if (Settings["pkcs12_migrated"])
 		return;
-	QString old = Settings["pkcs12_enc_algo"];
-	bool migrate = existing && !Settings["pkcs12_keep_legacy"] &&
-		encAlgo(old).getEncAlgoNid() ==
-			NID_pbe_WithSHA1And3_Key_TripleDES_CBC;
+	bool migrate = false;
 	QString algo = encAlgo::getBuiltinDefault().name();
 	try {
 		Transaction;
 		if (!TransBegin())
 			return;
+		/* as they are under the write lock: another process may
+		 * have been quicker (BTD-346) */
+		Settings.clear();
+		if (Settings["pkcs12_migrated"]) {
+			TransRollback();
+			return;
+		}
+		QString old = Settings["pkcs12_enc_algo"];
+		migrate = existing && !Settings["pkcs12_keep_legacy"] &&
+			encAlgo(old).getEncAlgoNid() ==
+				NID_pbe_WithSHA1And3_Key_TripleDES_CBC;
 		if (migrate) {
 			Settings["pkcs12_enc_algo"] = algo;
 			AuditLog::append(ServiceContext::localUser(
@@ -455,6 +595,11 @@ database_model::database_model(const QString &name, const Passwd &pass)
 		 * leaves it as it was. A new one needs its tables before the
 		 * new password can be stored. (BTD-117) */
 		bool existing = XSqlQuery::schemaVersion() > 0;
+		if (!existing && isRemoteDB(dbName) && !create_remote_tables)
+			throw serviceError("no_database", tr(
+				"The database '%1' has no tables of this program; "
+				"check its name and prefix. bxc-pki init, bxc-pki "
+				"bootstrap or the GUI creates them.").arg(dbName));
 		if (!existing)
 			initSchema();
 		result = initPass(dbName, Settings["pwhash"]);
@@ -905,6 +1050,30 @@ void database_model::pwhashUpgrade()
 	}
 }
 
+/* The password of a new database. Another process may have created the same
+ * one while this one asked: its password counts, and a different one here
+ * would encrypt keys that nobody can open (BTD-346). */
+void database_model::storeNewPass()
+{
+	Transaction;
+	TransThrow();
+	Settings.clear();
+	QString stored = Settings["pwhash"];
+	if (!stored.isEmpty()) {
+		TransRollback();
+		if (pki_evp::sha512passwT(keys.password, stored) != stored)
+			throw secretError(secretError::rejected, tr(
+				"Another program has just created the database "
+				"'%1' with a different password; nothing was "
+				"changed").arg(compressFilename(dbName)),
+				pass_info::DatabasePassword);
+		keys.passHash = stored;
+		return;
+	}
+	Settings["pwhash"] = keys.passHash;
+	TransCommitThrow();
+}
+
 enum open_result database_model::initPass(const QString &dbName, const QString &passhash)
 {
 	QString salt, pass;
@@ -928,7 +1097,7 @@ enum open_result database_model::initPass(const QString &dbName, const QString &
 			return result;
 		salt = Entropy::makeSalt();
 		keys.passHash = pki_evp::sha512passwT(keys.password, salt);
-		Settings["pwhash"] = keys.passHash;
+		storeNewPass();
 	} else if (!open_without_password) {
 		/* A given password is read and compared even if the current
 		 * one (empty at first) already matches: on a database with an

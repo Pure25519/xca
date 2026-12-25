@@ -286,6 +286,8 @@ static void openDatabase(const Command &cmd, CommandContext &ctx)
 		sqlpw = h->secret(pass_info::SqlPassword);
 	/* Without --password only public objects can be read (BTD-78) */
 	database_model::open_without_password = !pw;
+	/* and the tables of an empty remote one (BTD-346) */
+	database_model::create_remote_tables = cmd.createsDatabase && !ctx.plan;
 	ServiceContext::processChannel = ServiceContext::cli;
 	try {
 		Database.open(ctx.database, sqlpw);
