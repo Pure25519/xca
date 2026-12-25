@@ -12,6 +12,7 @@
 #include <QRegularExpression>
 
 #include "lib/database_model.h"
+#include "lib/issuer_state.h"
 #include "lib/db_temp.h"
 #include "lib/json_report.h"
 #include "lib/pki_key.h"
@@ -71,11 +72,17 @@ void ResultCollector::planned(const QString &type, const QString &name)
 	objects.append(o);
 }
 
-void ResultCollector::plannedCertificate(const IssuanceSpec &spec)
+void ResultCollector::plannedCertificate(const IssuanceSpec &spec,
+				const extList *extensions)
 {
 	planned("certificate", spec.name);
 	QJsonObject o = objects.last().toObject();
 	addCap(o, spec);
+	if (extensions) {
+		STACK_OF(X509_EXTENSION) *sk = extensions->getStack();
+		o["extensions"] = JsonReport::extensionList(sk);
+		sk_X509_EXTENSION_pop_free(sk, X509_EXTENSION_free);
+	}
 	objects.replace(objects.size() - 1, o);
 }
 
@@ -172,6 +179,16 @@ QString ResultCollector::text() const
 				"requested %1)")
 				.arg(o["requested_not_after"].toString());
 		s += "\n";
+		for (const QJsonValue &x : o["extensions"].toArray()) {
+			QJsonObject e = x.toObject();
+			/* a value of a foreign request: no line break or
+			 * escape sequence reaches the terminal */
+			static const QRegularExpression control(
+				"[\\x00-\\x1f\\x7f-\\x9f]");
+			s += QString("  %1%2: %3\n").arg(e["name"].toString(),
+				e["critical"].toBool() ? " critical" : "",
+				e["value"].toString().replace(control, " "));
+		}
 	}
 	QJsonObject b = extra["bootstrap"].toObject();
 	/* bootstrap reports its objects in its own member, not in objects:
@@ -287,6 +304,13 @@ QString ResultCollector::bootstrapText(const QJsonObject &b)
 /* --plan (BTD-41 review of xca#54): the handlers check and sign nothing;
  * the transaction only guards against a write. One audit entry cli.plan
  * records the run, success or failure, after the rollback. */
+QString incompleteText()
+{
+	return QObject::tr("CA certificates with the same name and key do "
+		"not hold the same revocations; the next command that writes "
+		"completes them");
+}
+
 static void runPlan(CommandContext &ctx,
 		const QList<std::function<void(CommandContext &)> > &steps)
 {
@@ -315,6 +339,9 @@ static void runPlan(CommandContext &ctx,
 		 * writing process and on a read-only database (BTD-274) */
 		ReadTransaction;
 		TransThrow();
+		if (IssuerState::incomplete())
+			ctx.result->warning("revocations_incomplete",
+				incompleteText());
 		for (const auto &step : steps)
 			step(ctx);
 		TransRollback();
@@ -410,6 +437,20 @@ static void rolledBack(CommandContext &ctx, AuditFailureCapture &capture,
 			QString(), params, code);
 }
 
+static void healIssuers(CommandContext &ctx)
+{
+	if (database_model::read_only ||
+	    !ServiceContext::processPasswordVerified)
+		return;
+	QStringList restored = IssuerState::heal(ctx.svc);
+	if (restored.isEmpty() || !ctx.result)
+		return;
+	ctx.result->warning("revocations_restored",
+			IssuerState::restoredText(restored));
+	ctx.result->set("restored_revocations",
+			QJsonArray::fromStringList(restored));
+}
+
 void runInTransaction(CommandContext &ctx,
 		const QList<std::function<void(CommandContext &)> > &steps)
 {
@@ -424,6 +465,9 @@ void runInTransaction(CommandContext &ctx,
 	try {
 		Transaction;
 		TransThrow();
+		/* the first opening that may write repairs, before the
+		 * command reads what it works on (BTD-342) */
+		healIssuers(ctx);
 		for (const auto &step : steps)
 			step(ctx);
 		if (!TransCommit())

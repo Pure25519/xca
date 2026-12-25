@@ -6,6 +6,7 @@
  */
 
 #include "db_x509.h"
+#include "issuer_state.h"
 #include "db_x509req.h"
 #include "db_crl.h"
 #include "pki_x509.h"
@@ -31,6 +32,7 @@
 #include "staged_file.h"
 
 #include <QCoreApplication>
+#include <QSet>
 #include <algorithm>
 #include <optional>
 #include <QRegularExpression>
@@ -190,13 +192,14 @@ void db_x509::inToCont(pki_base *pki)
 			continue;
 		foreach(pki_base *b, other->getChildItems()) {
 			pki_x509 *child = dynamic_cast<pki_x509*>(b);
-			if (!child)
+			/* one that names the other certificate by issuer
+			 * and serial stays there (BTD-342) */
+			if (!child || !child->verify_only(cert))
 				continue;
 			keep(child);
 			child->delSigner(other);
 			childs << child;
 		}
-		revList.merge(other->getRevList());
 	}
 	/* Search rootItem childs, whether they are ours */
 	foreach(pki_base *b, treeItem->getChildItems()) {
@@ -207,6 +210,13 @@ void db_x509::inToCont(pki_base *pki)
 			keep(child);
 			childs << child;
 		}
+	}
+	/* A CA gets its revocations from IssuerState (BTD-342), with an
+	 * audit entry each: verify() must not copy the ones the childs
+	 * still carry from another certificate item */
+	if (cert->isCA()) {
+		foreach(pki_x509 *child, childs)
+			child->setRevoked(x509rev());
 	}
 	/* move collected childs to us */
 	XSqlQuery q;
@@ -227,6 +237,8 @@ void db_x509::inToCont(pki_base *pki)
 			revokedChilds << child->getRevocation();
 	}
 	q.finish();
+	/* what the childs bring; the revocations of the other generations
+	 * follow once cert is stored (IssuerState, BTD-342) */
 	revList.merge(revokedChilds);
 	cert->setRevocations(revList);
 
@@ -367,7 +379,12 @@ pki_base *db_x509::insert(pki_base *item)
 		delete cert;
 		return NULL;
 	}
-	return insertPKI(cert);
+	Transaction;
+	TransThrow();
+	pki_base *stored = insertPKI(cert);
+	IssuerState::certificateStored(cert);
+	TransCommitThrow();
+	return stored;
 }
 
 void db_x509::markRequestSigned(pki_x509req *req, pki_x509 *cert)
@@ -912,8 +929,18 @@ static void orderExtensions(const QList<int> &order, pki_x509 *cert)
 				take_openssl_errors()));
 }
 
+extList db_x509::plannedExtensions(const IssuanceSpec &spec)
+{
+	AuditParams params;
+	extList el;
+	issue(spec, params, ServiceContext(ServiceContext::cli, QString()),
+		QString(), &el);
+	return el;
+}
+
 pki_x509 *db_x509::issue(const IssuanceSpec &spec, AuditParams &params,
-			const ServiceContext &ctx, const QString &action)
+			const ServiceContext &ctx, const QString &action,
+			extList *planned)
 {
 	pki_x509 *cert = nullptr, *stored = nullptr, *signcert;
 	pki_key *signkey, *clientkey = spec.key, *tempkey = nullptr;
@@ -1061,6 +1088,13 @@ pki_x509 *db_x509::issue(const IssuanceSpec &spec, AuditParams &params,
 	if (!named.policies.isEmpty())
 		params.set("policy_result", "pass");
 
+	if (planned) {
+		planned->setStack(X509_get0_extensions(cert->getCert()));
+		delete cert;
+		delete tempkey;
+		return nullptr;
+	}
+
 	// the serial only once every check passed
 	cert->setSerial(spec.keepSerial && spec.predecessor ?
 			spec.predecessor->getSerial() :
@@ -1130,7 +1164,10 @@ pki_x509 *db_x509::issue(const IssuanceSpec &spec, AuditParams &params,
 	TransCommitThrow();
     }
     catch (...) {
-	delete cert;
+	/* an outer transaction still holds a stored certificate and
+	 * frees it after its rollback */
+	if (cert && !isStored(cert))
+		delete cert;
 	delete tempkey;
 	/* rolled back and unstored: the object is ours again (BTD-130) */
 	if (stored && !isStored(stored))
@@ -1190,13 +1227,11 @@ static pki_key *renewalSigningKey(const RenewalSpec &r)
 	return r.newKey ? r.newKey : r.predecessor->getRefKey();
 }
 
-QList<pki_x509 *> db_x509::renew(const ServiceContext &ctx,
-			const QList<RenewalSpec> &specs)
+void db_x509::unlockRenewalKeys(const ServiceContext &ctx,
+			const QList<RenewalSpec> &specs, KeyUnlock &unlock)
 {
-	QList<pki_x509 *> renewed;
 	/* every signing key before the transaction: no prompt while the
 	 * database is locked (BTD-273) */
-	KeyUnlock unlock;
 	for (const RenewalSpec &r : specs) {
 		try {
 			unlock.add(renewalSigningKey(r));
@@ -1212,6 +1247,14 @@ QList<pki_x509 *> db_x509::renew(const ServiceContext &ctx,
 			throw;
 		}
 	}
+}
+
+QList<pki_x509 *> db_x509::renew(const ServiceContext &ctx,
+			const QList<RenewalSpec> &specs)
+{
+	QList<pki_x509 *> renewed;
+	KeyUnlock unlock;
+	unlockRenewalKeys(ctx, specs, unlock);
 	/* the failure entry of a renewal is written inside this
 	 * transaction and rolled back with it: kept and written again
 	 * after the rollback, unless a caller's transaction (the command
@@ -1521,84 +1564,6 @@ static a1time wholeSeconds(const a1time &t)
 				QTimeZone::utc()));
 }
 
-namespace {
-/* A row of the revocations table with its serial as stored: rows of
- * older databases need not be written like a1int::toHex() */
-class revocationRow
-{
-  public:
-	QString serial{};
-	x509rev rev{};
-};
-}
-
-static QList<revocationRow> revocationRows(const QVariant &caId)
-{
-	QList<revocationRow> rows;
-	XSqlQuery q;
-
-	SQL_PREPARE(q, "SELECT serial, date, invaldate, crlNo, reasonBit "
-			"FROM revocations WHERE caId=?");
-	q.bindValue(0, caId);
-	execOrThrow(q);
-	while (q.next()) {
-		revocationRow row;
-		row.serial = q.value(0).toString();
-		row.rev = x509rev(q.record());
-		rows << row;
-	}
-	return rows;
-}
-
-static int indexOfSerial(const QList<revocationRow> &rows, const a1int &serial)
-{
-	for (int i = 0; i < rows.size(); i++) {
-		if (rows[i].rev.getSerial() == serial)
-			return i;
-	}
-	return -1;
-}
-
-static void insertRevocation(const QVariant &caId, x509rev rev)
-{
-	XSqlQuery q;
-
-	SQL_PREPARE(q, "INSERT INTO revocations "
-			"(caId, serial, date, invaldate, crlNo, reasonBit) "
-			"VALUES (?,?,?,?,?,?)");
-	q.bindValue(0, caId);
-	rev.executeQuery(q);
-	if (q.lastError().isValid())
-		throwSqlError(q.lastError(), QObject::tr("The revocation "
-			"could not be stored"));
-}
-
-/* Reason and dates only: the CRL number of the first appearance stays */
-static void updateRevocation(const QVariant &caId, const QString &serial,
-				const x509rev &rev)
-{
-	XSqlQuery q;
-
-	SQL_PREPARE(q, "UPDATE revocations SET date=?, invaldate=?, "
-			"reasonBit=? WHERE caId=? AND serial=?");
-	q.bindValue(0, rev.getDate().toPlain());
-	q.bindValue(1, rev.getInvalDate().toPlain());
-	q.bindValue(2, rev.getReasonBit());
-	q.bindValue(3, caId);
-	q.bindValue(4, serial);
-	execOrThrow(q);
-}
-
-static void deleteRevocation(const QVariant &caId, const QString &serial)
-{
-	XSqlQuery q;
-
-	SQL_PREPARE(q, "DELETE FROM revocations WHERE caId=? AND serial=?");
-	q.bindValue(0, caId);
-	q.bindValue(1, serial);
-	execOrThrow(q);
-}
-
 /* The state AuditLog::verify() recomputes the row from */
 static AuditParams revocationParams(const pki_x509 *ca, const QString &serial,
 				const x509rev &rev)
@@ -1616,22 +1581,6 @@ static AuditParams revocationParams(const pki_x509 *ca, const QString &serial,
 static QString itemId(const pki_base *pki)
 {
 	return pki ? pki->getSqlItemId().toString() : QString();
-}
-
-/* The revocation state of the certificates of ca in memory */
-static void refreshRevocations(pki_x509 *ca)
-{
-	x509revList list = ca->getRevList();
-
-	foreach(pki_base *p, ca->getChildItems()) {
-		pki_x509 *cert = dynamic_cast<pki_x509 *>(p);
-		if (!cert)
-			continue;
-		x509rev rev;
-		rev.setSerial(cert->getSerial());
-		int i = list.indexOf(rev);
-		cert->setRevoked(i == -1 ? x509rev() : list[i]);
-	}
 }
 
 void db_x509::revoke(const ServiceContext &ctx, pki_x509 *cert,
@@ -1676,16 +1625,14 @@ void db_x509::revoke(const ServiceContext &ctx, pki_x509 *cert,
 				tr("The invalidity date %1 is after the revocation date %2")
 					.arg(rev.getInvalDate().toPrettyGMT())
 					.arg(rev.getDate().toPrettyGMT()));
-		if (cert->isRevoked() || indexOfSerial(revocationRows(
-				ca->getSqlItemId()), rev.getSerial()) != -1)
+		if (cert->isRevoked() ||
+		    IssuerState::isRevoked(ca, rev.getSerial()))
 			throw serviceError("already_revoked",
 				tr("The certificate '%1' is already revoked")
 					.arg(cert->getIntName()));
-		insertRevocation(ca->getSqlItemId(), rev);
-		AuditLog::append(ctx, AuditLog::actionRevoke, "certificate",
-				itemId(cert), params);
+		IssuerState::revoke(ctx, ca, rev, cert);
+		IssuerState::refresh(ca);
 	});
-	refreshRevocations(ca);
 }
 
 void db_x509::unrevoke(const ServiceContext &ctx, pki_x509 *cert)
@@ -1707,24 +1654,28 @@ void db_x509::unrevoke(const ServiceContext &ctx, pki_x509 *cert)
 			throw serviceError("unknown_issuer",
 				tr("The issuer of '%1' is not in the database")
 					.arg(cert->getIntName()));
-		QList<revocationRow> rows = revocationRows(ca->getSqlItemId());
-		int i = indexOfSerial(rows, cert->getSerial());
-		if (i == -1)
+		if (!IssuerState::isRevoked(ca, cert->getSerial()))
 			throw serviceError("not_revoked",
 				tr("The certificate '%1' is not revoked")
 					.arg(cert->getIntName()));
-		deleteRevocation(ca->getSqlItemId(), rows[i].serial);
-		AuditParams p = AuditParams::unrevocation(
-			ca->getSqlItemId().toLongLong(), rows[i].serial);
-		p.set("name", cert->getIntName());
-		AuditLog::append(ctx, AuditLog::actionUnrevoke, "certificate",
-				itemId(cert), p);
+		IssuerState::unrevoke(ctx, ca, cert->getSerial(), cert);
+		IssuerState::refresh(ca);
 	});
-	refreshRevocations(ca);
+}
+
+static QStringList revocationTexts(const x509revList &list)
+{
+	QStringList texts;
+	for (const x509rev &r : list)
+		texts << QString("%1 %2 %3 %4").arg(r.getSerial().toHex(),
+			r.getDate().toPlain(), r.getInvalDate().toPlain())
+			.arg(r.getReasonBit());
+	texts.sort();
+	return texts;
 }
 
 void db_x509::setRevocations(const ServiceContext &ctx, pki_x509 *ca,
-			const x509revList &list)
+			const x509revList &list, const x509revList *opened)
 {
 	AuditParams params;
 
@@ -1739,8 +1690,8 @@ void db_x509::setRevocations(const ServiceContext &ctx, pki_x509 *ca,
 		if (!ca || !ca->isCA())
 			throw serviceError("issuer_not_ca",
 				tr("Revocations need a CA certificate"));
-		QVariant caId = ca->getSqlItemId();
 		QList<x509rev> wanted;
+		QSet<QString> listed;
 		for (x509rev rev : list) {
 			if (rev.getSerial() == a1int(0L))
 				throw serviceError("invalid_serial",
@@ -1749,7 +1700,7 @@ void db_x509::setRevocations(const ServiceContext &ctx, pki_x509 *ca,
 			if (rev.getReasonBit() < 0)
 				throw serviceError("invalid_reason",
 					tr("Unknown revocation reason"));
-			if (wanted.contains(rev))
+			if (listed.contains(rev.getSerial().toHex()))
 				throw serviceError("duplicate_serial",
 					tr("The serial number %1 is listed twice")
 						.arg(rev.getSerial().toHex()));
@@ -1758,40 +1709,19 @@ void db_x509::setRevocations(const ServiceContext &ctx, pki_x509 *ca,
 			rev.setDate(wholeSeconds(rev.getDate()));
 			rev.setInvalDate(wholeSeconds(rev.getInvalDate()));
 			rev.setCrlNo(0);
+			listed << rev.getSerial().toHex();
 			wanted << rev;
 		}
-		for (const revocationRow &row : revocationRows(caId)) {
-			pki_x509 *cert = ca->getBySerial(row.rev.getSerial());
-			int i = wanted.indexOf(row.rev);
-			if (i == -1) {
-				deleteRevocation(caId, row.serial);
-				AuditLog::append(ctx, AuditLog::actionUnrevoke,
-					"certificate", itemId(cert),
-					AuditParams::unrevocation(
-						caId.toLongLong(), row.serial));
-				continue;
-			}
-			x509rev rev = wanted.takeAt(i);
-			/* a CRL already published this revocation date */
-			if (row.rev.getCrlNo())
-				rev.setDate(row.rev.getDate());
-			rev.setCrlNo(row.rev.getCrlNo());
-			if (rev.identical(row.rev))
-				continue;
-			updateRevocation(caId, row.serial, rev);
-			AuditLog::append(ctx, AuditLog::actionRevoke,
-				"certificate", itemId(cert),
-				revocationParams(ca, row.serial, rev));
-		}
-		for (const x509rev &rev : wanted) {
-			insertRevocation(caId, rev);
-			AuditLog::append(ctx, AuditLog::actionRevoke,
-				"certificate",
-				itemId(ca->getBySerial(rev.getSerial())),
-				revocationParams(ca, rev.getSerial().toHex(), rev));
-		}
+		/* revoked by another process while the list was edited:
+		 * replacing it would release that (BTD-342) */
+		if (opened && revocationTexts(*opened) !=
+				revocationTexts(ca->getRevList()))
+			throw serviceError("revocations_changed",
+				tr("The revocations have been changed "
+					"meanwhile. Open the list again"));
+		IssuerState::replace(ctx, ca, wanted);
+		IssuerState::refresh(ca);
 	});
-	refreshRevocations(ca);
 }
 
 pki_x509 *db_x509::certBySerial(pki_x509 *issuer, const QString &serial) const

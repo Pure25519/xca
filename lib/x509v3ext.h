@@ -63,6 +63,7 @@ class x509v3ext
 	bool parse_generic(QString *single, QString *adv) const;
     protected:
 	QString parse_critical() const;
+	bool parseConf(QString *single, QString *adv) const;
 	bool parse_certpol(QString *single, QString *adv) const;
 	bool parse_ainfo(QString *single, QString *adv) const;
 	bool parse_Crldp(QString *single, QString *adv) const;

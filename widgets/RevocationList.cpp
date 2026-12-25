@@ -119,7 +119,9 @@ void RevocationList::gencrl()
 	try {
 		Database.model<db_x509>()->setRevocations(
 			ServiceContext::localUser(ServiceContext::gui),
-			issuer, getRevList());
+			issuer, getRevList(), &opened);
+		opened = issuer->getRevList();
+		revList = opened;
 	} catch (errorEx &err) {
 		XCA_ERROR(err);
 		return;
@@ -131,6 +133,7 @@ void RevocationList::setRevList(const x509revList &rl, pki_x509 *iss)
 {
 	issuer = iss;
 	revList = rl;
+	opened = rl;
 	setupRevocationView(certList, revList, issuer);
 }
 

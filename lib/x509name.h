@@ -63,7 +63,11 @@ class x509name
 		X509_NAME *get() const;
 		const X509_NAME *get0() const;
 		QString getMostPopular() const;
-		QString taggedValues() const;
+		/* "n.SN=value" lines for a section of an OpenSSL
+		 * configuration, the values escaped (BTD-369). *ok is false
+		 * if a value cannot be written so; without ok that throws
+		 * serviceError("invalid_string") */
+		QString taggedValues(bool *ok = nullptr) const;
 		QString hash() const;
 		unsigned hashNum() const;
 		bool search(const QRegularExpression &pattern) const;
