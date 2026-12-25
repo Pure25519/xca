@@ -844,11 +844,14 @@ void IssuanceChecks::names(const IssuanceSpec &spec, const pki_x509 *cert,
 		X509_add_ext(names, X509_get_ext(x, at), -1);
 	X509_check_purpose(names, -1, 0);
 	for (const pki_x509 *ca : chain) {
+		int found = 0;
 		NAME_CONSTRAINTS *nc = (NAME_CONSTRAINTS *)X509_get_ext_d2i(
-			ca->getCert(), NID_name_constraints, nullptr, nullptr);
-		if (!nc)
+			ca->getCert(), NID_name_constraints, &found, nullptr);
+		/* -1: none. One that does not decode limits all the same */
+		if (found == -1)
 			continue;
-		int rc = NAME_CONSTRAINTS_check(names, nc);
+		int rc = nc ? NAME_CONSTRAINTS_check(names, nc) :
+				X509_V_ERR_UNSUPPORTED_CONSTRAINT_SYNTAX;
 		/* a host name in the CN counts when no SAN names one */
 		if (rc == X509_V_OK)
 			rc = NAME_CONSTRAINTS_check_CN(names, nc);
@@ -869,11 +872,19 @@ void IssuanceChecks::names(const IssuanceSpec &spec, const pki_x509 *cert,
 	EXTENDED_KEY_USAGE *eku = (EXTENDED_KEY_USAGE *)X509_get_ext_d2i(x,
 			NID_ext_key_usage, nullptr, nullptr);
 	for (const pki_x509 *ca : chain) {
+		int found = 0;
 		EXTENDED_KEY_USAGE *caEku = (EXTENDED_KEY_USAGE *)
 			X509_get_ext_d2i(ca->getCert(), NID_ext_key_usage,
-					nullptr, nullptr);
-		if (!caEku)
+					&found, nullptr);
+		if (found == -1)
 			continue;
+		if (!caEku) {
+			EXTENDED_KEY_USAGE_free(eku);
+			ign_openssl_error();
+			throw serviceError("eku_not_in_issuer",
+				tr("The extended key usage of the CA '%1' does not decode")
+				.arg(name(ca)));
+		}
 		QSet<int> allowed;
 		for (int i = 0; i < sk_ASN1_OBJECT_num(caEku); i++)
 			allowed << OBJ_obj2nid(sk_ASN1_OBJECT_value(caEku, i));

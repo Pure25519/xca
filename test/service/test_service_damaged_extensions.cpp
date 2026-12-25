@@ -25,11 +25,13 @@
 #include "lib/audit.h"
 #include "lib/database_model.h"
 #include "lib/db_crl.h"
+#include "lib/db_key.h"
 #include "lib/db_x509.h"
 #include "lib/db_x509req.h"
 #include "lib/exception.h"
 #include "lib/func_base.h"
 #include "lib/importexport.h"
+#include "lib/issuance.h"
 #include "lib/json_report.h"
 #include "lib/pki_crl.h"
 #include "lib/pki_temp.h"
@@ -48,7 +50,8 @@ class test_service_damaged_extensions : public ServiceTestCase
 
 	/* the extension of nid with these bytes as its value */
 	static X509_EXTENSION *raw(int nid, const QByteArray &value);
-	static QByteArray cert(X509_EXTENSION *ext, const char *cn = "damaged");
+	static QByteArray cert(X509_EXTENSION *ext, const char *cn = "damaged",
+			bool ca = false);
 	static QByteArray request(X509_EXTENSION *ext, X509_ATTRIBUTE *att);
 	/* imports pem; a stored object is read afterwards, also from the
 	 * reopened database */
@@ -68,6 +71,8 @@ class test_service_damaged_extensions : public ServiceTestCase
 	void otherName();
 	void damagedIsNoCa();
 	void issuerNameConstraints();
+	void damagedCaLimits_data();
+	void damagedCaLimits();
 	void keyUsageStaysInTemplate();
 	void longOid_data();
 	void longOid();
@@ -99,7 +104,7 @@ X509_EXTENSION *test_service_damaged_extensions::raw(int nid,
 }
 
 QByteArray test_service_damaged_extensions::cert(X509_EXTENSION *ext,
-				const char *cn)
+				const char *cn, bool ca)
 {
 	X509 *x = X509_new();
 	X509_NAME *n = testName(cn);
@@ -110,6 +115,12 @@ QByteArray test_service_damaged_extensions::cert(X509_EXTENSION *ext,
 	X509_set_issuer_name(x, n);
 	X509_gmtime_adj(X509_getm_notBefore(x), 0);
 	X509_gmtime_adj(X509_getm_notAfter(x), 86400);
+	if (ca) {
+		X509_EXTENSION *bc = raw(NID_basic_constraints,
+				QByteArray::fromHex("30030101ff"));
+		X509_add_ext(x, bc, -1);
+		X509_EXTENSION_free(bc);
+	}
 	X509_add_ext(x, ext, -1);
 	X509_sign(x, testKey(), EVP_sha256());
 	BioByteArray pem;
@@ -491,6 +502,54 @@ void test_service_damaged_extensions::issuerNameConstraints()
 		QByteArray::fromHex("160161")), "leaf"), "leaf.pem");
 	QCOMPARE(leaf.name_constraint_check(&issuer),
 		X509_V_ERR_UNSUPPORTED_CONSTRAINT_SYNTAX);
+}
+
+void test_service_damaged_extensions::damagedCaLimits_data()
+{
+	QTest::addColumn<int>("nid");
+	for (int nid : { NID_name_constraints, NID_ext_key_usage }) {
+		QTest::addRow("%s", OBJ_nid2sn(nid)) << nid;
+	}
+}
+
+/* A limit of the CA that does not decode is no missing limit: nothing is
+ * issued under it */
+void test_service_damaged_extensions::damagedCaLimits()
+{
+	QFETCH(int, nid);
+	BioByteArray keyPem;
+	PEM_write_bio_PrivateKey(keyPem, testKey(), nullptr, nullptr, 0,
+			nullptr, nullptr);
+	ImportSpec in;
+	in.data = cert(raw(nid, damagedValues()["null"]), "limited CA", true) +
+			keyPem.byteArray();
+	in.dataName = "ca.pem";
+	Database.importItems(ctx, in);
+	QCOMPARE(Store.getAll<pki_x509>().size(), 1);
+	pki_x509 *ca = Store.getAll<pki_x509>().first();
+	QVERIFY(ca->getRefKey());
+
+	IssuanceSpec spec;
+	spec.name = "leaf";
+	spec.subject.addEntryByNid(NID_commonName, "leaf");
+	spec.key = Database.model<db_key>()->newKey(ctx,
+			keyjob("EC:prime256v1"), "leaf key");
+	spec.signer = ca;
+	spec.notBefore = a1time(QDateTime::currentDateTimeUtc());
+	spec.notAfter = a1time(QDateTime::currentDateTimeUtc().addSecs(3600));
+	spec.hashAlgo = digest(NID_sha256);
+	spec.extensions.basicCA = ExtensionSpec::bc_not_ca;
+	QString code, text;
+	try {
+		Database.model<db_x509>()->newCert(ctx, spec);
+	} catch (serviceError &err) {
+		code = err.code;
+		text = err.getString();
+	}
+	QCOMPARE(code, nid == NID_name_constraints ?
+		"name_constraints_violation" : "eku_not_in_issuer");
+	QVERIFY2(text.contains("limited CA"), CCHAR(text));
+	QCOMPARE(Store.getAll<pki_x509>().size(), 1);
 }
 
 /* A key usage that does not decode was dropped without a word */
