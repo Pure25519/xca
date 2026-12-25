@@ -402,10 +402,12 @@ disconnect() {
     wait "$open" 2> /dev/null
 }
 say() { printf 'GET %s HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n' "$1" >&4; }
+# the status codes of the connection; a body ends without a newline
+codes() { grep -ao 'HTTP/1.1 [0-9]*' "$WORK/open" | cut -d' ' -f2; }
 # answers <n>: waits up to 15 s until the connection has n answers
 answers() {
     for _ in $(seq 1 75); do
-        [ "$(grep -ac '^HTTP/1.1 ' "$WORK/open")" -ge "$1" ] && return 0
+        [ "$(codes | wc -l)" -ge "$1" ] && return 0
         sleep 0.2
     done
     fail "no answer $1 on the open connection: $(tail -c 300 "$WORK/open")"
@@ -419,8 +421,8 @@ get "$WORK/r11" GET /ready
 say /v1/status
 answers 2
 kill -0 "$LOCK" 2> /dev/null || fail "the lock was gone before the answer"
-[ "$(grep -a '^HTTP/1.1 ' "$WORK/open" | tail -1 | cut -d' ' -f2)" = 200 ] ||
-    fail "a read after /ready while another process writes: $(grep -a '^HTTP/1.1 ' "$WORK/open" | tail -1)"
+[ "$(codes | tail -1)" = 200 ] ||
+    fail "a read after /ready while another process writes: $(codes | tail -1)"
 disconnect
 wait "$LOCK"
 until_code "write lock released" /ready 200 15
