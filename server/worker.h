@@ -80,8 +80,9 @@ class DbWorker: public QThread
 	 * its result; queueFull, stopping and timedOut without waiting
 	 * longer. Any thread but the worker. */
 	JobResult call(Job job, qint64 timeoutS = 0);
-	/* call() for a job that only reads: not started any more once its
-	 * caller has given up waiting */
+	/* call() for a job that is worth nothing without its answer (a read,
+	 * an export): not started any more once its caller has given up
+	 * waiting */
 	JobResult read(Job job, qint64 timeoutS);
 	/* Stops accepting jobs, refuses the queued ones (stopping), lets
 	 * the running job finish, runs last on the worker and waits for the

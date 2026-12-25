@@ -8,6 +8,7 @@
 #include <memory>
 
 #include <QJsonArray>
+#include <QMap>
 #include <QObject>
 #include <QSet>
 #include <QStringList>
@@ -59,37 +60,48 @@ QString typeList(const QList<enum pki_type> &types)
 	return t.join(',');
 }
 
-/* The item ids of the CA certificates of the scope, as SQL list; only
- * numbers from the database, so they are safe in the statement */
-QString caList(const CaScope &scope)
+/* A CaScope with the item ids of its CA certificates, looked up once per job */
+class Scope
 {
-	QStringList items;
-	for (qint64 item : caItems(scope.cas))
-		items << QString::number(item);
-	return items.isEmpty() ? QString("NULL") : items.join(',');
-}
+  public:
+	const bool all;
+	const QList<qint64> items;
+	/* items as SQL list; only numbers from the database, so they are
+	 * safe in a statement */
+	QString in{ "NULL" };
 
-/* The certificates the scope sees, as SELECT of their item ids */
-QString scopeCerts(const CaScope &scope)
-{
-	return QString("SELECT c.item FROM certs c JOIN items ci ON "
-		"ci.id = c.item WHERE ci.del = 0 AND (c.item IN (%1) OR "
-		"c.issuer IN (%1))").arg(caList(scope));
-}
+	explicit Scope(const CaScope &scope)
+		: all(scope.all), items(all ? QList<qint64>() :
+						caItems(scope.cas))
+	{
+		QStringList l;
+		for (qint64 item : items)
+			l << QString::number(item);
+		if (!l.isEmpty())
+			in = l.join(',');
+	}
+	/* The certificates the scope sees, as SELECT of their item ids */
+	QString certs() const
+	{
+		return QString("SELECT c.item FROM certs c JOIN items ci ON "
+			"ci.id = c.item WHERE ci.del = 0 AND (c.item IN (%1) "
+			"OR c.issuer IN (%1))").arg(in);
+	}
+};
 
 /* An SQL condition on items.id: the objects of the collection the scope
  * sees (read.h); empty for every CA. For requests only the hash of the
  * public key is compared, inScope() has the last word. */
-QString scopeCondition(const QString &collection, const CaScope &scope)
+QString scopeCondition(const QString &collection, const Scope &scope)
 {
 	if (scope.all)
 		return QString();
-	QString certs = scopeCerts(scope);
+	QString certs = scope.certs();
 	if (collection == "certificates")
 		return QString("items.id IN (%1)").arg(certs);
 	if (collection == "crls")
 		return QString("items.id IN (SELECT item FROM crls WHERE issuer "
-			"IN (%1))").arg(caList(scope));
+			"IN (%1))").arg(scope.in);
 	if (collection == "keys")
 		return QString("items.id IN (SELECT x.pkey FROM x509super x "
 			"WHERE x.item IN (%1))").arg(certs);
@@ -121,15 +133,18 @@ QSet<qint64> idSet(const QString &sql, const QList<QVariant> &values)
 }
 
 /* The certificates of the scope with the public key of the request */
-int visibleCerts(const pki_x509req *req, const CaScope &scope)
+int visibleCerts(const pki_x509req *req, const Scope &scope)
 {
 	std::unique_ptr<pki_key> key(req->getPubKey());
 	if (!key)
 		return 0;
 	int n = 0;
-	for (qint64 id : ids(QString("SELECT x.item FROM x509super x WHERE "
-			"x.key_hash = ? AND x.item IN (%1)")
-			.arg(scopeCerts(scope)), { req->pubHash() })) {
+	/* from the few certificates with the hash, not from the scope */
+	for (qint64 id : ids(QString("SELECT x.item FROM x509super x JOIN "
+			"certs c ON c.item = x.item JOIN items ci ON ci.id = "
+			"c.item WHERE x.key_hash = ? AND ci.del = 0 AND "
+			"(c.item IN (%1) OR c.issuer IN (%1))").arg(scope.in),
+			{ req->pubHash() })) {
 		pki_x509 *cert = Store.lookupPki<pki_x509>(QVariant(id));
 		if (cert && cert->compareRefKey(key.get()))
 			n++;
@@ -138,14 +153,14 @@ int visibleCerts(const pki_x509req *req, const CaScope &scope)
 }
 
 /* Whether the scope sees an object that scopeCondition() selected */
-bool inScope(const pki_base *pki, const CaScope &scope)
+bool inScope(const pki_base *pki, const Scope &scope)
 {
 	const pki_x509req *req = dynamic_cast<const pki_x509req *>(pki);
 	return scope.all || !req || visibleCerts(req, scope) > 0;
 }
 
 /* The document of an object without what lies outside the scope */
-QJsonObject scopedDocument(const pki_base *pki, const CaScope &scope)
+QJsonObject scopedDocument(const pki_base *pki, const Scope &scope)
 {
 	QJsonObject o = JsonReport::object(pki);
 	if (scope.all)
@@ -162,63 +177,73 @@ QJsonObject scopedDocument(const pki_base *pki, const CaScope &scope)
 	if (dynamic_cast<const pki_key *>(pki))
 		o["use_count"] = int(ids(QString("SELECT x.item FROM x509super x "
 			"WHERE x.pkey = ? AND (x.item IN (%1) OR x.item IN "
-			"(SELECT item FROM requests))").arg(scopeCerts(scope)),
+			"(SELECT item FROM requests))").arg(scope.certs()),
 			{ pki->getSqlItemId() }).size());
 	return o;
 }
 
-/* The CAs (item ids of their certificates) a profile or policy is bound
- * to: assigned to a CA, assigned to a profile that is bound, or a
- * certificate was issued under it */
-QSet<qint64> boundCas(const QString &kind, const QString &name)
+/* The CAs (item ids of their certificates) the profiles and policies are
+ * bound to: assigned to a CA, assigned to a profile that is bound, or a
+ * certificate was issued under it. Read once per job. */
+class Bindings
 {
-	QSet<qint64> cas = idSet("SELECT CAST(owner AS INTEGER) FROM "
-		"assignments WHERE owner_type = 'ca' AND kind = ? AND "
-		"name = ?", { kind, name });
-	if (kind == "profile") {
-		cas += idSet("SELECT c.issuer FROM issued_profiles ip JOIN "
-			"certs c ON c.item = ip.item WHERE ip.profile = ?",
-			{ name });
-		return cas;
+	const Scope &scope;
+	/* kind -> name -> CAs */
+	QMap<QString, QMap<QString, QSet<qint64>>> cas{};
+
+  public:
+	explicit Bindings(const Scope &s) : scope(s)
+	{
+		if (scope.all)
+			return;
+		XSqlQuery q;
+		SQL_PREPARE(q, "SELECT DISTINCT c.issuer, ip.profile, "
+			"ip.policy_names FROM issued_profiles ip JOIN certs c "
+			"ON c.item = ip.item");
+		execOrThrow(q, "read");
+		while (q.next()) {
+			qint64 ca = q.value(0).toLongLong();
+			cas["profile"][q.value(1).toString()] << ca;
+			for (const QString &p :
+					q.value(2).toString().split(','))
+				cas["policy"][p] << ca;
+		}
+		QList<QPair<QString, QString>> ofProfiles;
+		SQL_PREPARE(q, "SELECT owner_type, owner, kind, name FROM "
+			"assignments");
+		execOrThrow(q, "read");
+		while (q.next()) {
+			QString owner = q.value(1).toString();
+			QString name = q.value(3).toString();
+			if (q.value(0).toString() == "ca")
+				cas[q.value(2).toString()][name]
+					<< owner.toLongLong();
+			else if (q.value(2).toString() == "policy")
+				ofProfiles << qMakePair(owner, name);
+		}
+		for (const auto &p : ofProfiles)
+			cas["policy"][p.second] +=
+				cas["profile"].value(p.first);
 	}
-	XSqlQuery q;
-	SQL_PREPARE(q, "SELECT owner FROM assignments WHERE owner_type = "
-		"'profile' AND kind = 'policy' AND name = ?");
-	q.bindValue(0, name);
-	execOrThrow(q, "read");
-	QStringList profiles;
-	while (q.next())
-		profiles << q.value(0).toString();
-	for (const QString &profile : profiles)
-		cas += boundCas("profile", profile);
-	SQL_PREPARE(q, "SELECT DISTINCT c.issuer, ip.policy_names FROM "
-		"issued_profiles ip JOIN certs c ON c.item = ip.item");
-	execOrThrow(q, "read");
-	while (q.next())
-		if (q.value(1).toString().split(',').contains(name))
-			cas << q.value(0).toLongLong();
-	return cas;
-}
-
-bool sees(const QString &kind, const QString &name, const CaScope &scope)
-{
-	if (scope.all)
-		return true;
-	QSet<qint64> bound = boundCas(kind, name);
-	if (bound.isEmpty())
-		return true;
-	for (qint64 item : caItems(scope.cas))
-		if (bound.contains(item))
+	bool sees(const QString &kind, const QString &name) const
+	{
+		QSet<qint64> bound = cas.value(kind).value(name);
+		if (scope.all || bound.isEmpty())
 			return true;
-	return false;
-}
+		for (qint64 item : scope.items)
+			if (bound.contains(item))
+				return true;
+		return false;
+	}
+};
 
 }
 
-QJsonObject listObjectsJob(const QString &collection, const CaScope &scope,
+QJsonObject listObjectsJob(const QString &collection, const CaScope &cas,
 		qint64 after, int limit)
 {
 	needDatabase();
+	Scope scope(cas);
 	QString cond = scopeCondition(collection, scope);
 	QString sql = QString("SELECT items.id FROM items WHERE "
 		"items.del = 0 AND items.type IN (%1) AND items.id > ? %2 "
@@ -248,9 +273,10 @@ QJsonObject listObjectsJob(const QString &collection, const CaScope &scope,
 }
 
 QJsonObject getObjectJob(const QString &collection, qint64 id,
-		const CaScope &scope)
+		const CaScope &cas)
 {
 	needDatabase();
+	Scope scope(cas);
 	QList<enum pki_type> types = typesOf(collection);
 	XSqlQuery q;
 	SQL_PREPARE(q, "SELECT type FROM items WHERE id = ? AND del = 0");
@@ -276,31 +302,36 @@ QJsonObject getObjectJob(const QString &collection, qint64 id,
 	return scopedDocument(pki, scope);
 }
 
-QJsonObject listDocumentsJob(const QString &kind, const CaScope &scope)
+QJsonObject listDocumentsJob(const QString &kind, const CaScope &cas)
 {
 	needDatabase();
+	Scope scope(cas);
+	Bindings bindings(scope);
 	QJsonArray docs;
 	for (const ProfileStore::Document &d : ProfileStore::list(kind))
-		if (sees(kind, d.name, scope))
+		if (bindings.sees(kind, d.name))
 			docs.append(d.document);
 	return QJsonObject{ { "documents", docs } };
 }
 
 QJsonObject getDocumentJob(const QString &kind, const QString &name,
-		const CaScope &scope)
+		const CaScope &cas)
 {
 	needDatabase();
+	Scope scope(cas);
+	Bindings bindings(scope);
 	/* one answer for no document and for one outside the scope */
 	for (const ProfileStore::Document &d : ProfileStore::list(kind))
-		if (d.name == name && sees(kind, name, scope))
+		if (d.name == name && bindings.sees(kind, name))
 			return d.document;
 	throw serviceError("document_not_found", QObject::tr(
 		"There is no %1 '%2'").arg(kind, name));
 }
 
-QJsonObject indexJob(bool hierarchy, const CaScope &scope)
+QJsonObject indexJob(bool hierarchy, const CaScope &cas)
 {
 	needDatabase();
+	Scope scope(cas);
 	if (scope.all)
 		return hierarchy ? JsonReport::hierarchy() : JsonReport::index();
 	QSet<qint64> visible = idSet(QString("SELECT items.id FROM items WHERE "

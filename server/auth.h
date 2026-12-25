@@ -30,8 +30,9 @@
  *   path:id#issuer     the issuer of the certificate with the item id
  * A bootstrap CA id of "cas" is found in the database by the settings row
  * bootstrap_<first 10 hex digits of SHA-256("ca:" + id)> that bxc-pki
- * bootstrap writes, whose member item is the item id of the CA certificate
- * (caScopeJob() in session.h). An operation without ca_param is granted by
+ * bootstrap writes, whose member item is the item id of a certificate of the
+ * CA; every certificate with its name and key belongs to it (caItems() and
+ * caScopeJob() in session.h). An operation without ca_param is granted by
  * a role limited to some CAs only when it reads (GET) and its handler
  * filters what it shows by the CA scope it receives (Access::cas; BTD-311);
  * every other read is refused for such a role (Access::unfiltered), fail-
@@ -51,6 +52,8 @@
 #ifndef __XCA_SERVER_AUTH_H
 #define __XCA_SERVER_AUTH_H
 
+#include <algorithm>
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -237,6 +240,14 @@ class AuthAudit
 	const qint64 timeoutS;
 	std::mutex mutex{};
 	DeniedLimit limit;
+	/* entries that nobody waits for: at most queuedMax of them are in
+	 * the job queue, so that refused handshakes, which need no
+	 * authentication, leave it to the requests */
+	const int queuedMax;
+	std::shared_ptr<std::atomic<int>> queued{
+				std::make_shared<std::atomic<int>>(0) };
+	/* summaries the next tick() writes */
+	QList<DeniedLimit::Summary> due{};
 
 	/* wait false: only queues the entry (done), unless the queue is
 	 * full. A lost or late entry is reported on stderr. */
@@ -244,25 +255,28 @@ class AuthAudit
 		const QString &objectType, const QString &objectId,
 		const QVariantMap &params, const QString &result,
 		const QString &errorCode, bool wait = true);
-	void summaries(const QList<DeniedLimit::Summary> &ended,
-		bool wait = true);
+	void summaries(const QList<DeniedLimit::Summary> &ended);
 
   public:
 	AuthAudit(DbWorker &w, const Config &config)
 		: worker(w), timeoutS(config.limits.jobTimeoutS),
 		  limit(config.deniedPerMinute, config.deniedPeersMax,
-			config.deniedTotalPerMinute)
+			config.deniedTotalPerMinute),
+		  queuedMax(int(std::max<qint64>(1,
+				config.limits.queueMax / 4)))
 	{
 	}
 	/* auth.login; done once it is written */
 	JobResult login(const Identity &identity, const QString &peer);
 	/* auth.denied, or counted for the summary of its peer and minute;
 	 * wait false for a refused handshake, which has no answer that
-	 * would have to wait for the entry */
+	 * would have to wait for the entry: too many of them at once are
+	 * counted for the summary, too */
 	void denied(const DeniedEvent &e, bool wait = true);
 	/* Writes the summaries of the minutes that ended */
 	void tick();
-	/* Writes the summaries of all minutes (at the stop) */
+	/* Writes the summaries of all minutes and waits for the queued
+	 * entries (at the stop) */
 	void flush();
 };
 

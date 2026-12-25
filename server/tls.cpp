@@ -298,7 +298,8 @@ int verifyCallback(int ok, X509_STORE_CTX *x)
 	return ok;
 }
 
-/* A fatal alert the server sends during the handshake: refused */
+/* A fatal alert during the handshake, sent or received (SSL_CB_WRITE_ALERT
+ * and SSL_CB_READ_ALERT share a bit): refused */
 void infoCallback(const SSL *ssl, int where, int ret)
 {
 	ConnState *st = state(ssl);

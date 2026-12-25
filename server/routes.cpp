@@ -119,8 +119,9 @@ void answer(httplib::Response &res, const JobResult &r)
 	case JobResult::timedOut:
 		res.set_header("Retry-After", "1");
 		problem(res, 503, "job_timeout", QObject::tr("The job did "
-			"not finish within the job timeout; it still "
-			"finishes on the server"));
+			"not finish within the job timeout; unless it is a "
+			"read that had not started, it still finishes on the "
+			"server"));
 		return;
 	case JobResult::stopping:
 		problem(res, 503, "server_stopping",

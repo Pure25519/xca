@@ -391,6 +391,22 @@ for n in orphan-nokey; do
     get "$R/s-$n" scoped "/v1/requests/$(id_of "$n" 2)"
     expect "scoped request $n" "$R/s-$n" 404 unknown_reference
 done
+# two keys with one hash: the row the database finds for ca-a is dropped after
+# the comparison of the keys, in a list, in its pages and as an object
+sql "UPDATE x509super SET key_hash = (SELECT key_hash FROM x509super WHERE item = $BOTH_REQ) WHERE item = $ORPHAN"
+list scoped requests "$A_REQS"
+after=0 joined=""
+for _ in $(seq 1 20); do
+    get "$R/s-p" scoped "/v1/requests?limit=1&after=$after"
+    expect "scoped requests by 1" "$R/s-p" 200 || break
+    joined="$joined $(list_ids "$R/s-p.body")"
+    after=$(grep -o '"next": *[0-9]*' "$R/s-p.body" | sed 's/.*: *//')
+    [ "$after" != "$ORPHAN" ] || fail "scoped requests by 1: next is a hidden request"
+    [ -n "$after" ] || break
+done
+same "scoped requests by 1" "$joined" "$A_REQS"
+get "$R/s-hash" scoped "/v1/requests/$ORPHAN"
+expect "scoped request with the hash of another key" "$R/s-hash" 404 unknown_reference
 ok "C1 CA scope of ca-a, renewed CA and requests without a stored key"
 
 # the issuer of ca-c is outside the scope
@@ -502,20 +518,28 @@ sed -n 2,3p "$R/export.body" | cmp -s - "$R/export-range.body" ||
 [ "$(header "$R/export-range" x-unanchored-entries)" -ge "$unanchored" ] 2> /dev/null ||
     fail "a part of the export: X-Unanchored-Entries $(header "$R/export-range" x-unanchored-entries)"
 # a client that is gone without close_notify is no refused handshake
+# (one per protocol); a real refusal after it marks that the server has
+# noticed the end of the connection
+refused() { sql "SELECT COUNT(*) FROM audit_log WHERE action = 'auth.denied' AND error_code = 'tls_handshake_failed'"; }
 mkfifo "$WORK/gone"
-"$OPENSSL" s_client -quiet -connect "127.0.0.1:$PORT" -CAfile "$P/ca.pem" -cert "$P/auditor.pem" \
-    -key "$P/auditor.key" < "$WORK/gone" > "$R/gone" 2> /dev/null &
-gone=$!
-exec 3> "$WORK/gone"
-printf 'GET /v1/audit/verify HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n' >&3
-for _ in $(seq 1 30); do grep -q '"ok"' "$R/gone" && break; sleep 1; done
-kill -KILL "$gone"
-wait "$gone" 2> /dev/null
-exec 3>&-
-sleep 1
-get "$R/up" admin /v1/status
-n=$(sql "SELECT COUNT(*) FROM audit_log WHERE action = 'auth.denied' AND error_code = 'tls_handshake_failed'")
-[ "$n" = 0 ] || fail "$n refused handshakes although every one was completed"
+marks=0
+for proto in tls1_2 tls1_3; do
+    "$OPENSSL" s_client -quiet "-$proto" -connect "127.0.0.1:$PORT" -CAfile "$P/ca.pem" \
+        -cert "$P/auditor.pem" -key "$P/auditor.key" < "$WORK/gone" > "$R/gone-$proto" 2> /dev/null &
+    gone=$!
+    exec 3> "$WORK/gone"
+    printf 'GET /v1/audit/verify HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n' >&3
+    for _ in $(seq 1 60); do grep -q '"ok"' "$R/gone-$proto" && break; sleep 0.5; done
+    grep -q '"ok"' "$R/gone-$proto" || fail "$proto: no answer before the client goes"
+    kill -KILL "$gone"
+    wait "$gone" 2> /dev/null
+    exec 3>&-
+    sleep 2
+    timeout 20 "$OPENSSL" s_client -connect "127.0.0.1:$PORT" -CAfile "$P/ca.pem" < /dev/null > /dev/null 2>&1
+    marks=$((marks + 1))
+    for _ in $(seq 1 60); do [ "$(refused)" -ge "$marks" ] && break; sleep 0.5; done
+    [ "$(refused)" = "$marks" ] || fail "$proto: $(refused) refused handshakes, expected $marks"
+done
 n=$(sql "SELECT COUNT(*) FROM audit_log WHERE actor LIKE 'cert:%' AND json_extract(CAST(params AS TEXT), '\$.db_unlock_verified') IS NOT 1")
 [ "$n" = 0 ] || fail "$n entries of clients without db_unlock_verified"
 # an entry that no export can write
@@ -535,33 +559,43 @@ ok "D2 /audit is the export of --audit-export, audited, nothing signed"
 xs_config listen/port "$PORT" database/path "$(xs_str "$DB")" \
     tls/cert "$(xs_str "$P/server.pem")" tls/key "$(xs_str "$P/server.key")" \
     tls/client_ca "$(xs_str "$P/ca.pem")" tls/client_crl "$(xs_str "$P/ca.crl.pem")" \
-    limits/job_timeout_s 4 limits/worker_threads 2 \
+    limits/job_timeout_s 4 limits/worker_threads 2 limits/queue_max 8 \
     roles "[ $(xs_role ca-admin "\"client_certs\": [ $(cc admin) ]"),
              $(xs_role auditor "\"client_certs\": [ $(cc auditor) ]") ]" > "$WORK/xca-server.json" ||
     die "no configuration"
 start busy
 before=$(exports)
+marks=$(refused)
 {
     printf 'GET /v1/audit/verify HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n'
-    sleep 4
+    until [ -f "$WORK/held" ]; do sleep 0.1; done
+    sleep 1
     printf 'GET /v1/audit?limit=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n'
 } | timeout 60 "$OPENSSL" s_client -quiet -connect "127.0.0.1:$PORT" -CAfile "$P/ca.pem" \
     -cert "$P/auditor.pem" -key "$P/auditor.key" > "$R/late" 2> /dev/null &
 late=$!
-sleep 2
+for _ in $(seq 1 60); do grep -q '"ok"' "$R/late" && break; sleep 0.5; done
+grep -q '"ok"' "$R/late" || fail "no first answer on the kept connection"
+# held for less than the 10 s that the worker waits for the lock, and for more
+# than the job timeout
 "$SQL_EXEC" "$DB" -c "BEGIN IMMEDIATE" --sleep 9 -c "COMMIT" > "$WORK/hold.out" 2>&1 &
 hold=$!
-sleep 1
-# without a certificate, as many as there are worker threads
-for i in 1 2; do
+sleep 0.5
+# twelve without a certificate: more than there are worker threads and places
+# in the job queue
+t0=$(date +%s)
+nocerts=""
+for i in $(seq 1 12); do
     timeout 20 "$OPENSSL" s_client -connect "127.0.0.1:$PORT" -CAfile "$P/ca.pem" \
         < /dev/null > "$R/nocert$i" 2>&1 &
+    nocerts="$nocerts $!"
 done
-sleep 0.5
-t0=$(date +%s)
+# shellcheck disable=SC2086
+wait $nocerts
+: > "$WORK/held"
 get "$R/busy-health" admin /v1/health
 expect "health while the database is held" "$R/busy-health" 200
-[ $(($(date +%s) - t0)) -le 2 ] || fail "refused handshakes held the worker threads: $(($(date +%s) - t0)) s"
+[ $(($(date +%s) - t0)) -lt 4 ] || fail "refused handshakes held the worker threads: $(($(date +%s) - t0)) s"
 get "$R/busy-login" admin /v1/status
 expect "login while the database is held" "$R/busy-login" 503 job_timeout
 wait "$late" "$hold"
@@ -569,11 +603,14 @@ grep -q '"job_timeout"' "$R/late" || fail "export while the database is held: $(
 get "$R/after" admin /v1/status
 expect "after the database is free" "$R/after" 200
 [ "$(exports)" = "$before" ] || fail "an export was done although its client had got 503"
-n=$(sql "SELECT COUNT(*) FROM audit_log WHERE action = 'auth.denied' AND error_code = 'tls_handshake_failed'")
-[ "$n" = 2 ] || fail "auth.denied of the refused handshakes: $n, expected 2"
 grep -q 'audit_entry_delayed' "$WORK/srv/busy.err" || fail "no audit_entry_delayed: $(cat "$WORK/srv/busy.err")"
 grep -q 'audit_entry_lost' "$WORK/srv/busy.err" && fail "an entry that came late was reported as lost"
 stop busy
+# every refusal is an entry of its own or counted in the summary
+single=$(($(refused) - marks))
+held=$(sql "SELECT COALESCE(SUM(json_extract(CAST(params AS TEXT), '\$.suppressed')), 0) FROM audit_log WHERE action = 'auth.denied' AND error_code = 'rate_limited_total'")
+[ $((single + held)) = 12 ] || fail "refused handshakes: $single entries and $held counted, expected 12"
+[ "$held" -gt 0 ] || fail "refused handshakes: none counted, the job queue was not kept free"
 ok "E the database worker is busy"
 
 [ "$fails" -eq 0 ] || { log "FAIL: $fails check(s)"; exit 1; }

@@ -43,7 +43,7 @@ class DeniedLimit
 		/* ISO 8601 UTC of the window start */
 		QString startUtc{};
 		qint64 suppressed{};
-		/* held back by the total cap, not by the peer's limit */
+		/* held back by the total cap (or no room), not by the peer's limit */
 		bool total{};
 	};
 
@@ -54,9 +54,12 @@ class DeniedLimit
 	}
 	/* One refusal of peer at now (nowUtc: the same time as text, for a
 	 * new window). true: it gets an entry of its own. The summaries of
-	 * the windows that ended are appended to ended. */
+	 * the windows that ended are appended to ended. room false: there is
+	 * no place for a single entry now, the refusal counts as held back
+	 * by the total cap. */
 	bool admit(const QString &peer, Clock::time_point now,
-			const QString &nowUtc, QList<Summary> *ended);
+			const QString &nowUtc, QList<Summary> *ended,
+			bool room = true);
 	/* The summaries of the windows that ended before now */
 	QList<Summary> expire(Clock::time_point now);
 	/* The summaries of all windows; the table is empty afterwards */

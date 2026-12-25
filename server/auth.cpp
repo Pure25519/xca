@@ -344,12 +344,16 @@ JobResult AuthAudit::write(const QString &actor, const QString &action,
 	r.state = worker.submit([=]() {
 		return appendEntry(actor, action, objectType, objectId,
 				params, result, errorCode);
-	}, [lost, promise](const JobResult &done) {
+	}, [lost, promise, wait, waiting = queued](const JobResult &done) {
+		if (!wait)
+			--*waiting;
 		/* also when nobody waits any more */
 		lost(done);
 		promise->set_value(done);
 	});
 	if (r.state != JobResult::done) {
+		if (!wait)
+			--*queued;
 		lost(r);
 		return r;
 	}
@@ -380,7 +384,7 @@ JobResult AuthAudit::login(const Identity &identity, const QString &peer)
 			QString(), p, "success", QString());
 }
 
-void AuthAudit::summaries(const QList<DeniedLimit::Summary> &ended, bool wait)
+void AuthAudit::summaries(const QList<DeniedLimit::Summary> &ended)
 {
 	for (const DeniedLimit::Summary &w : ended) {
 		QVariantMap p;
@@ -391,8 +395,7 @@ void AuthAudit::summaries(const QList<DeniedLimit::Summary> &ended, bool wait)
 							limit.perPeer;
 		write(QString(), AuditLog::actionAuthDenied, "connection",
 			QString(), p, "denied", w.total ?
-			QString("rate_limited_total") : QString("rate_limited"),
-			wait);
+			QString("rate_limited_total") : QString("rate_limited"));
 	}
 }
 
@@ -405,9 +408,15 @@ void AuthAudit::denied(const DeniedEvent &e, bool wait)
 		single = limit.admit(e.params.value("peer_address").toString(),
 			DeniedLimit::Clock::now(),
 			QDateTime::currentDateTimeUtc().toString(Qt::ISODate),
-			&ended);
+			&ended, wait || *queued < queuedMax);
+		if (!wait) {
+			due << ended;
+			ended.clear();
+			if (single)
+				++*queued;
+		}
 	}
-	summaries(ended, wait);
+	summaries(ended);
 	if (single)
 		write(e.actor, AuditLog::actionAuthDenied, e.objectType,
 			e.objectId, e.params, "denied", e.errorCode, wait);
@@ -418,7 +427,8 @@ void AuthAudit::tick()
 	QList<DeniedLimit::Summary> ended;
 	{
 		std::lock_guard<std::mutex> lock(mutex);
-		ended = limit.expire(DeniedLimit::Clock::now());
+		ended = due + limit.expire(DeniedLimit::Clock::now());
+		due.clear();
 	}
 	summaries(ended);
 }
@@ -428,9 +438,13 @@ void AuthAudit::flush()
 	QList<DeniedLimit::Summary> ended;
 	{
 		std::lock_guard<std::mutex> lock(mutex);
-		ended = limit.drain();
+		ended = due + limit.drain();
+		due.clear();
 	}
 	summaries(ended);
+	/* the queue is in order: after this job the queued entries are
+	 * written */
+	worker.call([]() { return QJsonObject(); }, timeoutS);
 }
 
 }
