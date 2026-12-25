@@ -85,6 +85,33 @@ audit entry `cli.plan` (object type `object`) records the run with the parameter
 `planned` (`type:name,...`) and `count`; a failed plan writes it with result `failure` and the
 error code, after the failure entries of service calls.
 
+## PKCS#11 libraries (BTD-370)
+
+A database names the PKCS#11 libraries of its tokens. bxc-pki and XCA load one only if this user
+accepted it on this computer; the content of a database never decides that.
+
+- `bxc-pki token-library-accept <absolute path>` accepts a library. It opens no database, loads
+  nothing and prints no result document. The options dialog and the question of XCA write the same
+  list: `pkcs11-libraries.json` in the data directory of the user (Linux:
+  `~/.local/share/de.hohnstaedt.xca/`). It is no secret, but only the owner may write it. To withdraw a
+  library, remove its path there. A damaged list, and on Linux and macOS one that somebody else can write,
+  accepts nothing and is not overwritten (`write_failed`): correct or remove it. The portable
+  Windows application keeps the list in its own `settings` directory, so there it belongs to the
+  medium and not to the computer.
+- What is accepted and loaded is the canonical path: a link is followed first, so a link that leads
+  to another file needs a new yes. Not on Windows for a directory junction, or for any link on a
+  network share: there the path as written is accepted, wherever it leads later.
+- Token users do this once per computer, and again when an update of the library changes the file
+  that the path leads to. No command asks, and no option answers for the user.
+
+| Code | Where | Meaning |
+|---|---|---|
+| `token_library_not_accepted` | warning on stderr, `xca --no-gui` too | the database names a library that is not accepted; the command goes on without it |
+| `token_library_refused` | warning on stderr; error of `token-library-accept` (exit code 2) | the name is not an absolute path, or contains a NUL character or (not on Windows) a `$` |
+| `token_library_missing` | error of `token-library-accept` (exit code 2) | there is no such file |
+
+xca-server loads no library that its database names, accepted or not.
+
 ## Design (prepared for `bootstrap`, BTD-166)
 
 | Piece | File | What it does |
@@ -106,6 +133,11 @@ the database itself (`Command::ownTransaction`, `createsDatabase`), builds init'
 CA and calls `createCa()`, the code path of init, inside one `runInTransaction()`, so the whole
 PKI is written in one transaction (all or nothing). Its `--plan` evaluates without a
 transaction and writes nothing.
+
+Only `init`, `bootstrap` without `--plan` and the GUI create a database. That includes the tables
+in an empty remote one: any other command, every `--plan` and `xca --no-gui` end with
+`no_database` before the first statement that writes, so a mistyped name or prefix is reported and
+not filled with tables (BTD-346).
 
 Design ideas (job validation, staged atomic output with owner-only key files, name-constraint check over the issuer chain) follow jstillwa/xca --certgen by John Stillwagen (https://github.com/jstillwa/xca, evaluated in bxc-pki docs/findings/BTD-53-certgen-evaluation.md). No code was copied.
 
@@ -432,6 +464,26 @@ export password, PKCS#12 included; `--interactive` asks for a new password twice
   key identifier); all other extensions are copied as they are.
 - A predecessor revoked for keyCompromise is never renewed with its own key (`key_compromised`);
   with a new key the result carries the warning `predecessor_key_compromised`.
+- Only a certificate whose signature verifies with the key of its issuer is renewed or re-keyed
+  (`signature_not_verified`, BTD-344). One that cannot be checked (signature that is no valid
+  encoding, algorithm this build has disabled or cannot compute) stays listed under the issuer it
+  names but is never renewed. With a signature OID that OpenSSL does not know at all it gets no
+  issuer (`unknown_issuer`). The same holds for the renewal dialog.
+- The profiles and policies assigned to a CA are the issuer's: every CA certificate with its name
+  and key has all of them, so a renewed or imported generation keeps them; where generations
+  differ, all assignments count (every policy applies). Unassigning removes them from all. A
+  re-key of a CA copies them to the new CA (`profile.assign`, `policy.assign`). The uniqueness
+  rule of scope `issuer` counts the certificates of all generations, too. A new key is a new
+  issuer: the rule does not count what the old key signed. A profile assigned to any generation
+  is allowed on all of them; `unassign` takes it from all. A re-key leaves a profile without a
+  signature for the new key type behind (warning `profile_not_inherited`, a failed
+  `profile.assign` in the audit log); policies are always copied.
+- The issuer of a renewal is the newest CA certificate with the issuer's name and key that is
+  valid now, also when the certificate names an older or a deleted generation. A certificate
+  that names itself and verifies with its own key is renewed as self-signed.
+- An authority key identifier with issuer and serial names the certificate that signs now, for a
+  self-signed certificate the new one. The digest is the default of the signing key or `--hash`
+  (dialog: the digest box); the digest of the old certificate is not taken over.
 - The issuer checks, the profile and the policies of `sign` apply: a predecessor issued under a
   stored profile is renewed under that profile version again (OPC UA chain rules included).
 - The predecessor stays; revoking it is `bxc-pki revoke`. The audit entry is `certificate.renew`

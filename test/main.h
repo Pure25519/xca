@@ -55,6 +55,11 @@ class test_main: public QObject
 	/* crlRefused.cpp */
 	void crlRefusedWithoutCrlSign();
 
+	/* damagedExtensions.cpp */
+	void damagedCertificateDetails();
+	void unreadableKeyDetails();
+	void requestAttributeNoString();
+
 	/* dialogParent.cpp */
 	void passwordDialogParent();
 	void helpWithoutCollection();
@@ -117,6 +122,16 @@ class test_main: public QObject
 	void optionsStoreChangedOnly();
 	void optionsAudited();
 
+	/* pkcs11Library.cpp */
+	void foreignLibraryNotLoaded();
+	void relativeLibraryNotLoaded();
+	void acceptedLibraryLoaded();
+	void optionsAcceptLibrary();
+	void libraryNamesAreNoMarkup();
+	void fewLibraryQuestions();
+	void longLibraryNameKeepsWindow();
+	void noticesAreCollected();
+
 	/* policy.cpp */
 	void issueRefusedByPolicy();
 
@@ -126,6 +141,8 @@ class test_main: public QObject
 	/* renewal.cpp */
 	void revoke();
 	void renewalSigningFails();
+	void renewalDigest_data();
+	void renewalDigest();
 
 	/* renewalService.cpp */
 	void renewalThroughService();

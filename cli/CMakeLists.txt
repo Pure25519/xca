@@ -55,6 +55,7 @@ if(BUILD_TESTING)
 		-DSCRIPT=${CLI_SCRIPT}
 		-DSETPRIV=${CLI_SETPRIV}
 		-DLDD=${CLI_LDD}
+		-DMARKER_LIB=$<TARGET_FILE:pkcs11_marker>
 		-DLIB=${CLI_DIR}/test/cli_lib.cmake
 		-DWORK=${CMAKE_CURRENT_BINARY_DIR}/cli_${name}
 		-P ${CLI_DIR}/test/${name}.cmake)
@@ -64,6 +65,8 @@ if(BUILD_TESTING)
   endmacro()
 
   CliTest(cli_flow)
+  # several processes open an old database at once (BTD-346)
+  CliTest(cli_parallel_migration)
   CliTest(cli_options)
   CliTest(cli_secrets)
   CliTest(cli_input)
@@ -80,6 +83,9 @@ if(BUILD_TESTING)
   CliTest(cli_sign_checks)
   # values of foreign certificates through a template (BTD-369)
   CliTest(cli_foreign_values)
+  # damaged extensions (BTD-345), rows that are not stored (BTD-350)
+  CliTest(cli_damaged_cert)
+  CliTest(cli_storage_fault)
   # rule 3, key usage by key type for templates (BTD-195)
   CliTest(cli_sign_checks_pending)
   # part 2 (BTD-42): revoke, crl, export, --out, trust lists, files
@@ -120,6 +126,11 @@ if(BUILD_TESTING)
   # parallel writers and lost failure entries (BTD-274)
   CliTest(cli_parallel_writes)
   CliTest(cli_audit_lost)
+  # libraries named in a database (BTD-370)
+  # Linux: elsewhere the list is not below the HOME of the test
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    CliTest(cli_token_library)
+  endif()
   # the offline verifier of Merkle Tree Certificates (BTD-337)
   CliTest(cli_mtc_verify)
 endif()

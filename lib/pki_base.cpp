@@ -227,6 +227,8 @@ QSqlError pki_base::insertSql()
 
 	SQL_PREPARE(q, "SELECT MAX(id) +1 from items");
 	q.exec();
+	if (q.lastError().isValid())
+		return q.lastError();
 	if (q.first())
 		sqlItemId = q.value(0);
 

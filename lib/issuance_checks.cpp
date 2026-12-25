@@ -72,6 +72,26 @@ void IssuanceChecks::spec(const IssuanceSpec &spec)
 			.arg(spec.hashAlgo.name()));
 }
 
+/* A certificate with an extension that does not decode has no key usage and
+ * no path length for OpenSSL. That is no missing limit: it signs nothing, as
+ * every OpenSSL verifier refuses what it signed (BTD-345). */
+static void readable(const pki_x509 *ca)
+{
+	if (X509_get_extension_flags(ca->getCert()) & EXFLAG_INVALID)
+		throw serviceError("issuer_damaged",
+			tr("'%1' has an extension that cannot be read, so its limits as a CA are unknown; it signs no certificate and no CRL")
+			.arg(name(ca)));
+}
+
+/* isUndefined() is true for an invalid time as well */
+static void validEnd(const pki_x509 *ca)
+{
+	if (!ca->getNotAfter().isValid())
+		throw serviceError("invalid_validity",
+			tr("The certificate of the CA '%1' has no valid end date")
+			.arg(name(ca)));
+}
+
 void IssuanceChecks::issuers(const IssuanceSpec &spec,
 			const QList<const pki_x509 *> &chain, pki_key *signkey,
 			AuditParams &params)
@@ -86,6 +106,9 @@ void IssuanceChecks::issuers(const IssuanceSpec &spec,
 	for (int i = 0; i < chain.size(); i++) {
 		const pki_x509 *c = chain[i];
 		X509 *cx = c->getCert();
+		/* the trust anchor, too: its path length counts below */
+		readable(c);
+		validEnd(c);
 		if (i > 0 && i == chain.size() - 1 &&
 		    !X509_NAME_cmp(X509_get_subject_name(cx),
 				X509_get_issuer_name(cx)))
@@ -157,6 +180,8 @@ void IssuanceChecks::crlIssuer(const pki_x509 *ca, pki_key *signkey,
 		throw serviceError("issuer_v1",
 			tr("'%1' is a version %2 certificate and cannot act as a CA")
 			.arg(name(ca)).arg(X509_get_version(x) + 1));
+	readable(ca);
+	validEnd(ca);
 	bool isCa = false;
 	if (!ca->caAndPathLen(&isCa, nullptr, nullptr) || !isCa)
 		throw serviceError("issuer_not_ca",
@@ -672,6 +697,28 @@ void IssuanceChecks::certificate(const IssuanceSpec &spec,
 {
 	X509 *x = cert->getCert();
 
+	/* the checks read the extensions: one that does not decode would
+	 * pass as missing (BTD-345) */
+	for (int i = 0; i < X509_get_ext_count(x); i++) {
+		const X509_EXTENSION *e = X509_get_ext(x, i);
+		const ASN1_OBJECT *obj = X509_EXTENSION_get_object(e);
+		const X509V3_EXT_METHOD *method = X509V3_EXT_get(e);
+		if (!method)
+			continue;
+		void *value = X509V3_EXT_d2i(e);
+		if (!value) {
+			ign_openssl_error();
+			throw serviceError("invalid_extension",
+				tr("The extension %1 of the new certificate cannot be read")
+				.arg(OBJ_obj2QString(obj)));
+		}
+		if (method->it)
+			ASN1_item_free((ASN1_VALUE *)value,
+				ASN1_ITEM_ptr(method->it));
+		else
+			method->ext_free(value);
+	}
+
 	/* key usage by the type of the subject key, whatever path built it
 	 * (BTD-195) */
 	ASN1_BIT_STRING *ku = (ASN1_BIT_STRING *)X509_get_ext_d2i(x,
@@ -844,11 +891,14 @@ void IssuanceChecks::names(const IssuanceSpec &spec, const pki_x509 *cert,
 		X509_add_ext(names, X509_get_ext(x, at), -1);
 	X509_check_purpose(names, -1, 0);
 	for (const pki_x509 *ca : chain) {
+		int found = 0;
 		NAME_CONSTRAINTS *nc = (NAME_CONSTRAINTS *)X509_get_ext_d2i(
-			ca->getCert(), NID_name_constraints, nullptr, nullptr);
-		if (!nc)
+			ca->getCert(), NID_name_constraints, &found, nullptr);
+		/* -1: none. One that does not decode limits all the same */
+		if (found == -1)
 			continue;
-		int rc = NAME_CONSTRAINTS_check(names, nc);
+		int rc = nc ? NAME_CONSTRAINTS_check(names, nc) :
+				X509_V_ERR_UNSUPPORTED_CONSTRAINT_SYNTAX;
 		/* a host name in the CN counts when no SAN names one */
 		if (rc == X509_V_OK)
 			rc = NAME_CONSTRAINTS_check_CN(names, nc);
@@ -869,11 +919,19 @@ void IssuanceChecks::names(const IssuanceSpec &spec, const pki_x509 *cert,
 	EXTENDED_KEY_USAGE *eku = (EXTENDED_KEY_USAGE *)X509_get_ext_d2i(x,
 			NID_ext_key_usage, nullptr, nullptr);
 	for (const pki_x509 *ca : chain) {
+		int found = 0;
 		EXTENDED_KEY_USAGE *caEku = (EXTENDED_KEY_USAGE *)
 			X509_get_ext_d2i(ca->getCert(), NID_ext_key_usage,
-					nullptr, nullptr);
-		if (!caEku)
+					&found, nullptr);
+		if (found == -1)
 			continue;
+		if (!caEku) {
+			EXTENDED_KEY_USAGE_free(eku);
+			ign_openssl_error();
+			throw serviceError("eku_not_in_issuer",
+				tr("The extended key usage of the CA '%1' does not decode")
+				.arg(name(ca)));
+		}
 		QSet<int> allowed;
 		for (int i = 0; i < sk_ASN1_OBJECT_num(caEku); i++)
 			allowed << OBJ_obj2nid(sk_ASN1_OBJECT_value(caEku, i));

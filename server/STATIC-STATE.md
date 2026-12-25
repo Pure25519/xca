@@ -46,7 +46,7 @@ Constants (`static const`, `constexpr`, the action names of `AuditLog`) are immu
 |---|---|---|
 | `Database` (`xca_db`) | `lib/database_model.cpp` | worker only: opened, used and closed on the worker |
 | `Store` (`pki_lookup`) | `lib/pki_base.cpp` | worker only |
-| `database_model::open_without_password`, `refuse_schema_upgrade`, `read_only` | `lib/database_model.h` | worker only |
+| `database_model::open_without_password`, `refuse_schema_upgrade`, `read_only`, `token_libraries` | `lib/database_model.h` | worker only |
 | `ServiceContext::processChannel`, `processPasswordVerified` | `lib/audit.h` | worker only: set to `rest` and by the open on the worker; the request threads build no `ServiceContext`, the job does |
 | `AuditFailureCapture::current`, `checkpointNotices`, `failedCheckpointHead`, `lostEntries` | `lib/audit.*` | worker only |
 | `skippedRows` | `lib/db_base.cpp` | worker only |
@@ -58,7 +58,7 @@ Constants (`static const`, `constexpr`, the action names of `AuditLog`) are immu
 | `XSqlQuery::table_prefix`, `DatabaseStamp`, `dbhistory::lastRemote` | `lib/sql.h`, `lib/dbhistory.h` | worker only |
 | OID tables (`first_additional_oid`, `extkeyuse_nid`, `distname_nid`, `oid_name_clash`, `oid_lower_map`, `dn_translations`, `D`), `builtinCurves` | `lib/oid.cpp`, `lib/func_base.cpp`, `lib/pki_key.cpp` | worker only: `initOIDs()` runs in the worker's open job |
 | `Entropy` pool and timer | `lib/entropy.*` | worker only: the `Entropy` object lives on the worker's stack |
-| `pkcs11` state (`pctr`, `libraries`, `segv_data`, provider methods, `eng_idx`) | `lib/pkcs11*.cpp` | worker only (no token is used by the skeleton) |
+| `pkcs11` state (`pctr`, `libraries`, `segv_data`, provider methods, `eng_idx`) | `lib/pkcs11*.cpp` | worker only; no library is loaded: `openSession()` sets `database_model::token_libraries` to false (BTD-370) |
 | `pki_evp.cpp` library contexts | `lib/pki_evp.cpp` | thread-safe: guarded by its `QMutex` |
 | `staged_file.cpp` directory table | `lib/staged_file.cpp` | worker only (no file output in the skeleton) |
 | `JsonReport::json`, `is_gui_app`, `debug_info` patterns | `lib/json_report.h`, `lib/func_base.cpp`, `lib/debug_info.*` | set in `main()` before the threads start, read only afterwards |
@@ -79,13 +79,32 @@ for good, whatever its PID or host name was (a recreated container). The PID, ap
 into the file are only a hint for the `database_in_use` message.
 
 The lock file for operators (BTD-315): its name comes from the canonical path of the database, so a symlink to the
-database shares the lock. The first user creates it (mode 0644 less the umask) and owns it; later users of any uid
-lock it read-only if they may not write it, so a server running as uid 1000 locks a file that a GUI run as root
-made. If it is missing and cannot be created (the directory is not writable for that user), the open is refused
-with the error code `database_lock_unavailable`, the directory and the fix named (make the directory writable, or
-create the lock file once with group read and write, chmod 664); only a user who cannot write the database goes on
-without a lock. **Do not delete the
-lock file while a server, a GUI or a command line has the database open**: the next user would create a new file
+database shares the lock. The first user creates it with the owner and group of the database and read and write for
+whoever may write the database, nothing for the others, because a mere read access is enough to hold the lock and keep
+the server out (BTD-346). If owner and group cannot be set, or the database has a POSIX ACL, it is 0644 as before. So a
+server running as uid 1000 locks a file that a GUI run as root made for its database.
+
+An existing lock file is never changed, not even by root:
+
+- **After an upgrade** a lock file of an older version stays 0644 (or 0664, which older messages advised). Any local
+  user who can reach it can keep the server out. xca-server and the command line warn at every open and print the
+  command that repairs it, e.g. `chown 1000:1000 '/data/ca.xdb.lock' && chmod 600 '/data/ca.xdb.lock'`; run it once as
+  the owner of the file or root. Nothing else is to do, and it may run while the database is open.
+- **After `chown`, `chgrp` or `chmod` of the database**, also of one that root has just created for a service user, do
+  the same with the lock file. Until then a user who cannot read it is refused with `database_lock_unavailable`, and
+  the message names the command.
+- With an ACL on the database, give the lock file its owner and group first, then copy the ACL: the entry `user::` is
+  the one of the owner of the file. The warning prints both, `chown` and `getfacl | setfacl`, as one command.
+
+The lock file does not protect against users who may **read** the database: an open read transaction on it blocks every
+COMMIT, so the server cannot start or write. Give read access (0640, 0644) only to users you trust.
+
+If the lock file is missing and cannot be created (the directory is not writable for that user), the open is refused
+with the error code `database_lock_unavailable`, the directory and the fix named (make the directory writable, or let
+its owner open the database once); only a user who cannot write the database goes on without a lock and reads it, also
+while the server runs. A symlink, a hard link, anything else than a regular file or a file with other content at its
+path is refused and not touched. A database opened under two hard-linked names has two locks: do not do that, SQLite
+does not support it either. **Do not delete the lock file while a server, a GUI or a command line has the database open**: the next user would create a new file
 and lock that one, and two holders would write the database. Delete it only when nothing has the database open.
 
 Network file systems: on NFS, Linux maps `flock()` to NFS byte-range locks that the NFS server coordinates

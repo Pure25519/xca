@@ -10,6 +10,27 @@ to add one or more PKCS#11 providers (libraries).
 This is not restricted to Smart-cards but includes all type of
 security tokens like USB tokens.
 
+A database names the libraries it was used with. XCA loads such a library only
+if you accepted it on this computer, because its code runs with your rights:
+
+- When you open a database that names a new library, XCA shows its full path and
+  asks. The answer *No* is the default and is not remembered. Adding a library in
+  the Options dialog accepts it, too, also if you leave the dialog with *Cancel*.
+  After three times *No* XCA skips the other new libraries of this database.
+- The command line does not ask. It skips the library with the warning
+  ``token_library_not_accepted``. ``bxc-pki token-library-accept <absolute path>``
+  accepts it.
+- Only absolute paths are loaded, never a library of the current directory
+  (warning ``token_library_refused``). The portable Windows application stores the
+  paths below its own directory without that directory.
+
+So whoever uses a token accepts its library once per computer, and once more when
+the path leads to another file, e.g. because a link points to a new version. On
+Windows this does not work for directory junctions and for links on a network share:
+XCA accepts the path as it is written and does not notice that it leads elsewhere. The
+accepted paths are in the file ``pkcs11-libraries.json`` in your data directory
+(Linux: ``~/.local/share/de.hohnstaedt.xca/``). Remove a path there to withdraw it.
+
 Up to version 1.0.0 only RSA keys on security tokens were supported.
 Since version 1.1.0 XCA also supports EC and DSA private keys
 on security tokens.

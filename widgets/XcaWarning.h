@@ -37,5 +37,6 @@ class xcaWarningGui : public QObject, public xcaWarning_i
 	void sqlerror(QSqlError err);
 	void error(const QString &msg);
 	void notice(const QString &msg);
+	bool acceptLibrary(const QString &path);
 };
 #endif

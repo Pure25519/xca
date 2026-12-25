@@ -52,6 +52,13 @@ macro(ServiceTest name)
   list(APPEND CORE_BINARIES ${name})
 endmacro()
 
+# A library that leaves a marker file when it is loaded: the tests of the
+# accepted PKCS#11 libraries name it in a database (BTD-370)
+add_library(pkcs11_marker MODULE
+	${PROJECT_SOURCE_DIR}/test/pkcs11marker/pkcs11_marker.cpp)
+target_link_libraries(pkcs11_marker ${ASAN_LIB} ${CMAKE_DL_LIBS})
+add_dependencies(tests pkcs11_marker)
+
 file(GLOB service_tests CONFIGURE_DEPENDS
 	${SERVICE_TEST_DIR}/test_service_*.cpp)
 list(SORT service_tests)

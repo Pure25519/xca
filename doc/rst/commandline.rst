@@ -34,6 +34,14 @@ stored one, also in the GUI and also when the database has an empty password.
 If it does not match, XCA shows "Password verify error" and then the unlock
 dialog, instead of opening the database without checking the given password.
 
+PKCS#11 libraries
+-----------------
+
+``xca --no-gui`` loads a PKCS#11 library that the database names only if you
+accepted it on this computer, see :ref:`token`. Otherwise it prints
+``warning token_library_not_accepted`` on standard error and goes on without the
+library. No option answers this, ``--yes`` neither.
+
 JSON output
 -----------
 

@@ -10,6 +10,7 @@
 #include <memory>
 
 #include <QDateTime>
+#include <QDir>
 #include <QJsonArray>
 
 #include <openssl/evp.h>
@@ -30,6 +31,7 @@
 #include "lib/issuance.h"
 #include "lib/issuance_checks.h"
 #include "lib/json_report.h"
+#include "lib/pkcs11_accept.h"
 #include "lib/pki_crl.h"
 #include "lib/pki_evp.h"
 #include "lib/pki_key.h"
@@ -37,6 +39,7 @@
 #include "lib/pki_multi.h"
 #include "lib/pki_temp.h"
 #include "lib/pki_x509.h"
+#include "lib/profile_store.h"
 #include "lib/pki_x509req.h"
 #include "lib/request.h"
 #include "lib/template.h"
@@ -540,6 +543,21 @@ static void cmdSign(CommandContext &ctx)
 
 /* --- renew ------------------------------------------------------------ */
 
+/* The profiles a re-key of a CA could not take along (BTD-344) */
+static void warnLeftBehind(CommandContext &ctx, const pki_x509 *old,
+			const pki_x509 *cert)
+{
+	if (!cert->isCA())
+		return;
+	QStringList left = ProfileStore::assigned(old, "profile");
+	for (const QString &name : ProfileStore::assigned(cert, "profile"))
+		left.removeAll(name);
+	if (!left.isEmpty())
+		ctx.result->warning("profile_not_inherited", QObject::tr(
+			"No signature for the new key, so not assigned to the "
+			"new CA: %1").arg(left.join(", ")));
+}
+
 /* BTD-56: subject, extensions and issuer of the predecessor through
  * db_x509::renew(); the predecessor stays (revoke is its own command) */
 static void cmdRenew(CommandContext &ctx)
@@ -572,7 +590,7 @@ static void cmdRenew(CommandContext &ctx)
 	r.notBefore = period.notBefore;
 	r.notAfter = period.notAfter;
 	r.validity = period.validity;
-	pki_x509 *issuer = old->getSigner();
+	pki_x509 *issuer = RenewalSpec::issuerOf(old);
 
 	pki_multi fileItems;
 	/* --plan of a re-key: the new key is made in memory only, never
@@ -620,7 +638,8 @@ static void cmdRenew(CommandContext &ctx)
 		 * inside the transaction --plan rolls back; the result
 		 * carries no document */
 		IssuanceSpec spec = r.issuanceSpec();
-		Database.model<db_x509>()->renew(ctx.svc, { r });
+		warnLeftBehind(ctx, old,
+			Database.model<db_x509>()->renew(ctx.svc, { r })[0]);
 		ctx.result->plannedCertificate(spec);
 		renewal["successor"] = QJsonValue();
 		ctx.result->set("renewal", renewal);
@@ -636,6 +655,7 @@ static void cmdRenew(CommandContext &ctx)
 	/* the spec it was issued from, for the cap (validity_capped) */
 	IssuanceSpec spec = r.issuanceSpec();
 	ctx.result->writtenCertificate(cert, spec);
+	warnLeftBehind(ctx, old, cert);
 	renewal["successor"] = ref(cert);
 	ctx.result->set("renewal", renewal);
 	if (o.has("rekey"))
@@ -764,6 +784,26 @@ static void cmdQueryShow(CommandContext &ctx)
 {
 	JsonReport::write(stdout, JsonReport::savedQuery(SavedQueries::get(
 		ctx.opts.args().value(0)).toJson()));
+}
+
+/* The user accepts a PKCS#11 library on this computer (BTD-370); no
+ * database and no result document */
+static void cmdTokenLibraryAccept(CommandContext &ctx)
+{
+	QString path, name = ctx.opts.args().value(0);
+
+	try {
+		/* portable: a relative name would mean the program directory */
+		if (QDir::isRelativePath(name))
+			throw serviceError("token_library_refused", QObject::tr(
+				"The path of the library must be absolute"));
+		path = AcceptedLibraries::canonical(name);
+	} catch (serviceError &err) {
+		throw usageError(err.code, err.getString());
+	}
+	AcceptedLibraries::add(path);
+	console_write(stderr, QObject::tr("Accepted PKCS#11 library: %1")
+			.arg(AcceptedLibraries::printable(path)).toUtf8() + '\n');
 }
 
 static void cmdList(CommandContext &ctx)
@@ -1049,6 +1089,21 @@ void registerCommands(Registry &r)
 	registerExportCommands(r);
 	registerBootstrapCommand(r);
 	registerMtcCommands(r);
+
+	c = Command();
+	c.name = "token-library-accept";
+	c.usage = "<absolute path>";
+	c.summary = QObject::tr("allow a PKCS#11 library to be loaded on this "
+				"computer");
+	c.description = QObject::tr(
+		"  A database names the PKCS#11 libraries of its tokens. XCA "
+		"and bxc-pki load\n  only those that you accepted once on this "
+		"computer, here or in the options of\n  XCA. Accept only a "
+		"library you trust: it runs with your rights.");
+	c.minArgs = c.maxArgs = 1;
+	c.needsDatabase = false;
+	c.handler = cmdTokenLibraryAccept;
+	r.add(c);
 
 	c = Command();
 	c.name = "list";

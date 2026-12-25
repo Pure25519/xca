@@ -368,7 +368,7 @@ ImportResult database_model::importItems(const ServiceContext &ctx,
 			 * or template does not read the table (BTD-115) */
 			pki_x509 *cert = dynamic_cast<pki_x509 *>(pki);
 			bool revocations = dynamic_cast<pki_crl *>(pki) ||
-				(cert && (cert->isCA() || orphanCrls()));
+				(cert && (cert->countsAsCA() || orphanCrls()));
 			revocationTable before;
 			if (revocations)
 				before = readRevocations();
@@ -435,7 +435,7 @@ ImportResult database_model::importItems(const ServiceContext &ctx,
 				pki_crl *imported = dynamic_cast<pki_crl *>(stored);
 				pki_x509 *ca = imported ? imported->getIssuer() :
 					dynamic_cast<pki_x509 *>(stored);
-				if (ca && ca->isCA()) {
+				if (ca && ca->countsAsCA()) {
 					QStringList restored = IssuerState::sync(
 						ctx, ca, true);
 					/* a CRL alone brings its own entries */

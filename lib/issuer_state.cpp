@@ -28,16 +28,31 @@ int IssuerState::deferred = 0;
 
 static const char markerKey[] = "bxc_issuer_heal";
 
+/* The same for a certificate that is not in memory; one that cannot be read
+ * counts, so that nothing stored for it is lost */
+static bool storedCountsAsCA(const QByteArray &b64)
+{
+	pki_x509 cert;
+	QByteArray der = QByteArray::fromBase64(b64);
+	try {
+		cert.d2i(der);
+	} catch (errorEx &) {
+		return true;
+	}
+	return cert.countsAsCA();
+}
+
 QList<QVariant> IssuerState::ids(const pki_x509 *ca)
 {
 	QList<QVariant> list;
 	pki_x509 *self = const_cast<pki_x509 *>(ca);
-	if (!ca || !ca->isCA() || !ca->getSqlItemId().isValid())
+	if (!ca || !ca->countsAsCA() || !ca->getSqlItemId().isValid())
 		return list;
 	XSqlQuery q;
-	SQL_PREPARE(q, "SELECT x509super.item FROM x509super "
-		"JOIN certs ON certs.item = x509super.item "
-		"WHERE certs.ca=1 AND x509super.subj_hash=? "
+	/* certs.ca is 0 for a CA with a damaged extension (BTD-345) */
+	SQL_PREPARE(q, "SELECT x509super.item, certs.ca, certs.cert "
+		"FROM x509super JOIN certs ON certs.item = x509super.item "
+		"WHERE x509super.subj_hash=? "
 		"AND x509super.key_hash=? ORDER BY x509super.item");
 	q.bindValue(0, QVariant(ca->getSubject().hashNum()));
 	q.bindValue(1, QVariant(self->pubHash()));
@@ -51,6 +66,9 @@ QList<QVariant> IssuerState::ids(const pki_x509 *ca)
 				Store.find(id.toULongLong()));
 		if (g && g != self && !g->compareNameAndKey(self))
 			continue;
+		if (!q.value(1).toInt() && !(g ? g->countsAsCA() :
+				storedCountsAsCA(q.value(2).toByteArray())))
+			continue;
 		seen = seen || id.toULongLong() ==
 				ca->getSqlItemId().toULongLong();
 		list << id;
@@ -58,6 +76,29 @@ QList<QVariant> IssuerState::ids(const pki_x509 *ca)
 	if (!seen)
 		list << ca->getSqlItemId();
 	return list;
+}
+
+QVariant IssuerState::heir(const pki_x509 *ca, bool *signs)
+{
+	QVariant first;
+	XSqlQuery q;
+	if (signs)
+		*signs = false;
+	SQL_PREPARE(q, "SELECT ca FROM certs WHERE item=?");
+	foreach(const QVariant &id, ids(ca)) {
+		if (id.toULongLong() == ca->getSqlItemId().toULongLong())
+			continue;
+		q.bindValue(0, id);
+		q.exec();
+		if (q.next() && q.value(0).toInt()) {
+			if (signs)
+				*signs = true;
+			return id;
+		}
+		if (!first.isValid())
+			first = id;
+	}
+	return first;
 }
 
 QList<pki_x509 *> IssuerState::generations(const pki_x509 *ca)
@@ -873,7 +914,7 @@ QStringList IssuerState::sync(const ServiceContext &ctx, pki_x509 *ca,
 
 void IssuerState::certificateStored(pki_x509 *ca)
 {
-	if (deferred || !ca || !ca->isCA())
+	if (deferred || !ca || !ca->countsAsCA())
 		return;
 	/* if the database was healed before ca came, it is afterwards */
 	bool current = markerCurrent(ca);
@@ -889,7 +930,7 @@ static QList<QPair<pki_x509 *, int> > issuers()
 	QList<QPair<pki_x509 *, int> > list;
 	QSet<pki_x509 *> seen;
 	for (pki_x509 *ca : Store.getAll<pki_x509>()) {
-		if (!ca->isCA() || !ca->getSqlItemId().isValid() ||
+		if (!ca->countsAsCA() || !ca->getSqlItemId().isValid() ||
 		    seen.contains(ca))
 			continue;
 		QList<pki_x509 *> gens = IssuerState::generations(ca);

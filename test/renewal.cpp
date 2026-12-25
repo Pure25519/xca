@@ -26,6 +26,11 @@
 
 #include "widgets/XcaWarning.h"
 #include "lib/db_key.h"
+#include "lib/db_x509.h"
+#include "lib/pki_evp.h"
+
+#include <openssl/pem.h>
+#include <openssl/x509.h>
 #include "lib/issuance.h"
 #include <QMessageBox>
 #include "lib/XcaWarningCore.h"
@@ -165,6 +170,118 @@ void test_main::renewalSigningFails()
 			CCHAR(renewErrors[0]));
 		QCOMPARE(Store.getAll<pki_x509>().size(), before);
 		QCOMPARE(getcerts("renew leaf").size(), 1);
+	} catch (errorEx &err) {
+		QVERIFY2(false, CCHAR(err.getString()));
+	}
+}
+
+/* The certificate of pki signed again with md, as an import brings it */
+static pki_x509 *signedWith(pki_x509 *pki, pki_key *caKey, const EVP_MD *md,
+		const QString &name)
+{
+	X509 *x = X509_dup(pki->getCert());
+	pki_evp *key = dynamic_cast<pki_evp *>(caKey);
+	EVP_PKEY *priv = key ? key->decryptKey() : nullptr;
+	BIO *bio = BIO_new(BIO_s_mem());
+	pki_x509 *copy = nullptr;
+	/* another serial: the database keeps one certificate once */
+	ASN1_INTEGER_set(X509_get_serialNumber(x), 0x51);
+	if (priv && X509_sign(x, priv, md) && PEM_write_bio_X509(bio, x)) {
+		copy = new pki_x509();
+		copy->fromPEM_BIO(bio, name);
+		copy->setIntName(name);
+		copy = dynamic_cast<pki_x509 *>(
+				Database.model<db_x509>()->insert(copy));
+	}
+	BIO_free(bio);
+	EVP_PKEY_free(priv);
+	X509_free(x);
+	return copy;
+}
+
+void test_main::renewalDigest_data()
+{
+	QTest::addColumn<QString>("caKey");
+	QTest::addColumn<int>("oldDigest");
+	/* what the user picks in the dialog, empty: nothing */
+	QTest::addColumn<QString>("choice");
+	/* the default digest of the database */
+	QTest::addColumn<QString>("configured");
+	QTest::addColumn<int>("signature");
+	QTest::newRow("SHA-1 is not taken over")
+		<< "RSA:2048" << (int)NID_sha1 << "" << "SHA256"
+		<< (int)NID_sha256WithRSAEncryption;
+	QTest::newRow("MD5 is not taken over")
+		<< "RSA:2048" << (int)NID_md5 << "" << "SHA256"
+		<< (int)NID_sha256WithRSAEncryption;
+	QTest::newRow("the default digest of an EC key")
+		<< "EC:secp384r1" << (int)NID_sha384 << "" << "SHA256"
+		<< (int)NID_ecdsa_with_SHA256;
+	QTest::newRow("an insecure default is not preselected")
+		<< "RSA:2048" << (int)NID_sha256 << "" << "SHA1"
+		<< (int)NID_sha256WithRSAEncryption;
+	QTest::newRow("an explicit choice")
+		<< "EC:secp384r1" << (int)NID_sha256 << "SHA384" << "SHA256"
+		<< (int)NID_ecdsa_with_SHA384;
+}
+
+/* BTD-344: the dialog renews with the default digest of the signing
+ * key, never with the digest of the old certificate */
+void test_main::renewalDigest()
+{
+	QFETCH(QString, caKey);
+	QFETCH(int, oldDigest);
+	QFETCH(QString, choice);
+	QFETCH(QString, configured);
+	QFETCH(int, signature);
+	try {
+		openDB();
+		ServiceContext ctx(ServiceContext::cli, "os:test");
+		db_key *keys = Database.model<db_key>();
+		db_x509 *certs = Database.model<db_x509>();
+		pki_key *signKey = keys->newKey(keyjob(caKey), "digest CA");
+		pki_key *eeKey = keys->newKey(keyjob("EC:prime256v1"), "EE");
+		QVERIFY(signKey && eeKey);
+		IssuanceSpec spec;
+		spec.name = "Digest CA";
+		spec.subject.addEntryByNid(NID_commonName, spec.name);
+		spec.key = signKey;
+		spec.notBefore = a1time(QDateTime::currentDateTimeUtc().addDays(-1));
+		spec.notAfter = a1time(QDateTime::currentDateTimeUtc().addYears(2));
+		spec.hashAlgo = digest(NID_sha256);
+		spec.extensions.basicCA = ExtensionSpec::bc_ca;
+		spec.extensions.keyUsage << "keyCertSign" << "cRLSign";
+		pki_x509 *ca = certs->newCert(ctx, spec);
+		QVERIFY(ca);
+		IssuanceSpec ee;
+		ee.name = "digest template";
+		ee.subject.addEntryByNid(NID_commonName, "digest.example");
+		ee.key = eeKey;
+		ee.signer = ca;
+		ee.notBefore = a1time();
+		ee.notAfter = a1time(QDateTime::currentDateTimeUtc().addDays(30));
+		ee.hashAlgo = digest(NID_sha256);
+		ee.extensions.basicCA = ExtensionSpec::bc_not_ca;
+		pki_x509 *made = certs->newCert(ctx, ee);
+		QVERIFY(made);
+		pki_x509 *old = signedWith(made, signKey,
+				EVP_get_digestbynid(oldDigest), "digest leaf");
+		QVERIFY(old);
+		QCOMPARE(old->getSigner(), ca);
+
+		digest::setDefault(configured);
+		whenShown<CertExtend>("CertExtend", [choice](CertExtend *dlg) {
+			if (!choice.isEmpty())
+				dlg->hashAlgo->setCurrent(digest(choice));
+			renewAsIs(dlg);
+		});
+		mainwin->certView->renewal({ certs->index(old) });
+		digest::setDefault("SHA256");
+
+		QList<pki_x509 *> l = getcerts("digest leaf");
+		QCOMPARE(l.size(), 2);
+		pki_x509 *nu = l[0] == old ? l[1] : l[0];
+		QCOMPARE(X509_get_signature_nid(nu->getCert()), signature);
 	} catch (errorEx &err) {
 		QVERIFY2(false, CCHAR(err.getString()));
 	}

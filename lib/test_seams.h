@@ -42,9 +42,16 @@ namespace TestSeams
 	 * of the constructor, after the models are created and loaded */
 	void failNextOpenAfterModels();
 	bool openFailsAfterModels();
-	/* AuditLog::verify() (BTD-156): called after the entries are read,
-	 * before the audit keys and the revocations, each time these are */
+	/* database_model (BTD-346): called during the schema migration,
+	 * right after the copy of the old file, inside the transaction */
+	extern std::function<void()> duringMigration;
+	/* AuditLog::verify() (BTD-346): called after the end of the log
+	 * is read, before the audit keys and the revocations, inside the
+	 * read transaction */
 	extern std::function<void()> duringAuditVerify;
+	/* AuditLog::verify() (BTD-346): called after that transaction,
+	 * before the entries are read and computed */
+	extern std::function<void()> duringAuditCompute;
 	/* pki_scard (BTD-316): the next read of CKA_EC_PARAMS of a token
 	 * key fails with the PKCS#11 return value rv */
 	void failNextEcParamsRead(unsigned long rv);

@@ -61,6 +61,7 @@ json_report.cpp	json_report.h
 staged_file.cpp	staged_file.h
 test_seams.cpp	test_seams.h
 crl_policy.cpp	crl_policy.h
+pkcs11_accept.cpp	pkcs11_accept.h
 database_lock.cpp	database_lock.h
 mtc_format.cpp	mtc_format.h	mtc_tree.cpp	mtc_tree.h
 mtc_verify.cpp	mtc_verify.h	mtc_der.h

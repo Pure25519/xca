@@ -7,6 +7,7 @@
 
 #include "db_base.h"
 #include "issuer_state.h"
+#include "profile_store.h"
 
 #include <typeinfo>
 #include "func.h"
@@ -838,8 +839,24 @@ DeleteResult db_base::deleteItems(const ServiceContext &ctx,
 			params = AuditParams();
 			params.set("name", current.name);
 			pki_x509 *ca = dynamic_cast<pki_x509 *>(pki);
-			if (ca && ca->isCA())
+			if (ca && ca->countsAsCA()) {
 				params.set("issuer_id", IssuerState::issuerId(ca));
+				/* the assignments of the issuer and the CA
+				 * certificate that carries them on; empty
+				 * ca_id: none is left (BTD-344) */
+				QStringList profiles = ProfileStore::assigned(
+						ca, "profile");
+				QStringList policies = ProfileStore::assigned(
+						ca, "policy");
+				if (!profiles.isEmpty())
+					params.set("profile", profiles.join(","));
+				if (!policies.isEmpty())
+					params.set("policies", policies.join(","));
+				QVariant heir = IssuerState::heir(ca);
+				if (heir.isValid() && !(profiles.isEmpty() &&
+							policies.isEmpty()))
+					params.set("ca_id", heir.toLongLong());
+			}
 
 			QList<pki_base *> deps = dependentsOf(pki, &revocations);
 			int count = 0;

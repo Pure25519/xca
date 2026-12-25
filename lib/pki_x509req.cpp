@@ -336,8 +336,7 @@ QString pki_x509req::getAttribute(int nid) const
 		return QString("");
 	count = X509_ATTRIBUTE_count(att);
 	for (int j = 0; j < count; j++)
-		ret << asn1ToQString(X509_ATTRIBUTE_get0_type(att, j)->
-		                    value.asn1_string);
+		ret << asn1TypeToQString(X509_ATTRIBUTE_get0_type(att, j));
 	return ret.join(", ");
 }
 
