@@ -148,7 +148,7 @@
     }
   ],
   "roles": [
-    { "name": "ca-admin", "api_keys": ["env:BXC_PKI_ADMIN_KEY"] },
-    { "name": "reader", "client_cert_subjects": ["CN=idial,O=BxC Security,C=DE"] }
+    { "name": "ca-admin", "cas": ["*"], "api_keys": ["env:BXC_PKI_ADMIN_KEY"] },
+    { "name": "reader", "cas": ["ot-rsa-issuing", "ot-p256-issuing"], "client_cert_subjects": ["CN=idial,O=BxC Security,C=DE"] }
   ]
 }
