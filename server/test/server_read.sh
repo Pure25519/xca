@@ -540,7 +540,8 @@ for proto in tls1_2 tls1_3; do
     for _ in $(seq 1 60); do [ "$(refused)" -ge "$marks" ] && break; sleep 0.5; done
     [ "$(refused)" = "$marks" ] || fail "$proto: $(refused) refused handshakes, expected $marks"
 done
-n=$(sql "SELECT COUNT(*) FROM audit_log WHERE actor LIKE 'cert:%' AND json_extract(CAST(params AS TEXT), '\$.db_unlock_verified') IS NOT 1")
+# (the checkpoint and its key, written by themselves, never carry it)
+n=$(sql "SELECT COUNT(*) FROM audit_log WHERE actor LIKE 'cert:%' AND action NOT IN ('audit.checkpoint', 'audit.key_create') AND json_extract(CAST(params AS TEXT), '\$.db_unlock_verified') IS NOT 1")
 [ "$n" = 0 ] || fail "$n entries of clients without db_unlock_verified"
 # an entry that no export can write
 sql "INSERT INTO audit_log (seq, created, actor, channel, action, object_type, object_id, params, result, error_code, prev_hash, hash) SELECT seq + 1, created, actor, channel, action, object_type, object_id, '{\"count\":1.5}', result, error_code, prev_hash, hash FROM audit_log ORDER BY seq DESC LIMIT 1"
