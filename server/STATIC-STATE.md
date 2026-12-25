@@ -46,7 +46,7 @@ Constants (`static const`, `constexpr`, the action names of `AuditLog`) are immu
 |---|---|---|
 | `Database` (`xca_db`) | `lib/database_model.cpp` | worker only: opened, used and closed on the worker |
 | `Store` (`pki_lookup`) | `lib/pki_base.cpp` | worker only |
-| `database_model::open_without_password`, `refuse_schema_upgrade`, `read_only` | `lib/database_model.h` | worker only |
+| `database_model::open_without_password`, `refuse_schema_upgrade`, `read_only`, `token_libraries` | `lib/database_model.h` | worker only |
 | `ServiceContext::processChannel`, `processPasswordVerified` | `lib/audit.h` | worker only: set to `rest` and by the open on the worker; the request threads build no `ServiceContext`, the job does |
 | `AuditFailureCapture::current`, `checkpointNotices`, `failedCheckpointHead`, `lostEntries` | `lib/audit.*` | worker only |
 | `skippedRows` | `lib/db_base.cpp` | worker only |
@@ -58,7 +58,7 @@ Constants (`static const`, `constexpr`, the action names of `AuditLog`) are immu
 | `XSqlQuery::table_prefix`, `DatabaseStamp`, `dbhistory::lastRemote` | `lib/sql.h`, `lib/dbhistory.h` | worker only |
 | OID tables (`first_additional_oid`, `extkeyuse_nid`, `distname_nid`, `oid_name_clash`, `oid_lower_map`, `dn_translations`, `D`), `builtinCurves` | `lib/oid.cpp`, `lib/func_base.cpp`, `lib/pki_key.cpp` | worker only: `initOIDs()` runs in the worker's open job |
 | `Entropy` pool and timer | `lib/entropy.*` | worker only: the `Entropy` object lives on the worker's stack |
-| `pkcs11` state (`pctr`, `libraries`, `segv_data`, provider methods, `eng_idx`) | `lib/pkcs11*.cpp` | worker only (no token is used by the skeleton) |
+| `pkcs11` state (`pctr`, `libraries`, `segv_data`, provider methods, `eng_idx`) | `lib/pkcs11*.cpp` | worker only; no library is loaded: `openSession()` sets `database_model::token_libraries` to false (BTD-370) |
 | `pki_evp.cpp` library contexts | `lib/pki_evp.cpp` | thread-safe: guarded by its `QMutex` |
 | `staged_file.cpp` directory table | `lib/staged_file.cpp` | worker only (no file output in the skeleton) |
 | `JsonReport::json`, `is_gui_app`, `debug_info` patterns | `lib/json_report.h`, `lib/func_base.cpp`, `lib/debug_info.*` | set in `main()` before the threads start, read only afterwards |

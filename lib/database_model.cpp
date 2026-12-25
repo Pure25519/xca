@@ -55,6 +55,7 @@ xca_db Database;
 
 bool database_model::refuse_schema_upgrade = false;
 bool database_model::create_remote_tables = false;
+bool database_model::token_libraries = true;
 bool database_model::open_without_password = false;
 bool database_model::read_only = false;
 
@@ -678,7 +679,12 @@ database_model::database_model(const QString &name, const Passwd &pass)
 			throw errorEx("test seam: the open fails after the models "
 				"(BTD-299)");
 #endif
-		pkcs11::libraries.load(Settings["pkcs11path"]);
+		QString tokenLibs = Settings["pkcs11path"];
+		if (token_libraries)
+			pkcs11::libraries.load(tokenLibs);
+		else if (!tokenLibs.isEmpty())
+			qWarning("The PKCS#11 libraries that the database names "
+				"are not loaded");
 	} catch (...) {
 		/* No destructor runs for a failed constructor: undo here
 		 * what the destructor would, or the next open() inherits the

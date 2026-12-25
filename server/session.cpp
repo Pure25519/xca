@@ -148,6 +148,8 @@ QJsonObject openSession(const Config &config, const QString &httpLibrary)
 	/* entries without a caller, e.g. an upgrade baseline */
 	ServiceContext::processChannel = ServiceContext::rest;
 	database_model::open_without_password = false;
+	/* the database never decides which code runs here (BTD-370) */
+	database_model::token_libraries = false;
 	try {
 		Database.open(config.databasePath);
 	} catch (enum open_result r) {

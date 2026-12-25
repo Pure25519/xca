@@ -6,13 +6,16 @@
  */
 
 #include "pkcs11.h"
+#include "pkcs11_accept.h"
 #include "pk11_attribute.h"
 #include "exception.h"
 #include "db_base.h"
 #include "func.h"
 #include "pass_info.h"
+#include "XcaWarningCore.h"
 
 #include <openssl/rand.h>
+#include <QDir>
 
 pkcs11_lib::pkcs11_lib(const QString &f)
 {
@@ -24,11 +27,13 @@ pkcs11_lib::pkcs11_lib(const QString &f)
 		return;
 
 	try {
-		/* PKCS11 libs without path should be looked up locally */
-		QString realfile = file;
-		if (!realfile.contains("/") && !realfile.isEmpty())
-			realfile.prepend("./");
-		setFileName(realfile);
+		/* The only place that loads a library: exactly the path that
+		 * was compared with the accepted ones (BTD-370) */
+		QString path = AcceptedLibraries::canonical(file);
+		if (!AcceptedLibraries::contains(path))
+			throw errorEx(tr("Not loaded: this library has not been "
+				"accepted on this computer"));
+		setFileName(path);
 		if (!load())
 			throw errorEx(tr("Failed to open PKCS11 library: %1: %2").arg(file).arg(errorString()));
 
@@ -147,35 +152,79 @@ QString pkcs11_lib::name2File(const QString &name, bool *enabled)
 		if (enabled)
 			*enabled = ena[0] != '0';
 	}
-	return relativePath(libname);
+	/* a relative name must not become absolute through the current
+	 * directory (BTD-370) */
+	return QDir::isAbsolutePath(libname) ? relativePath(libname) : libname;
 }
 
 pkcs11_lib *pkcs11_lib_list::add_lib(const QString &fname)
 {
-	int idx = -1;
-	pkcs11_lib *l = NULL;
+	int idx = 0;
 
 	if (fname.isEmpty())
 		return NULL;
 
-	for (int i = 0; i < libs.size(); i++) {
-		l = libs[i];
-		if (!l->isLib(fname))
-			continue;
-		if (model_data.contains(i))
-			return l;
-		idx = i;
-		break;
+	AcceptedLibraries::add(AcceptedLibraries::canonical(fname));
+
+	while (idx < libs.size() && !libs[idx]->isLib(fname))
+		idx++;
+	if (idx == libs.size()) {
+		libs << new pkcs11_lib(fname);
+	} else if (libs[idx]->checked() == Qt::Checked &&
+		   !libs[idx]->isLoaded()) {
+		/* named by the database, not accepted until now */
+		QString name = libs[idx]->toData();
+		delete libs[idx];
+		libs[idx] = new pkcs11_lib(name);
 	}
-	if (idx == -1) {
-		pkcs11_lib *l = new pkcs11_lib(fname);
-		idx = libs.size();
-		libs << l;
+	int row = model_data.indexOf(idx);
+	if (row >= 0) {
+		emit dataChanged(index(row), index(row));
+		return libs[idx];
 	}
 	beginInsertRows(QModelIndex(), model_data.size(), model_data.size());
 	model_data << idx;
 	endInsertRows();
-	return l;
+	return libs[idx];
+}
+
+/* Before a library that a database names is loaded: false if the user, or
+ * a program without a user to ask, does not accept it */
+bool pkcs11_lib_list::ask(const QString &name)
+{
+	bool enabled;
+	QString path, file = pkcs11_lib::name2File(name, &enabled);
+
+	if (!enabled)
+		return true;
+	try {
+		path = AcceptedLibraries::canonical(file);
+	} catch (serviceError &err) {
+		/* a missing file is shown in the list of the options only */
+		if (err.code == "token_library_refused")
+			xcaWarning::codeWarning(err.code, err.getString());
+		return true;
+	}
+	if (AcceptedLibraries::contains(path))
+		return true;
+	if (declined.contains(path))
+		return false;
+	if (xcaWarning::acceptLibrary(path)) {
+		try {
+			AcceptedLibraries::add(path);
+			return true;
+		} catch (errorEx &err) {
+			XCA_ERROR(err);
+		}
+	}
+	declined << path;
+	xcaWarning::codeWarning("token_library_not_accepted", QObject::tr(
+		"The PKCS#11 library '%1' that the database names is not "
+		"loaded. If you trust it, accept it once on this computer: "
+		"in the options of XCA, or with the command "
+		"'bxc-pki token-library-accept' and its path")
+		.arg(AcceptedLibraries::printable(path)));
+	return false;
 }
 
 void pkcs11_lib_list::load(const QString &list)
@@ -195,6 +244,7 @@ void pkcs11_lib_list::load(const QString &list)
 			}
 		}
 		if (!newitem) {
+			ask(name);
 			newitem = new pkcs11_lib(name);
 		}
 		newlist << newitem;
@@ -243,6 +293,7 @@ QString pkcs11_lib_list::getPkcs11Provider() const
 
 void pkcs11_lib_list::remove_libs()
 {
+	declined.clear();
 	if (libs.isEmpty())
 		return;
 	beginRemoveRows(QModelIndex(), 0, libs.size() -1);
@@ -326,6 +377,12 @@ bool pkcs11_lib_list::setData(const QModelIndex &index,
 		return true;
 	}
 	QString file = l->toData(value == Qt::Checked);
+	if (value == Qt::Checked) {
+		/* the user wants it now: ask again */
+		declined.clear();
+		if (!ask(file))
+			return false;
+	}
 
 	delete l;
 	int idx = model_data[index.row()];

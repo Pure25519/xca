@@ -1,0 +1,135 @@
+/* vi: set sw=4 ts=4:
+ *
+ * The accepted PKCS#11 libraries (BTD-370), see pkcs11_accept.h
+ */
+
+#include "pkcs11_accept.h"
+#include "exception.h"
+#include "func.h"
+#include "staged_file.h"
+
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QStandardPaths>
+
+#if !defined(Q_OS_WIN32)
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
+QString AcceptedLibraries::fileName()
+{
+	/* Not getUserSettingsDir(): it keeps the directory of its first call,
+	 * which the GUI makes before the application name is set, so the GUI
+	 * and the command line would have a list each */
+	QString dir = QStandardPaths::writableLocation(
+				QStandardPaths::AppDataLocation);
+#if defined(Q_OS_WIN32)
+	if (portable_app())
+		dir = getUserSettingsDir();
+#endif
+	return dir.isEmpty() ? QString() : dir + "/pkcs11-libraries.json";
+}
+
+QString AcceptedLibraries::canonical(const QString &name)
+{
+	QString path = QDir::fromNativeSeparators(name);
+
+	/* the portable application stores paths below its own directory
+	 * without it (relativePath()) */
+	if (portable_app() && !path.isEmpty() && QDir::isRelativePath(path))
+		path.prepend(getHomeDir() + "/");
+	/* ":" starts a Qt resource, which counts as absolute */
+	if (!QDir::isAbsolutePath(path) || path.startsWith(":"))
+		throw serviceError("token_library_refused", QObject::tr(
+			"The PKCS#11 library '%1' is not loaded: only absolute "
+			"paths are accepted").arg(printable(name)));
+#if defined(Q_OS_WIN32)
+	/* a network share is not contacted before the user accepted it */
+	if (path.startsWith("//"))
+		return QDir::cleanPath(path);
+#endif
+	path = QFileInfo(path).canonicalFilePath();
+	if (path.isEmpty())
+		throw serviceError("token_library_missing", QObject::tr(
+			"The PKCS#11 library '%1' does not exist")
+			.arg(printable(name)));
+	return path;
+}
+
+/* An unreadable list accepts nothing. The same for one that another user
+ * owns or may write. */
+QStringList AcceptedLibraries::read()
+{
+	QStringList libs;
+	QFile f(fileName());
+
+	if (f.fileName().isEmpty() || !f.open(QIODevice::ReadOnly))
+		return libs;
+#if !defined(Q_OS_WIN32)
+	struct stat st;
+	if (fstat(f.handle(), &st) || !S_ISREG(st.st_mode) ||
+	    st.st_uid != geteuid() || (st.st_mode & (S_IWGRP | S_IWOTH))) {
+		qWarning().noquote() << "Ignored, another user can write it:"
+				<< f.fileName();
+		return libs;
+	}
+#endif
+	QJsonObject o = QJsonDocument::fromJson(f.readAll()).object();
+	if (o["version"].toInt() != 1)
+		return libs;
+	for (const QJsonValue &v : o["libraries"].toArray()) {
+		if (v.isString())
+			libs << v.toString();
+	}
+	return libs;
+}
+
+bool AcceptedLibraries::contains(const QString &path)
+{
+	return !path.isEmpty() && read().contains(path);
+}
+
+void AcceptedLibraries::add(const QString &path)
+{
+	QStringList libs = read();
+	QString file = fileName();
+
+	if (path.isEmpty() || libs.contains(path))
+		return;
+	if (file.isEmpty())
+		throw serviceError("write_failed", QObject::tr(
+			"There is no settings directory to store the accepted "
+			"PKCS#11 library in"));
+#if !defined(Q_OS_WIN32)
+	/* e.g. sudo with the home directory of the user */
+	QFileInfo old(file);
+	if (old.exists() && old.ownerId() != geteuid())
+		throw serviceError("write_failed", QObject::tr(
+			"The file '%1' belongs to another user").arg(file));
+#endif
+	libs << path;
+	QDir().mkpath(QFileInfo(file).path());
+	StagedFile::writeFile(file, QJsonDocument(QJsonObject {
+			{ "version", 1 },
+			{ "libraries", QJsonArray::fromStringList(libs) },
+		}).toJson(), true, true);
+}
+
+QString AcceptedLibraries::printable(const QString &path)
+{
+	QString s;
+
+	for (const QChar &c : path) {
+		if (c.isPrint())
+			s += c;
+		else
+			s += QString("\\u%1").arg(c.unicode(), 4, 16,
+						QChar('0'));
+	}
+	return s;
+}

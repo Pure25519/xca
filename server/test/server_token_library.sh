@@ -2,7 +2,8 @@
 # PKCS#11 libraries named in the database of xca-server (BTD-370).
 # MARKER_LIB creates the file XCA_TEST_LIBRARY_MARKER when it is loaded:
 #  1. the server opens the database and answers, the library is not loaded
-#  2. a name without a directory, found in the current directory: the same
+#  2. the same after the user accepted it, which bxc-pki then loads
+#  3. a name without a directory, found in the current directory: the same
 # Environment: SERVER, BXC_PKI, SQL_EXEC, MARKER_LIB, OPENSSL, WORK, CMAKE,
 # SERVER_TEST_DIR.
 
@@ -96,6 +97,15 @@ serve() {
 
 names "1:$MARKER_LIB"
 serve absolute
+grep -q 'libraries that the database names are not loaded' "$WORK/absolute.err" ||
+    fail "the server does not say that it loads no library"
+
+"$BXC_PKI" token-library-accept "$MARKER_LIB" || die "token-library-accept failed"
+"$BXC_PKI" list --db "$DB" --password env:XCA_SERVER_DB_PASSWORD > "$WORK/list.json" ||
+    die "bxc-pki list failed"
+[ -e "$XCA_TEST_LIBRARY_MARKER" ] || fail "bxc-pki does not load the accepted library"
+rm -f "$XCA_TEST_LIBRARY_MARKER"
+serve accepted
 
 cp "$MARKER_LIB" "$WORK/local.so"
 names "1:local.so"

@@ -1,5 +1,6 @@
 # BTD-370: a PKCS#11 library named in the settings of a database is not
-# loaded by bxc-pki and xca --no-gui. MARKER_LIB creates the file
+# loaded by bxc-pki and xca --no-gui before the user accepted it with
+# bxc-pki token-library-accept. MARKER_LIB creates the file
 # XCA_TEST_LIBRARY_MARKER when it is loaded.
 include("${LIB}")
 
@@ -44,13 +45,94 @@ function(both label want)
 endfunction()
 
 names("1:${MARKER_LIB}")
-both("absolute name" OFF)
+set(refused "warning token_library_not_accepted: [^\n]*token-library-accept")
+both("absolute name" OFF "${refused}")
 
 # a name without a directory, found in the current directory before
 file(COPY_FILE "${MARKER_LIB}" "${WORK}/local.so")
 names("1:local.so")
-both("relative name" OFF)
+set(relative "warning token_library_refused: [^\n]*absolute")
+both("relative name" OFF "${relative}")
 names("./local.so")
-both("relative path" OFF)
+both("relative path" OFF "${relative}")
+# a Qt resource name counts as absolute in Qt
+names(":/local.so")
+both("resource name" OFF "${relative}")
+# a disabled library is no warning
+names("0:${MARKER_LIB}")
+both("disabled" OFF)
+if(err MATCHES "token_library")
+  fail("a warning for a disabled library:\n${err}")
+endif()
+# neither is one that does not exist
+names("${WORK}/none.so")
+both("missing" OFF)
+if(err MATCHES "token_library")
+  fail("a warning for a missing library:\n${err}")
+endif()
+
+# --- the user accepts it ------------------------------------------------
+bxc("accept without a path" 2 token-library-accept)
+foreach(name local.so ./local.so "")
+  bxc("accept '${name}'" 2 token-library-accept "${name}")
+endforeach()
+bxc("accept relative" 2 token-library-accept local.so)
+expect_error("accept relative" token_library_refused)
+bxc("accept missing" 2 token-library-accept "${WORK}/none.so")
+expect_error("accept missing" token_library_missing)
+
+set(list "${WORK}/home/.local/share/de.hohnstaedt.xca/pkcs11-libraries.json")
+if(EXISTS "${list}")
+  fail("a refused library made a list")
+endif()
+file(REAL_PATH "${MARKER_LIB}" real)
+bxc("accept" 0 token-library-accept "${MARKER_LIB}")
+if(NOT out STREQUAL "" OR NOT err MATCHES "${real}")
+  fail("accept: stdout '${out}', stderr '${err}'")
+endif()
+loaded("accept loads nothing" OFF)
+file_mode("${list}" mode)
+file(READ "${list}" doc)
+jget(first "${doc}" libraries 0)
+if(NOT mode STREQUAL 600 OR NOT first STREQUAL real)
+  fail("the list: mode ${mode}, content ${doc}")
+endif()
+
+names("1:${MARKER_LIB}")
+both("accepted" ON)
+if(err MATCHES "token_library")
+  fail("a warning for an accepted library:\n${err}")
+endif()
+
+# --- what is compared is the file that would be loaded --------------------
+file(MAKE_DIRECTORY "${WORK}/sub")
+file(COPY_FILE "${MARKER_LIB}" "${WORK}/other.so")
+file(CREATE_LINK "${MARKER_LIB}" "${WORK}/sub/link.so" SYMBOLIC)
+names("${WORK}/sub/../sub/link.so")
+both("link to the accepted library" ON)
+file(REMOVE "${WORK}/sub/link.so")
+file(CREATE_LINK "${WORK}/other.so" "${WORK}/sub/link.so" SYMBOLIC)
+both("the link changed" OFF "${refused}")
+bxc("accept the link" 0 token-library-accept "${WORK}/sub/link.so")
+both("link accepted" ON)
+file(REMOVE "${WORK}/sub/link.so")
+file(CREATE_LINK "${WORK}/local.so" "${WORK}/sub/link.so" SYMBOLIC)
+both("the accepted link changed" OFF "${refused}")
+
+# the file name of a warning cannot change the terminal
+string(ASCII 27 esc)
+file(COPY_FILE "${MARKER_LIB}" "${WORK}/a${esc}[2J.so")
+names("${WORK}/a${esc}[2J.so")
+both("control character" OFF "a.u001b.2J")
+
+# --- a list that others can write, or that is damaged, accepts nothing ----
+names("1:${MARKER_LIB}")
+file(CHMOD "${list}" PERMISSIONS OWNER_READ OWNER_WRITE GROUP_WRITE)
+both("list writable by the group" OFF "${refused}")
+file(WRITE "${list}" "{ damaged")
+file(CHMOD "${list}" PERMISSIONS OWNER_READ OWNER_WRITE)
+both("damaged list" OFF "${refused}")
+bxc("accept again" 0 token-library-accept "${MARKER_LIB}")
+both("accepted again" ON)
 
 message(STATUS "libraries named in a database ok")

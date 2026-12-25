@@ -27,6 +27,8 @@ class pkcs11_lib : public QLibrary
 
   public:
 	static QString name2File(const QString &name, bool *enabled = nullptr);
+	/* Loads the library only if it is one of AcceptedLibraries, else
+	 * driverInfo() says why it is not loaded (BTD-370) */
 	pkcs11_lib(const QString &file);
 	pkcs11_lib() = delete;
 	~pkcs11_lib();
@@ -93,10 +95,18 @@ class pkcs11_lib_list: public QAbstractListModel
 {
 	QList<pkcs11_lib*> libs;
 	QList<int> model_data;
+	/* not accepted since the database was opened: not asked again */
+	QStringList declined{};
+
+	bool ask(const QString &name);
 
     public:
 	~pkcs11_lib_list();
+	/* The user chose this library: it is accepted from now on. Throws a
+	 * serviceError if it cannot be accepted */
 	pkcs11_lib *add_lib(const QString &fname);
+	/* The libraries a database names; xcaWarning::acceptLibrary()
+	 * decides about each one that is not accepted yet (BTD-370) */
 	void load(const QString &list);
 	slotidList getSlotList() const;
 	QString getPkcs11Provider() const;

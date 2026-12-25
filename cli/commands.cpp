@@ -30,6 +30,7 @@
 #include "lib/issuance.h"
 #include "lib/issuance_checks.h"
 #include "lib/json_report.h"
+#include "lib/pkcs11_accept.h"
 #include "lib/pki_crl.h"
 #include "lib/pki_evp.h"
 #include "lib/pki_key.h"
@@ -766,6 +767,22 @@ static void cmdQueryShow(CommandContext &ctx)
 		ctx.opts.args().value(0)).toJson()));
 }
 
+/* The user accepts a PKCS#11 library on this computer (BTD-370); no
+ * database and no result document */
+static void cmdTokenLibraryAccept(CommandContext &ctx)
+{
+	QString path;
+
+	try {
+		path = AcceptedLibraries::canonical(ctx.opts.args().value(0));
+	} catch (serviceError &err) {
+		throw usageError(err.code, err.getString());
+	}
+	AcceptedLibraries::add(path);
+	console_write(stderr, QObject::tr("Accepted PKCS#11 library: %1")
+			.arg(AcceptedLibraries::printable(path)).toUtf8() + '\n');
+}
+
 static void cmdList(CommandContext &ctx)
 {
 	checkType(ctx.opts);
@@ -1049,6 +1066,21 @@ void registerCommands(Registry &r)
 	registerExportCommands(r);
 	registerBootstrapCommand(r);
 	registerMtcCommands(r);
+
+	c = Command();
+	c.name = "token-library-accept";
+	c.usage = "<absolute path>";
+	c.summary = QObject::tr("allow a PKCS#11 library to be loaded on this "
+				"computer");
+	c.description = QObject::tr(
+		"  A database names the PKCS#11 libraries of its tokens. XCA "
+		"and bxc-pki load\n  only those that you accepted once on this "
+		"computer, here or in the options of\n  XCA. Accept only a "
+		"library you trust: it runs with your rights.");
+	c.minArgs = c.maxArgs = 1;
+	c.needsDatabase = false;
+	c.handler = cmdTokenLibraryAccept;
+	r.add(c);
 
 	c = Command();
 	c.name = "list";

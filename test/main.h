@@ -125,6 +125,8 @@ class test_main: public QObject
 	/* pkcs11Library.cpp */
 	void foreignLibraryNotLoaded();
 	void relativeLibraryNotLoaded();
+	void acceptedLibraryLoaded();
+	void optionsAcceptLibrary();
 
 	/* policy.cpp */
 	void issueRefusedByPolicy();

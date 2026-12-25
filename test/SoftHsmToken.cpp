@@ -11,6 +11,7 @@
 
 #include "lib/exception.h"
 #include "lib/pkcs11.h"
+#include "lib/pkcs11_accept.h"
 #include "lib/pk11_attribute.h"
 
 #include "SoftHsmToken.h"
@@ -85,6 +86,8 @@ QString SoftHsmToken::setUp()
 
 bool SoftHsmToken::load() const
 {
+	/* what the user does once, in the options or on the command line */
+	AcceptedLibraries::add(AcceptedLibraries::canonical(module));
 	pkcs11::libraries.load(module);
 	return pkcs11::libraries.loaded();
 }

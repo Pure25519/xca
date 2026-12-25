@@ -210,7 +210,13 @@ void Options::on_addButton_clicked(void)
 void Options::addLib(QString fname)
 {
 	fname = QDir::cleanPath(fname);
-	pkcs11_lib *l = pkcs11::libraries.add_lib(fname);
+	pkcs11_lib *l = NULL;
+
+	try {
+		l = pkcs11::libraries.add_lib(fname);
+	} catch (errorEx &err) {
+		XCA_ERROR(err);
+	}
 
 	if (searchP11 && l)
 		QToolTip::showText(searchP11->mapToGlobal(
