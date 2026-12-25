@@ -52,6 +52,9 @@ class DbWorker: public QThread
 	{
 		Job job;
 		Finish finish;
+		/* run at a stop; last: the job of shutdown() */
+		bool keep;
+		bool last;
 	};
 
 	const QString passwordSource;
@@ -67,6 +70,9 @@ class DbWorker: public QThread
 	JobResult count(JobResult r);
 
 	void run() override;
+	/* Finishes the tasks of queue that keep is not set for, or all, as
+	 * stopping; the rest stays queued */
+	void refuse(bool all);
 	static JobResult execute(const Job &job);
 
   public:
@@ -79,20 +85,23 @@ class DbWorker: public QThread
 	 * finish gets the result of a queued job, also stopping if the
 	 * server stops before; it runs on the worker, or on the thread that
 	 * calls shutdown(). beyondMax: also into a full queue, only for
-	 * jobs whose number something else bounds. */
+	 * jobs whose number something else bounds. keep: a stop still runs
+	 * it (an audit entry), as long as these jobs do not fail. */
 	enum JobResult::state submit(Job job, Finish finish,
-			bool beyondMax = false);
+			bool beyondMax = false, bool keep = false);
 	/* Queues job and waits at most timeoutS seconds (0: no limit) for
 	 * its result; queueFull, stopping and timedOut without waiting
 	 * longer. Any thread but the worker. */
 	JobResult call(Job job, qint64 timeoutS = 0, bool beyondMax = false);
 	/* call() for a job that is worth nothing without its answer (a read,
 	 * an export): not started any more once its caller has given up
-	 * waiting */
-	JobResult read(Job job, qint64 timeoutS);
-	/* Stops accepting jobs, refuses the queued ones (stopping), lets
-	 * the running job finish, runs last on the worker and waits for the
-	 * end of the thread. Returns the result of last. */
+	 * waiting. givenUp tells a job that has started the same. */
+	JobResult read(Job job, qint64 timeoutS,
+		std::shared_ptr<std::atomic<bool>> givenUp =
+				std::make_shared<std::atomic<bool>>(false));
+	/* Stops accepting jobs, refuses the queued ones (stopping) but those
+	 * to keep, lets the running job finish, runs these and last on the
+	 * worker and waits for the end of the thread. Returns the result of last. */
 	JobResult shutdown(Job last);
 	/* The jobs waiting in the queue (BTD-163 metrics) */
 	size_t queued();

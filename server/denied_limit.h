@@ -60,6 +60,10 @@ class DeniedLimit
 	bool admit(const QString &peer, Clock::time_point now,
 			const QString &nowUtc, QList<Summary> *ended,
 			bool room = true);
+	/* A refusal that admit() gave an entry of its own could not be queued:
+	 * it counts as held back by the total cap */
+	void notQueued(Clock::time_point now, const QString &nowUtc,
+			QList<Summary> *ended);
 	/* The summaries of the windows that ended before now */
 	QList<Summary> expire(Clock::time_point now);
 	/* The summaries of all windows; the table is empty afterwards */
@@ -87,6 +91,9 @@ class DeniedLimit
 	Window all{};
 	bool allOpen{};
 
+	/* the total window of now */
+	void openAll(Clock::time_point now, const QString &nowUtc,
+			QList<Summary> *ended);
 	static void end(const QString &peer, const Window &w, bool total,
 			QList<Summary> *ended);
 	/* peersMax peer windows (the overflow window not counted) */

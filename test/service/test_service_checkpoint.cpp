@@ -132,6 +132,7 @@ class test_service_checkpoint : public ServiceTestCase
 	void exportSignsCheckpoint();
 	void exportWithoutPassword();
 	void exportCountMatchesVerify();
+	void logReadInParts();
 	void exportWithWrongPassword();
 	void noPasswordKeepsEntry();
 	void checkpointFailureAfterWrite();
@@ -1572,6 +1573,43 @@ void test_service_checkpoint::exportCountMatchesVerify()
 	QVERIFY2(r.ok(), r.toJson().constData());
 	QCOMPARE(r.unanchoredEntries, qint64(3));
 	QCOMPARE(unsignedEntries, r.unanchoredEntries);
+}
+
+void test_service_checkpoint::logReadInParts()
+{
+	/* The log is read 1000 entries at a time: nothing is skipped or
+	 * counted twice where two parts meet (BTD-156) */
+	appendSample(2050);
+	QList<AuditEntry> list = AuditLog::entries();
+	QCOMPARE(list.size(), sqlValue("SELECT COUNT(*) FROM audit_log")
+				.toLongLong());
+	QCOMPARE(list.last().seq, qint64(list.size()));
+	AuditVerifyResult r = AuditLog::verify();
+	QVERIFY2(r.ok(), r.toJson().constData());
+	QCOMPARE(r.verifiedEntries, qint64(list.size()));
+
+	AuditRange all = AuditLog::exportRange(0, 0);
+	QCOMPARE(all.count, qint64(list.size()));
+	QCOMPARE(all.lines.count('\n'), list.size());
+	QVERIFY(!all.more);
+	AuditRange part = AuditLog::exportRange(999, 1001);
+	QCOMPARE(part.first, qint64(1000));
+	QCOMPARE(part.last, qint64(2000));
+	QVERIFY(part.more);
+	QVERIFY(!AuditLog::exportRange(1000, list.size() - 1000).more);
+
+	for (qint64 seq : { 1000, 1001, 2000, 2001 }) {
+		QString actor = list[seq - 1].actor;
+		sql(QString("UPDATE audit_log SET actor='os:mallory' "
+			"WHERE seq=%1").arg(seq));
+		r = AuditLog::verify();
+		QCOMPARE(r.firstBrokenSeq, seq);
+		QCOMPARE(r.reason, QString("hash"));
+		QCOMPARE(r.verifiedEntries, seq - 1);
+		QCOMPARE(r.entries, qint64(list.size()));
+		sql(QString("UPDATE audit_log SET actor='%1' WHERE seq=%2")
+			.arg(actor).arg(seq));
+	}
 }
 
 void test_service_checkpoint::exportWithWrongPassword()

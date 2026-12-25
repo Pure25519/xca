@@ -46,7 +46,7 @@
  * the others share the window of the peer "*"; at most
  * auth.denied_total_per_minute single entries over all peers, then one
  * summary entry rate_limited_total of the peer "*", which also counts the
- * refused handshakes the job queue had no place for (AuthAudit, DeniedLimit).
+ * refusals the job queue had no place for (AuthAudit, DeniedLimit).
  */
 
 #ifndef __XCA_SERVER_AUTH_H
@@ -248,22 +248,24 @@ class AuthAudit
 	const int queuedMax;
 	std::shared_ptr<std::atomic<int>> queued{
 				std::make_shared<std::atomic<int>>(0) };
-	/* summaries the next tick() writes */
+	/* summaries the next tick() writes, and how many are in the queue */
 	QList<DeniedLimit::Summary> due{};
+	std::shared_ptr<std::atomic<int>> queuedSummaries{
+				std::make_shared<std::atomic<int>>(0) };
 
 	/* wait false: only queues the entry (done), unless the queue is
-	 * full. summary: its refusals are recorded nowhere else, so it goes
-	 * into a full queue, too, and takes no place of queuedMax. A lost or
-	 * late entry is reported on stderr. */
+	 * full. summary (never waits): its refusals are recorded nowhere
+	 * else, so it goes into a full queue, too, and takes no place of
+	 * queuedMax. A stop still writes a queued entry. A lost or late entry
+	 * is reported on stderr, but not a refusal the queue has no place
+	 * for: denied() counts it. */
 	JobResult write(const QString &actor, const QString &action,
 		const QString &objectType, const QString &objectId,
 		const QVariantMap &params, const QString &result,
 		const QString &errorCode, bool wait = true,
 		bool summary = false);
-	/* wait: one after the other; when one takes longer than the job
-	 * timeout, the rest is left to the next tick() */
-	void summaries(const QList<DeniedLimit::Summary> &ended,
-		bool wait = true);
+	/* Queues them */
+	void summaries(const QList<DeniedLimit::Summary> &ended);
 
   public:
 	AuthAudit(DbWorker &w, const Config &config)
@@ -281,8 +283,10 @@ class AuthAudit
 	 * would have to wait for the entry: too many of them at once are
 	 * counted for the summary, too */
 	void denied(const DeniedEvent &e, bool wait = true);
-	/* Writes the summaries of the minutes that ended */
-	void tick();
+	/* Queues the summaries of the minutes that ended before now, unless
+	 * those of an earlier call are still in the queue; never waits */
+	void tick(DeniedLimit::Clock::time_point now =
+			DeniedLimit::Clock::now());
 	/* Writes the summaries of all minutes and waits at most the job
 	 * timeout for the queued entries (at the stop) */
 	void flush();

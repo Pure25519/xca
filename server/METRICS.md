@@ -54,7 +54,7 @@ Labels hold ids, serials and fingerprints, never a subject or a name.
 | `xca_certificate_min_expiry_seconds` | gauge | `ca_id` | the shortest remaining lifetime per issuing CA, without expired and revoked certificates; absent if there is no other |
 | `xca_client_crl_expiry_seconds` | gauge | `fingerprint` (of the client CA; if `tls.client_ca` has several certificates of one CA, with the same name and key, only one of them) | seconds until the `nextUpdate` of the CRL in use for a client CA; negative: its clients are refused until a new CRL is loaded |
 | `xca_audit_checkpoint_age_seconds` | gauge | | seconds since the last `audit.checkpoint` entry; absent without one |
-| `xca_http_request_duration_seconds` | histogram | `operation_id` | from the role check to the answer |
+| `xca_http_request_duration_seconds` | histogram | `operation_id` | from the authentication to the answer, without the wait for a worker thread |
 | `xca_db_queue_length` | gauge | | jobs waiting for the database worker |
 | `xca_db_jobs_total` | counter | `state` (`done`, `failed`, `queue_full`, `timed_out`, `stopping`) | calls of the database worker by how they ended, without the entries nobody waits for |
 

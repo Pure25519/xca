@@ -268,6 +268,8 @@ class AuditRange
 	qint64 first{};
 	qint64 last{};
 	qint64 count{};
+	/* whether the log goes on after last */
+	bool more{};
 	/* of the whole log: like unanchored_entries of verify() */
 	qint64 unanchored{};
 };
@@ -375,6 +377,8 @@ class AuditLog
 	 * tls_handshake_failed (peer_address, tls_alert, verify_error and
 	 * subject and issuer of a refused certificate), unauthenticated (401)
 	 * or forbidden (403) with operation_id, reason and ca_ref, or
+	 * for a read of an identity limited to some CAs item_id or name
+	 * (reason ca_scope, or unknown_reference for a missing one), or
 	 * rate_limited for the summary of the entries left out per peer and
 	 * minute (suppressed, window_start, denied_per_minute; peer_address
 	 * "*" for the peers beyond auth.denied_peers_max), or

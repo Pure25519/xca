@@ -340,23 +340,32 @@ JobResult AuthAudit::write(const QString &actor, const QString &action,
 	};
 	/* has a place among the queuedMax */
 	bool counted = !wait && !summary;
+	if (summary)
+		++*queuedSummaries;
 	auto promise = std::make_shared<std::promise<JobResult>>();
 	std::future<JobResult> written = promise->get_future();
 	JobResult r;
 	r.state = worker.submit([=]() {
 		return appendEntry(actor, action, objectType, objectId,
 				params, result, errorCode);
-	}, [lost, promise, counted, waiting = queued](const JobResult &done) {
+	}, [lost, promise, counted, summary, waiting = queued,
+			summaries = queuedSummaries](const JobResult &done) {
 		if (counted)
 			--*waiting;
+		if (summary)
+			--*summaries;
 		/* also when nobody waits any more */
 		lost(done);
 		promise->set_value(done);
-	}, summary);
+	}, summary, true);
 	if (r.state != JobResult::done) {
 		if (counted)
 			--*queued;
-		lost(r);
+		if (summary)
+			--*queuedSummaries;
+		if (r.state != JobResult::queueFull ||
+		    action != AuditLog::actionAuthDenied)
+			lost(r);
 		return r;
 	}
 	if (!wait)
@@ -386,60 +395,52 @@ JobResult AuthAudit::login(const Identity &identity, const QString &peer)
 			QString(), p, "success", QString());
 }
 
-void AuthAudit::summaries(const QList<DeniedLimit::Summary> &ended, bool wait)
+void AuthAudit::summaries(const QList<DeniedLimit::Summary> &ended)
 {
-	for (int i = 0; i < ended.size(); i++) {
-		const DeniedLimit::Summary &w = ended[i];
+	for (const DeniedLimit::Summary &w : ended) {
 		QVariantMap p;
 		p["peer_address"] = w.peer;
 		p["suppressed"] = w.suppressed;
 		p["window_start"] = w.startUtc;
 		p["denied_per_minute"] = w.total ? limit.totalPerMinute :
 							limit.perPeer;
-		JobResult r = write(QString(), AuditLog::actionAuthDenied,
-			"connection", QString(), p, "denied", w.total ?
+		write(QString(), AuditLog::actionAuthDenied, "connection",
+			QString(), p, "denied", w.total ?
 			QString("rate_limited_total") : QString("rate_limited"),
-			wait, true);
-		if (r.state == JobResult::timedOut) {
-			/* the worker is busy: the others wait for the next
-			 * tick() */
-			std::lock_guard<std::mutex> lock(mutex);
-			due << ended.mid(i + 1);
-			return;
-		}
+			false, true);
 	}
 }
 
 void AuthAudit::denied(const DeniedEvent &e, bool wait)
 {
-	QList<DeniedLimit::Summary> ended;
-	bool single;
+	auto now = DeniedLimit::Clock::now();
+	QString nowUtc = QDateTime::currentDateTimeUtc().toString(Qt::ISODate);
 	{
 		std::lock_guard<std::mutex> lock(mutex);
-		single = limit.admit(e.params.value("peer_address").toString(),
-			DeniedLimit::Clock::now(),
-			QDateTime::currentDateTimeUtc().toString(Qt::ISODate),
-			&ended, wait || *queued < queuedMax);
-		if (!wait) {
-			due << ended;
-			ended.clear();
-			if (single)
-				++*queued;
-		}
+		if (!limit.admit(e.params.value("peer_address").toString(),
+				now, nowUtc, &due,
+				wait || *queued < queuedMax))
+			return;
+		if (!wait)
+			++*queued;
 	}
-	summaries(ended);
-	if (single)
-		write(e.actor, AuditLog::actionAuthDenied, e.objectType,
+	JobResult r = write(e.actor, AuditLog::actionAuthDenied, e.objectType,
 			e.objectId, e.params, "denied", e.errorCode, wait);
+	if (r.state == JobResult::queueFull) {
+		std::lock_guard<std::mutex> lock(mutex);
+		limit.notQueued(now, nowUtc, &due);
+	}
 }
 
-void AuthAudit::tick()
+void AuthAudit::tick(DeniedLimit::Clock::time_point now)
 {
 	QList<DeniedLimit::Summary> ended;
 	{
 		std::lock_guard<std::mutex> lock(mutex);
-		ended = due + limit.expire(DeniedLimit::Clock::now());
-		due.clear();
+		due << limit.expire(now);
+		if (*queuedSummaries > 0)
+			return;
+		ended.swap(due);
 	}
 	summaries(ended);
 }
@@ -452,7 +453,7 @@ void AuthAudit::flush()
 		ended = due + limit.drain();
 		due.clear();
 	}
-	summaries(ended, false);
+	summaries(ended);
 	/* the queue is in order: after this job the queued entries are
 	 * written, unless the database is slower than the timeout */
 	worker.call([]() { return QJsonObject(); }, timeoutS, true);

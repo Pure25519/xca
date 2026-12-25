@@ -27,6 +27,8 @@
 
 namespace xcaserver {
 
+const char outsideScope[] = "outside_scope";
+
 namespace {
 
 void needDatabase()
@@ -173,6 +175,15 @@ QJsonObject scopedDocument(const pki_base *pki, const Scope &scope)
 		o["issuer_item"] = QJsonValue();
 	if (const pki_x509req *req = dynamic_cast<const pki_x509req *>(pki))
 		o["certificate_count"] = visibleCerts(req, scope);
+	/* "Signed on ... by '<CA>'", in any language and editable: a line of
+	 * another CA cannot be told apart, and it outlives the certificate */
+	if (dynamic_cast<const pki_x509req *>(pki) ||
+	    dynamic_cast<const pki_key *>(pki))
+		o["comment"] = QString();
+	/* the nextUpdate of a CRL, which only a CA of the scope shows */
+	if (o.contains("crl_expiration") &&
+	    !scope.items.contains(pki->getSqlItemId().toLongLong()))
+		o["crl_expiration"] = QJsonValue();
 	/* the requests with a visible key are all visible */
 	if (dynamic_cast<const pki_key *>(pki))
 		o["use_count"] = int(ids(QString("SELECT x.item FROM x509super x "
@@ -197,8 +208,10 @@ class Bindings
 		if (scope.all)
 			return;
 		XSqlQuery q;
+		/* a deleted certificate or issuer: CA 0, bound to no CA of
+		 * any scope */
 		SQL_PREPARE(q, "SELECT DISTINCT c.issuer, ip.profile, "
-			"ip.policy_names FROM issued_profiles ip JOIN certs c "
+			"ip.policy_names FROM issued_profiles ip LEFT JOIN certs c "
 			"ON c.item = ip.item");
 		execOrThrow(q, "read");
 		while (q.next()) {
@@ -282,23 +295,30 @@ QJsonObject getObjectJob(const QString &collection, qint64 id,
 	SQL_PREPARE(q, "SELECT type FROM items WHERE id = ? AND del = 0");
 	q.bindValue(0, id);
 	execOrThrow(q, "read");
-	if (!q.next())
-		throw serviceError("unknown_reference", QObject::tr(
-			"No object with the id %1").arg(id));
-	/* outside the scope: the same answer as for no object, before the
-	 * type, so that a restricted identity learns nothing of it */
+	bool exists = q.next();
+	bool ofCollection = exists && types.contains(
+			static_cast<enum pki_type>(q.value(0).toInt()));
+	/* before the type, so that a restricted identity learns nothing of
+	 * an object outside the scope; the scope is read for a missing one
+	 * too, else the time would tell */
+	serviceError hidden(ofCollection ? outsideScope : "unknown_reference",
+		QObject::tr("No object with the id %1").arg(id));
 	QString cond = scopeCondition(collection, scope);
-	if (!cond.isEmpty() && ids(QString("SELECT items.id FROM items WHERE "
-			"items.id = ? AND %1").arg(cond), { id }).isEmpty())
+	if (!cond.isEmpty() && ids(QString("SELECT items.id FROM (SELECT ? "
+			"AS id) items WHERE %1").arg(cond), { id }).isEmpty())
+		throw hidden;
+	if (!exists)
 		throw serviceError("unknown_reference", QObject::tr(
 			"No object with the id %1").arg(id));
-	if (!types.contains(static_cast<enum pki_type>(q.value(0).toInt())))
+	if (!ofCollection)
 		throw serviceError("wrong_object_type", QObject::tr(
 			"The object %1 is not in %2").arg(id).arg(collection));
 	pki_base *pki = Store.lookupPki<pki_base>(QVariant(id));
-	if (!pki || !inScope(pki, scope))
+	if (!pki)
 		throw serviceError("unknown_reference", QObject::tr(
 			"No object with the id %1").arg(id));
+	if (!inScope(pki, scope))
+		throw hidden;
 	return scopedDocument(pki, scope);
 }
 
@@ -320,11 +340,14 @@ QJsonObject getDocumentJob(const QString &kind, const QString &name,
 	needDatabase();
 	Scope scope(cas);
 	Bindings bindings(scope);
-	/* one answer for no document and for one outside the scope */
+	QString code = "document_not_found";
 	for (const ProfileStore::Document &d : ProfileStore::list(kind))
-		if (d.name == name && bindings.sees(kind, name))
-			return d.document;
-	throw serviceError("document_not_found", QObject::tr(
+		if (d.name == name) {
+			if (bindings.sees(kind, name))
+				return d.document;
+			code = outsideScope;
+		}
+	throw serviceError(code, QObject::tr(
 		"There is no %1 '%2'").arg(kind, name));
 }
 
@@ -381,25 +404,39 @@ QJsonObject verifyAuditJob()
 	}
 }
 
-QJsonObject exportAuditJob(const QString &actor, qint64 after, qint64 limit)
+QJsonObject exportAuditJob(const QString &actor, qint64 after, qint64 limit,
+		QByteArray *lines, const std::atomic<bool> &givenUp)
 {
 	needDatabase();
 	AuditRange r;
+	auto failed = [&actor, after](const QString &code) {
+		appendEntry(actor, AuditLog::actionExport, "database", QString(),
+			QVariantMap{ { "after", after } }, "failure", code);
+	};
 	try {
 		r = AuditLog::exportRange(after, limit);
 	} catch (errorEx &err) {
-		appendEntry(actor, AuditLog::actionExport, "database", QString(),
-			QVariantMap{ { "after", after } }, "failure",
-			JsonReport::error(err)["code"].toString());
+		failed(JsonReport::error(err)["code"].toString());
 		throw;
 	}
-	appendEntry(actor, AuditLog::actionExport, "database", QString(),
-		QVariantMap{ { "after", after }, { "first_seq", r.first },
-			{ "last_seq", r.last }, { "count", r.count },
-			{ "unanchored_entries", r.unanchored } },
-		"success", QString());
-	return QJsonObject{ { "lines", QString::fromUtf8(r.lines) },
-		{ "unanchored", r.unanchored } };
+	{
+		/* the wait for the write lock counts, too */
+		Transaction;
+		TransThrow();
+		if (givenUp)
+			failed("job_timeout");
+		else
+			appendEntry(actor, AuditLog::actionExport, "database",
+				QString(), QVariantMap{ { "after", after },
+				{ "first_seq", r.first }, { "last_seq", r.last },
+				{ "count", r.count },
+				{ "unanchored_entries", r.unanchored } },
+				"success", QString());
+		TransCommitThrow();
+	}
+	*lines = r.lines;
+	return QJsonObject{ { "unanchored", r.unanchored },
+		{ "next", r.more ? QJsonValue(r.last) : QJsonValue() } };
 }
 
 }
