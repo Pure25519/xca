@@ -26,7 +26,7 @@ class pki_lookup
 	QHash<quint64, pki_base*> lookup;
 	pki_base *get(quint64 id) const
 	{
-		if (id > 0 && !lookup.keys().contains(id))
+		if (id > 0 && !lookup.contains(id))
 			qCritical("pki_lookup: ID %u not found", (unsigned)id);
 		return lookup[id];
 	}
@@ -57,7 +57,7 @@ class pki_lookup
 		if (!pki)
 			qCritical("pki_lookup: Refusing to add NULL item "
 				  "with ID %u", (unsigned)id);
-		if (lookup.keys().contains(id))
+		if (lookup.contains(id))
 			qCritical("pki_lookup: ID %u in use", (unsigned)id);
 		lookup[id] = pki;
 	}

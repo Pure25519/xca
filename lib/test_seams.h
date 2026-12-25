@@ -63,6 +63,10 @@ namespace TestSeams
 	/* Called by pki_scard::select_id(): the ID set by
 	 * forceNextKeyId() once, else empty */
 	QByteArray forcedKeyId();
+	/* CertIndex::hash (BTD-162): while on, every text hashes to the
+	 * same value, a collision of all subjects and SAN values */
+	void forceFilterHash(bool on);
+	bool filterHashForced();
 }
 
 #endif

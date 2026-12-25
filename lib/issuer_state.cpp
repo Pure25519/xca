@@ -993,6 +993,29 @@ bool IssuerState::incomplete()
 	return false;
 }
 
+QList<qint64> IssuerState::revokedElsewhere()
+{
+	QList<qint64> items;
+	for (const auto &issuer : issuers()) {
+		if (issuer.second < 2)
+			continue;
+		QStringList members;
+		for (const QVariant &id : ids(issuer.first))
+			members << QString::number(id.toLongLong());
+		XSqlQuery q;
+		SQL_PREPARE(q, QString("SELECT c.item FROM certs c "
+			"WHERE c.issuer IN (%1) AND c.serial IN "
+			"(SELECT serial FROM revocations WHERE caId IN (%1)) "
+			"AND NOT EXISTS (SELECT 1 FROM revocations r "
+			"WHERE r.caId = c.issuer AND r.serial = c.serial)")
+			.arg(members.join(",")));
+		execOrThrow(q);
+		while (q.next())
+			items << q.value(0).toLongLong();
+	}
+	return items;
+}
+
 QString IssuerState::restoredText(const QStringList &restored)
 {
 	const int shown = 10;

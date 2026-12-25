@@ -176,6 +176,50 @@ lists "CA name: serial". Publish new CRLs afterwards. In a database without an a
 released certificateHold may come back. Commands that only read write nothing and warn
 `revocations_incomplete`.
 
+### Filters of list and saved queries (BTD-162)
+
+`list --type <type>` takes filters; an object has to match all of them:
+
+| Options | Types |
+|---|---|
+| `--expires-before`, `--expires-after` (RFC 3339 with a zone), `--status` (`valid`, `expired`, `revoked`, `not_yet_valid`), `--profile`, `--san` | certificate |
+| `--ca` | certificate, crl |
+| `--subject` (RFC 4514 DN), `--subject-contains` | certificate, request |
+| `--key-type`, `--key-bits-min` | certificate, request, key |
+| `--used <true\|false>` | key |
+| `--next-update-before` | crl |
+
+- `--status` and `--key-type` take a comma-separated list, any of which matches. A revoked
+  certificate has only the status `revoked`.
+- `--ca` means the issuer, not one of its certificates: with the id or name of any generation of
+  a renewed CA (same subject name and key, see Revocations of an issuer) it lists what every
+  generation issued. A CA with the same name and another key is another issuer.
+- Times are kept in UTC and whole seconds, a fraction rounds up. A certificate without a
+  well-defined expiry (`99991231235959Z`) ends at the last second of 9999, so it is `valid` and
+  never `expired`. One with a time that cannot be read matches no time filter and no status but
+  `revoked`. A CRL without nextUpdate never matches `--next-update-before`.
+- `--key-type` takes the names `list` and `show` print (`RSA`, `EC`, `ED25519`, `ML-DSA-65`,
+  `RSA-PSS`, `DH`, ...) in any case, and `unknown` for a certificate whose key OpenSSL cannot
+  read; not the size (`rsa-2048` is `invalid_filter`; use `--key-bits-min`).
+- `--subject` and `--san` find certificates of other PKIs too, whose names `request-cert` would
+  refuse; `--subject` also takes the form `show` prints, with `#<hex>` for an attribute without
+  a name. `--subject-contains` ignores the case of all letters, not only of ASCII. It compares
+  the OID of an attribute whose name comes from `oids.txt`, not that name. A NUL in a name is
+  written `\00`.
+- The filters of certificates read columns that are written with the certificate. For
+  certificates of an older build or upstream XCA the next command with the database password
+  writes them; until then `list` warns `filter_index_incomplete` with their ids on stderr.
+- `--status` counts a revocation that stands under any generation of the issuer, also while the
+  command warns `revocations_incomplete`.
+- A wrong value, or a filter that does not apply to the type, is `invalid_filter` (exit code 2);
+  a filter without `--type` is `missing_option`.
+- `query-save <name> --type <type> <filters>` stores the filters under a name, `query-list`,
+  `query-show <name>` and `query-delete <name>` manage them, `list --query <name>` runs one.
+  Codes: `invalid_query_name`, `query_exists`, `unknown_query`. A query with `--ca` follows the
+  issuer when the certificate it was saved with is deleted; without any generation left it is
+  `unknown_reference`. A query this build cannot run is left out of `query-list` with the
+  warning `query_unreadable` on stderr and can still be deleted.
+
 ### CRL lifecycle (rule 7, PLAN.md 14.6)
 
 - `init` issues the empty CRL of the new CA at once (a CA not valid now, e.g. `--not-before` in

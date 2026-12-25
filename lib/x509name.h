@@ -32,6 +32,13 @@ class x509name
 		 * escaped with '', UTF-8 as it is. The one text form of a
 		 * DN in JSON: audit parameters (BTD-104) and reports. */
 		QString rfc4514() const;
+		/* What the filters compare (BTD-162), read back by
+		 * dntext::parseSearchDn(): rfc4514() without what depends on
+		 * the string type of a value or on the OID names this process
+		 * loaded. Attributes OpenSSL has no name for have their OID
+		 * and text instead of the DER in hex, the parts of a
+		 * multi-valued RDN are sorted. */
+		QString searchText() const;
 		int nid(int i) const;
 		QString getOid(int i) const;
 		QByteArray i2d() const;
