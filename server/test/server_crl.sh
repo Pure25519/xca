@@ -76,7 +76,8 @@ leaf() {
         -out "$P/$1.pem" -days 2 -extfile "$P/$4.ext"
 }
 printf 'subjectAltName=IP:127.0.0.1\nextendedKeyUsage=serverAuth\n' > "$P/server.ext"
-printf 'extendedKeyUsage=clientAuth\n' > "$P/client.ext"
+# with the key identifier of the CA: H6 has two CAs of one name
+printf 'extendedKeyUsage=clientAuth\nauthorityKeyIdentifier=keyid:always\n' > "$P/client.ext"
 printf 'basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid\n' \
     > "$P/ca.ext"
 newca root "crl test root"
@@ -485,7 +486,7 @@ if start h7 "$WORK/h7.json"; then
     n=$(grep -c '"client_crl_expired"' "$WORK/srv/h7.err")
     [ "$n" = 1 ] || fail "H7: $n log lines client_crl_expired, expected 1: $(cat "$WORK/srv/h7.err")"
     # logged <n>: the server has logged n reloads by SIGHUP
-    logged() { [ "$(grep -c 'SIGHUP' "$WORK/srv/h7.err")" = "$1" ]; }
+    logged() { [ "$(grep -c 'SIGHUP: nothing changed\|"config_reload"' "$WORK/srv/h7.err")" = "$1" ]; }
     printf 'no CRL here\n' > "$P/h7-crl.pem"
     kill -HUP "$PID"
     until_true 30 logged 1 || fail "H7: no log line of the failed reload: $(cat "$WORK/srv/h7.err")"
