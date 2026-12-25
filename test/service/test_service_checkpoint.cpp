@@ -1720,7 +1720,10 @@ void test_service_checkpoint::shortEndOfLog()
 	QFETCH(bool, forged);
 
 	Settings["audit_checkpoint_interval"] = 5;
-	appendSample(3);
+	appendSample(5);
+	/* a log that ends here is valid */
+	qint64 end = AuditLog::entries().last().seq;
+	QCOMPARE(AuditLog::verify().lastCheckpointSeq, end);
 	forgeEntry(AuditLog::actionRevocationBaseline, "1", {
 		{ "ca_id", 1 }, { "serial", "0345" },
 		{ "revocation_date", "2026-01-01T00:00:00Z" },
@@ -1737,11 +1740,10 @@ void test_service_checkpoint::shortEndOfLog()
 	change << "CREATE INDEX i_all ON audit_log (seq, created, actor, "
 			"channel, action, object_type, object_id, params, "
 			"result, error_code, prev_hash, hash)"
-		<< lyingIndex("i_b", "(CASE seq WHEN 1 THEN '3' ELSE seq END)",
-			"(seq)");
+		<< lyingIndex("i_b", QString("(CASE seq WHEN 1 THEN '%1' "
+			"ELSE seq END)").arg(end), "(seq)");
 	changeFile(change);
-	QCOMPARE(sqlValue("SELECT MAX(seq) FROM audit_log").toLongLong(),
-		qint64(3));
+	QCOMPARE(sqlValue("SELECT MAX(seq) FROM audit_log").toLongLong(), end);
 
 	AuditVerifyResult r = AuditLog::verify();
 	QVERIFY2(!r.ok(), r.toJson().constData());
@@ -1769,8 +1771,8 @@ void test_service_checkpoint::seqDoesNotGrow()
 		"FROM audit_log, n WHERE seq = 5");
 	QCOMPARE(sqlValue("SELECT COUNT(*) FROM audit_log").toLongLong(),
 		count + 1500);
-	/* the first part is full and ends with 5 */
-	QCOMPARE(int(AuditLog::entries().size()), 1000);
+	/* 1000 rows from 1 on and 1000 from 6 on, both end with 5 */
+	QCOMPARE(int(AuditLog::entries().size()), 2000);
 	AuditVerifyResult r = AuditLog::verify();
 	QCOMPARE(r.reason, QString("sequence"));
 	QCOMPARE(r.firstBrokenSeq, count + 1);
