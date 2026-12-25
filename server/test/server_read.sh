@@ -4,7 +4,7 @@
 #  A. every read with every CA: listObjects of keys, requests, certificates,
 #     crls with keyset paging (limit, after, next; the pages joined are the
 #     whole list in item id order; 400 invalid_value for a bad limit or
-#     after), getObject of every object, a missing one 404 unknown_reference,
+#     after, also above 2^53-1), getObject of every object, a missing one 404 unknown_reference,
 #     one of another collection 404 wrong_object_type; listProfiles/
 #     getProfile, listPolicies/getPolicy, exportIndex flat and by issuer,
 #     listTokens
@@ -12,17 +12,29 @@
 #     (RSA, EC, Ed25519, Ed448, ML-DSA, SLH-DSA) read with getObject
 #  C. the CA scope of a role limited to ca-a (BTD-311, decisions of
 #     2026-11-19): exactly the certificates of ca-a, its CRL, the keys of its
-#     certificates and the requests they were issued from; an object of ca-b
+#     certificates and the requests they were issued from, also those of the
+#     renewed CA certificate and a request whose key is not stored; an object of ca-b
 #     and the request no certificate was issued from are 404 unknown_reference;
 #     the unbound profile and policy are seen, the ones bound to ca-b are not
 #     (404 document_not_found); the index has only certificates of ca-a; the
-#     tokens and the audit log stay refused (ca_scope_unfiltered)
+#     tokens and the audit log stay refused (ca_scope_unfiltered). A role
+#     limited to ca-c, whose issuer ca-b is outside: issuer_item and the
+#     issuer of the hierarchy node are null, the counters count what it sees,
+#     a policy bound through a profile and documents bound by an issued
+#     certificate follow the CA, and what is hidden answers like what does
+#     not exist (404 of a document, 403 of the CA of a write)
 #  D. GET /v1/audit/verify is the report of xca --audit-verify on the same
 #     database, byte for byte; GET /v1/audit is the JSON Lines of
 #     xca --audit-export, byte for byte (the export of the CLI signs a new
 #     checkpoint at its end, the server's GET signs nothing), with
-#     X-Unanchored-Entries; after limits it to the later entries; each export
-#     writes one audit.export with its range and count, and no checkpoint
+#     X-Unanchored-Entries; after and limit select a part; each export
+#     writes one audit.export with its range and count, and no checkpoint;
+#     HEAD is 405, a Range header changes nothing; a failed export has an
+#     entry too; a connection closed without close_notify is no refusal
+#  E. another process holds the database: a refused handshake does not keep
+#     its thread until the entry is written, a login that waits too long is
+#     503 job_timeout and its entry comes late, an export whose client has got
+#     its 503 is not done any more
 # Environment: SERVER, BXC_PKI, XCA, SQL_EXEC, OPENSSL, WORK, CMAKE,
 # SERVER_TEST_DIR. POSIX sh (dash).
 
@@ -43,7 +55,7 @@ R="$WORK/r"
 DB="$WORK/read.xdb"
 export XCA_SERVER_DB_PASSWORD="Server-Db-Pw-156"
 PW="--password env:XCA_SERVER_DB_PASSWORD"
-PORT=$((20000 + $$ % 20000))
+PORT=$((29000 + $$ % 1000))
 PID=""
 fails=0
 
@@ -63,7 +75,7 @@ o req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout "$P/ca.ke
     -out "$P/ca.pem" -subj "/CN=read test CA" -days 2
 printf 'subjectAltName=IP:127.0.0.1\nextendedKeyUsage=serverAuth\n' > "$P/server.ext"
 printf 'extendedKeyUsage=clientAuth\n' > "$P/client.ext"
-for n in server admin scoped auditor; do
+for n in server admin scoped subscoped auditor; do
     o req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout "$P/$n.key" \
         -out "$P/$n.csr" -subj "/CN=$n"
     ext=client
@@ -72,6 +84,8 @@ for n in server admin scoped auditor; do
         -out "$P/$n.pem" -days 2 -extfile "$P/$ext.ext"
 done
 CA1="CN=read test CA"
+. "$SERVER_TEST_DIR/config/lib.sh"
+xs_crl "$P" ca "$P/ca.crl.pem" || die "no CRL of the client CA"
 
 # --- the database: two CAs, a profile and a policy bound to ca-b, one each free ---
 D="$SERVER_TEST_DIR/../../cli/test/data/bootstrap"
@@ -86,7 +100,9 @@ cat > "$WORK/bootstrap.json" <<EOF
   "policies": [ "$WORK/free-policy.json", "$WORK/b-policy.json" ],
   "cas": [ { "id": "ca-a", "cn": "Scope CA A", "key": "ec-p256", "validity": "P1Y" },
            { "id": "ca-b", "cn": "Scope CA B", "key": "ec-p256", "validity": "P1Y",
-             "profiles": [ "b-profile" ], "policies": [ "b-policy" ] } ] }
+             "profiles": [ "b-profile" ], "policies": [ "b-policy" ] },
+           { "id": "ca-c", "cn": "Scope CA C", "key": "ec-p256", "validity": "P6M",
+             "parent": "ca-b" } ] }
 EOF
 "$BXC_PKI" bootstrap --file "$WORK/bootstrap.json" --db "$DB" > "$WORK/bootstrap.out" \
     2> "$WORK/bootstrap.err" || die "bxc-pki bootstrap failed: $(cat "$WORK/bootstrap.err")"
@@ -95,7 +111,9 @@ item() {
 }
 ID_A=$(item ca-a)
 ID_B=$(item ca-b)
-[ -n "$ID_A" ] && [ -n "$ID_B" ] || die "no item ids of the bootstrap CAs: '$ID_A' '$ID_B'"
+ID_C=$(item ca-c)
+[ -n "$ID_A" ] && [ -n "$ID_B" ] && [ -n "$ID_C" ] ||
+    die "no item ids of the bootstrap CAs: '$ID_A' '$ID_B' '$ID_C'"
 # bxc <label> <arguments>: one bxc-pki command that must succeed
 bxc() {
     label=$1
@@ -116,43 +134,82 @@ bxc sign-b sign b-leaf --ca "Scope CA B"
 bxc req-orphan request-cert --cn orphan --key ec-p256
 bxc crl-a crl --ca "Scope CA A"
 bxc crl-b crl --ca "Scope CA B"
+# ca-a renewed with its key: the bootstrap row names the old certificate
+bxc renew-a renew "Scope CA A" --name "Scope CA A 2"
+bxc req-a2 request-cert --cn a2-leaf --key ec-p256
+bxc sign-a2 sign a2-leaf --ca "Scope CA A 2"
+# requests whose key is not in the database, one of them with a certificate
+for n in a-nokey orphan-nokey; do
+    o genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$P/$n.key"
+    bxc "req-$n" request-cert --cn "$n" --key-file "$P/$n.key"
+done
+bxc sign-a-nokey sign a-nokey --ca "Scope CA A"
+# one request with a certificate of ca-a and one of ca-c
+bxc req-both request-cert --cn both --key ec-p256
+bxc sign-both-a sign both --ca "Scope CA A" --name both-a
+bxc sign-both-c sign both --ca "Scope CA C" --name both-c
+id_of() { sql "SELECT id FROM items WHERE del = 0 AND name = '$1' AND type = $2"; }
+ID_A2=$(id_of "Scope CA A 2" 3)
+BOTH_REQ=$(id_of both 2)
+BOTH_KEY=$(sql "SELECT pkey FROM x509super WHERE item = $BOTH_REQ")
+BOTH_C=$(id_of both-c 3)
+[ -n "$ID_A2" ] && [ -n "$BOTH_REQ" ] && [ -n "$BOTH_KEY" ] && [ -n "$BOTH_C" ] ||
+    die "the objects of the renewed CA or of two CAs are missing"
+[ -z "$(sql "SELECT pkey FROM x509super WHERE item = $(id_of a-nokey 2) AND pkey > 0")" ] ||
+    die "the key of a-nokey is in the database"
+# documents bound to ca-c: a policy through a profile (by-assignment), a
+# profile and a policy by the certificate both-c; a_c differs from a-c only
+# in a wildcard character of LIKE
+sql "INSERT INTO assignments (owner_type, owner, kind, name) VALUES ('ca', '$ID_C', 'profile', 'c-profile'), ('profile', 'c-profile', 'policy', 'c-policy')"
+sql "INSERT INTO issued_profiles (item, profile, version, policy_names) VALUES ($BOTH_C, 'issued-profile', 1, 'other,a-c')"
+for d in c-profile issued-profile; do
+    sql "INSERT INTO profiles (name, version, document, created, retired) SELECT '$d', 1, replace(document, 'free-profile', '$d'), created, 0 FROM profiles WHERE name = 'free-profile'"
+done
+for d in c-policy a-c a_c; do
+    sql "INSERT INTO policies (name, version, document, created, retired) SELECT '$d', 1, replace(document, 'free-policy', '$d'), created, 0 FROM policies WHERE name = 'free-policy'"
+done
 ids_of() { sql "SELECT id FROM items WHERE del = 0 AND type IN ($1) ORDER BY id" | tr '\n' ' '; }
 # the item types (lib/pki_export.h): asym_key 1, x509_req 2, x509 3, revocation 4, smartCard 7
 ALL_KEYS=$(ids_of "1,7")
 ALL_REQS=$(ids_of "2")
 ALL_CERTS=$(ids_of "3")
 ALL_CRLS=$(ids_of "4")
-of_a="(c.item = $ID_A OR c.issuer = $ID_A)"
+of_a="(c.item IN ($ID_A, $ID_A2) OR c.issuer IN ($ID_A, $ID_A2))"
 A_CERTS=$(sql "SELECT c.item FROM certs c JOIN items i ON i.id = c.item WHERE i.del = 0 AND $of_a ORDER BY c.item" | tr '\n' ' ')
-A_KEYS=$(sql "SELECT DISTINCT x.pkey FROM x509super x JOIN certs c ON c.item = x.item WHERE $of_a ORDER BY x.pkey" | tr '\n' ' ')
-A_REQS=$(sql "SELECT r.item FROM x509super r JOIN items i ON i.id = r.item WHERE i.type = 2 AND i.del = 0 AND r.pkey IN (SELECT x.pkey FROM x509super x JOIN certs c ON c.item = x.item WHERE $of_a) ORDER BY r.item" | tr '\n' ' ')
-A_CRLS=$(sql "SELECT item FROM crls WHERE issuer = $ID_A ORDER BY item" | tr '\n' ' ')
+A_KEYS=$(sql "SELECT DISTINCT x.pkey FROM x509super x JOIN certs c ON c.item = x.item WHERE $of_a AND x.pkey > 0 ORDER BY x.pkey" | tr '\n' ' ')
+A_REQS=$(sql "SELECT r.item FROM x509super r JOIN items i ON i.id = r.item WHERE i.type = 2 AND i.del = 0 AND r.key_hash IN (SELECT x.key_hash FROM x509super x JOIN certs c ON c.item = x.item WHERE $of_a) ORDER BY r.item" | tr '\n' ' ')
+A_CRLS=$(sql "SELECT item FROM crls WHERE issuer IN ($ID_A, $ID_A2) ORDER BY item" | tr '\n' ' ')
 ORPHAN=$(sql "SELECT id FROM items WHERE name = 'orphan' AND type = 2")
 B_LEAF=$(sql "SELECT id FROM items WHERE name = 'b-leaf' AND type = 3")
 [ -n "$ORPHAN" ] && [ -n "$B_LEAF" ] && [ -n "$A_REQS" ] || die "the test objects are missing"
 
 # --- configuration ---------------------------------------------------------------
-. "$SERVER_TEST_DIR/config/lib.sh"
 cc() { printf '{ "subject": "CN=%s", "issuer": "%s" }' "$1" "$CA1"; }
 xs_config listen/port "$PORT" database/path "$(xs_str "$DB")" \
     tls/cert "$(xs_str "$P/server.pem")" tls/key "$(xs_str "$P/server.key")" \
-    tls/client_ca "$(xs_str "$P/ca.pem")" \
+    tls/client_ca "$(xs_str "$P/ca.pem")" tls/client_crl "$(xs_str "$P/ca.crl.pem")" \
+    limits/keep_alive_max_count 100 \
     roles "[ $(xs_role ca-admin "\"client_certs\": [ $(cc admin) ]"),
              $(xs_role ca-admin "\"client_certs\": [ $(cc scoped) ]" '[ "ca-a" ]'),
+             $(xs_role ca-admin "\"client_certs\": [ $(cc subscoped) ]" '[ "ca-c" ]'),
              $(xs_role auditor "\"client_certs\": [ $(cc auditor) ]") ]" > "$WORK/xca-server.json" ||
     die "no configuration"
 
 # --- requests ---------------------------------------------------------------------
-# get <out> <cert> <target>: one GET over TLS, the raw answer in <out>, the body
-# in <out>.body
-get() {
+# send <out> <cert> <method> <target> [<header>] [<JSON body>]: one request over
+# TLS, the raw answer in <out>, its body in <out>.body
+send() {
     {
-        printf 'GET %s HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n' "$3"
+        printf '%s %s HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n' "$3" "$4"
+        [ -z "${5:-}" ] || printf '%s\r\n' "$5"
+        [ -z "${6:-}" ] || printf 'Content-Type: application/json\r\nContent-Length: %d\r\n' "${#6}"
+        printf '\r\n%s' "${6:-}"
     } | timeout 60 "$OPENSSL" s_client -quiet -connect "127.0.0.1:$PORT" \
         -CAfile "$P/ca.pem" -cert "$P/$2.pem" -key "$P/$2.key" > "$1" 2> "$1.tls"
     # the body: everything after the empty line of the head
     awk 'b { print } /^\r?$/ { b = 1 }' "$1" > "$1.body"
 }
+get() { send "$1" "$2" GET "$3"; }
 status() { head -1 "$1" 2> /dev/null | tr -d '\r' | cut -d' ' -f2; }
 header() { grep -i "^$2:" "$1" | head -1 | cut -d: -f2- | tr -d ' \r'; }
 code_is() { grep -q "\"code\": *\"$2\"" "$1"; }
@@ -225,7 +282,7 @@ while :; do
 done
 same "the pages joined" "$joined" "$ALL_CERTS"
 [ "$pages" -ge 3 ] || fail "paging: $pages pages for $(echo $ALL_CERTS | wc -w) certificates by 3"
-for q in "limit=0" "limit=1001" "limit=x" "after=-1"; do
+for q in "limit=0" "limit=1001" "limit=x" "after=-1" "after=9007199254740992"; do
     get "$R/bad-$q" admin "/v1/certificates?$q"
     expect "bad paging $q" "$R/bad-$q" 400 invalid_value
 done
@@ -327,7 +384,67 @@ get "$R/s-hier" scoped "/v1/export/index?hierarchy=true"
 expect "scoped hierarchy" "$R/s-hier" 200 && { grep -q 'Scope CA B' "$R/s-hier.body" && fail "scoped hierarchy: ca-b"; }
 get "$R/s-tok" scoped /v1/tokens
 expect "scoped tokens" "$R/s-tok" 403 forbidden
-ok "C CA scope of ca-a"
+get "$R/s-req-both" scoped "/v1/requests/$BOTH_REQ"
+expect "scoped request of two CAs" "$R/s-req-both" 200 &&
+    { grep -q '"certificate_count": *1\b' "$R/s-req-both.body" || fail "certificate_count for ca-a is not 1"; }
+for n in orphan-nokey; do
+    get "$R/s-$n" scoped "/v1/requests/$(id_of "$n" 2)"
+    expect "scoped request $n" "$R/s-$n" 404 unknown_reference
+done
+ok "C1 CA scope of ca-a, renewed CA and requests without a stored key"
+
+# the issuer of ca-c is outside the scope
+get "$R/c-ca" subscoped "/v1/certificates/$ID_C"
+expect "ca-c" "$R/c-ca" 200 &&
+    { grep -q '"issuer_item": *null' "$R/c-ca.body" || fail "ca-c: issuer_item names ca-b"; }
+get "$R/c-ca-all" admin "/v1/certificates/$ID_C"
+grep -q '"issuer_item": *{' "$R/c-ca-all.body" || fail "ca-c with every CA: no issuer_item"
+get "$R/c-leaf" subscoped "/v1/certificates/$BOTH_C"
+expect "certificate of ca-c" "$R/c-leaf" 200 &&
+    { grep -q '"issuer_item": *{' "$R/c-leaf.body" || fail "certificate of ca-c: no issuer_item"; }
+get "$R/c-hier" subscoped "/v1/export/index?hierarchy=true"
+expect "hierarchy of ca-c" "$R/c-hier" 200 && {
+    grep -q '"issuer": *null' "$R/c-hier.body" || fail "hierarchy of ca-c: no node without issuer"
+    grep -q '"name": *"Scope CA C"' "$R/c-hier.body" || fail "hierarchy of ca-c: no node of ca-c"
+    grep -q '"name": *"Scope CA B"' "$R/c-hier.body" && fail "hierarchy of ca-c names ca-b"
+}
+# count <who> <collection> <id> <member>
+count() {
+    get "$R/n-$1-$2" "$1" "/v1/$2/$3"
+    grep -o "\"$4\": *[0-9]*" "$R/n-$1-$2.body" | sed 's/.*: *//'
+}
+same "certificate_count, every CA" "$(count admin requests "$BOTH_REQ" certificate_count)" 2
+same "certificate_count, ca-c" "$(count subscoped requests "$BOTH_REQ" certificate_count)" 1
+same "use_count, every CA" "$(count admin keys "$BOTH_KEY" use_count)" 3
+same "use_count, ca-c" "$(count subscoped keys "$BOTH_KEY" use_count)" 2
+ok "C2 nothing of the issuer outside the scope"
+# doc <who> <status> <path>
+doc() {
+    get "$R/doc" "$1" "/v1/$3"
+    expect "$3 as $1" "$R/doc" "$2"
+}
+for d in profiles/c-profile profiles/issued-profile policies/c-policy policies/a-c; do
+    doc subscoped 200 "$d"
+    doc scoped 404 "$d"
+done
+doc scoped 200 policies/a_c
+# hidden <label> <out 1> <name 1> <out 2> <name 2>: the same answer but for the name
+hidden() {
+    [ "$(sed "s/$3/NAME/g" "$2.body")" = "$(sed "s/$5/NAME/g" "$4.body")" ] ||
+        fail "$1: $(cat "$2.body") / $(cat "$4.body")"
+}
+get "$R/h-none" scoped /v1/profiles/no-profile
+hidden "missing and hidden profile" "$R/h-none" no-profile "$R/s-prof-b" b-profile
+for ca in "$ID_B" 999999 '"no such CA"'; do
+    send "$R/w-$(echo "$ca" | tr -dc 'a-zA-Z0-9')" scoped POST /v1/crls "" "{ \"issuer\": $ca }"
+done
+expect "CRL of ca-b" "$R/w-$ID_B" 403 forbidden
+hidden "unknown and foreign CA id" "$R/w-999999" - "$R/w-$ID_B" -
+hidden "unknown and foreign CA name" "$R/w-nosuchCA" - "$R/w-$ID_B" -
+# the renewed certificate of ca-a passes the CA check of a write
+send "$R/w-a2" scoped POST /v1/crls "" "{ \"issuer\": $ID_A2 }"
+expect "CRL of the renewed ca-a" "$R/w-a2" 501
+ok "C3 documents bound to a CA, one answer for hidden and missing"
 
 # === D. the audit log ===================================================================
 cli_db() {
@@ -368,14 +485,96 @@ n=$(wc -l < "$R/export-after.body")
 # the last two of the first export, its audit.export and the auth.login of the connection
 [ "$n" -ge 3 ] || fail "audit export after $((last - 2)): $n lines"
 grep -q "\"seq\":$((last - 2))," "$R/export-after.body" && fail "audit export after: the entry after itself"
-get "$R/export-bad" auditor "/v1/audit?after=x"
-expect "audit export after=x" "$R/export-bad" 400 invalid_value
+for q in after=x after=9007199254740992 limit=0; do
+    get "$R/export-bad" auditor "/v1/audit?$q"
+    expect "audit export $q" "$R/export-bad" 400 invalid_value
+done
+exports() { sql "SELECT COUNT(*) FROM audit_log WHERE action = 'audit.export' AND channel = 'rest'"; }
+[ "$(exports)" = 2 ] || fail "audit.export entries: $(exports), expected 2"
+send "$R/export-head" auditor HEAD /v1/audit
+expect "HEAD of the audit export" "$R/export-head" 405
+[ "$(header "$R/export-head" allow)" = GET ] || fail "HEAD of the audit export: Allow '$(header "$R/export-head" allow)'"
+[ "$(exports)" = 2 ] || fail "HEAD of the audit export wrote an audit.export"
+send "$R/export-range" auditor GET "/v1/audit?after=1&limit=2" "Range: bytes=0-9"
+expect "audit export with Range" "$R/export-range" 200
+sed -n 2,3p "$R/export.body" | cmp -s - "$R/export-range.body" ||
+    fail "audit export after=1 limit=2: $(cat "$R/export-range.body")"
+[ "$(header "$R/export-range" x-unanchored-entries)" -ge "$unanchored" ] 2> /dev/null ||
+    fail "a part of the export: X-Unanchored-Entries $(header "$R/export-range" x-unanchored-entries)"
+# a client that is gone without close_notify is no refused handshake
+mkfifo "$WORK/gone"
+"$OPENSSL" s_client -quiet -connect "127.0.0.1:$PORT" -CAfile "$P/ca.pem" -cert "$P/auditor.pem" \
+    -key "$P/auditor.key" < "$WORK/gone" > "$R/gone" 2> /dev/null &
+gone=$!
+exec 3> "$WORK/gone"
+printf 'GET /v1/audit/verify HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n' >&3
+for _ in $(seq 1 30); do grep -q '"ok"' "$R/gone" && break; sleep 1; done
+kill -KILL "$gone"
+wait "$gone" 2> /dev/null
+exec 3>&-
+sleep 1
+get "$R/up" admin /v1/status
+n=$(sql "SELECT COUNT(*) FROM audit_log WHERE action = 'auth.denied' AND error_code = 'tls_handshake_failed'")
+[ "$n" = 0 ] || fail "$n refused handshakes although every one was completed"
+n=$(sql "SELECT COUNT(*) FROM audit_log WHERE actor LIKE 'cert:%' AND json_extract(CAST(params AS TEXT), '\$.db_unlock_verified') IS NOT 1")
+[ "$n" = 0 ] || fail "$n entries of clients without db_unlock_verified"
+# an entry that no export can write
+sql "INSERT INTO audit_log (seq, created, actor, channel, action, object_type, object_id, params, result, error_code, prev_hash, hash) SELECT seq + 1, created, actor, channel, action, object_type, object_id, '{\"count\":1.5}', result, error_code, prev_hash, hash FROM audit_log ORDER BY seq DESC LIMIT 1"
+get "$R/export-broken" auditor /v1/audit
+expect "audit export of a broken entry" "$R/export-broken" 500
+n=$(sql "SELECT COUNT(*) FROM audit_log WHERE action = 'audit.export' AND result = 'failure' AND error_code <> ''")
+[ "$n" = 1 ] || fail "failed audit export: $n entries"
 stop read
 n=$(sql "SELECT COUNT(*) FROM audit_log WHERE action = 'audit.export' AND channel = 'rest' AND json_extract(CAST(params AS TEXT), '\$.count') > 0 AND json_extract(CAST(params AS TEXT), '\$.last_seq') >= json_extract(CAST(params AS TEXT), '\$.first_seq')")
-[ "$n" = 2 ] || fail "audit.export entries: $n, expected 2"
+[ "$n" = 3 ] || fail "audit.export entries: $n, expected 3"
 n=$(sql "SELECT COUNT(*) FROM audit_log WHERE action = 'audit.export' AND json_extract(CAST(params AS TEXT), '\$.count') = $lines AND json_extract(CAST(params AS TEXT), '\$.after') = 0")
 [ "$n" = 1 ] || fail "audit.export of the whole log: count $lines expected"
 ok "D2 /audit is the export of --audit-export, audited, nothing signed"
+
+# === E. the database worker is busy ======================================================
+xs_config listen/port "$PORT" database/path "$(xs_str "$DB")" \
+    tls/cert "$(xs_str "$P/server.pem")" tls/key "$(xs_str "$P/server.key")" \
+    tls/client_ca "$(xs_str "$P/ca.pem")" tls/client_crl "$(xs_str "$P/ca.crl.pem")" \
+    limits/job_timeout_s 4 limits/worker_threads 2 \
+    roles "[ $(xs_role ca-admin "\"client_certs\": [ $(cc admin) ]"),
+             $(xs_role auditor "\"client_certs\": [ $(cc auditor) ]") ]" > "$WORK/xca-server.json" ||
+    die "no configuration"
+start busy
+before=$(exports)
+{
+    printf 'GET /v1/audit/verify HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n'
+    sleep 4
+    printf 'GET /v1/audit?limit=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n'
+} | timeout 60 "$OPENSSL" s_client -quiet -connect "127.0.0.1:$PORT" -CAfile "$P/ca.pem" \
+    -cert "$P/auditor.pem" -key "$P/auditor.key" > "$R/late" 2> /dev/null &
+late=$!
+sleep 2
+"$SQL_EXEC" "$DB" -c "BEGIN IMMEDIATE" --sleep 9 -c "COMMIT" > "$WORK/hold.out" 2>&1 &
+hold=$!
+sleep 1
+# without a certificate, as many as there are worker threads
+for i in 1 2; do
+    timeout 20 "$OPENSSL" s_client -connect "127.0.0.1:$PORT" -CAfile "$P/ca.pem" \
+        < /dev/null > "$R/nocert$i" 2>&1 &
+done
+sleep 0.5
+t0=$(date +%s)
+get "$R/busy-health" admin /v1/health
+expect "health while the database is held" "$R/busy-health" 200
+[ $(($(date +%s) - t0)) -le 2 ] || fail "refused handshakes held the worker threads: $(($(date +%s) - t0)) s"
+get "$R/busy-login" admin /v1/status
+expect "login while the database is held" "$R/busy-login" 503 job_timeout
+wait "$late" "$hold"
+grep -q '"job_timeout"' "$R/late" || fail "export while the database is held: $(tail -c 300 "$R/late")"
+get "$R/after" admin /v1/status
+expect "after the database is free" "$R/after" 200
+[ "$(exports)" = "$before" ] || fail "an export was done although its client had got 503"
+n=$(sql "SELECT COUNT(*) FROM audit_log WHERE action = 'auth.denied' AND error_code = 'tls_handshake_failed'")
+[ "$n" = 2 ] || fail "auth.denied of the refused handshakes: $n, expected 2"
+grep -q 'audit_entry_delayed' "$WORK/srv/busy.err" || fail "no audit_entry_delayed: $(cat "$WORK/srv/busy.err")"
+grep -q 'audit_entry_lost' "$WORK/srv/busy.err" && fail "an entry that came late was reported as lost"
+stop busy
+ok "E the database worker is busy"
 
 [ "$fails" -eq 0 ] || { log "FAIL: $fails check(s)"; exit 1; }
 log "ok: xca-server read resources"
