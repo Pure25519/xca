@@ -1624,7 +1624,8 @@ void test_service_checkpoint::writeDuringVerify()
 	int before = AuditLog::entries().size();
 	int runs = 0;
 	TestSeams::duringAuditVerify = [&]() {
-		runs++;
+		if (runs++)
+			return;
 		forgeEntry(AuditLog::actionRevocationBaseline, "1", {
 			{ "ca_id", 1 }, { "serial", "0345" },
 			{ "revocation_date", "2026-01-01T00:00:00Z" },
@@ -1637,7 +1638,8 @@ void test_service_checkpoint::writeDuringVerify()
 	QString code = errorCode([&]() { r = AuditLog::verify(); });
 	TestSeams::duringAuditVerify = nullptr;
 	QCOMPARE(code, QString());
-	QCOMPARE(runs, 1);
+	/* the tables were read again */
+	QCOMPARE(runs, 2);
 	QVERIFY2(r.ok(), r.toJson().constData());
 	QCOMPARE(r.unauditedRevocations, qint64(0));
 	QCOMPARE(int(r.auditKeys.size()), 2);

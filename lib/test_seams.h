@@ -43,7 +43,7 @@ namespace TestSeams
 	void failNextOpenAfterModels();
 	bool openFailsAfterModels();
 	/* AuditLog::verify() (BTD-156): called after the entries are read,
-	 * before the audit keys and the revocations */
+	 * before the audit keys and the revocations, each time these are */
 	extern std::function<void()> duringAuditVerify;
 	/* pki_scard (BTD-316): the next read of CKA_EC_PARAMS of a token
 	 * key fails with the PKCS#11 return value rv */

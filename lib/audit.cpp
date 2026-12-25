@@ -1608,14 +1608,14 @@ AuditVerifyResult AuditLog::verify(const AuditVerifyPins &pins)
 	QStringList keys;
 	QList<QList<QVariant> > revocations;
 	eachEntry(1, 0, check);
-#ifdef BXC_PKI_TEST_SEAMS
-	if (TestSeams::duringAuditVerify)
-		TestSeams::duringAuditVerify();
-#endif
 	for (;;) {
 		XSqlQuery q;
 		keys.clear();
 		revocations.clear();
+#ifdef BXC_PKI_TEST_SEAMS
+		if (TestSeams::duringAuditVerify)
+			TestSeams::duringAuditVerify();
+#endif
 		SQL_PREPARE(q, "SELECT key_id FROM audit_keys");
 		q.exec();
 		throwOnError(q);

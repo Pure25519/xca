@@ -15,8 +15,9 @@
  *   5. the body is read, then authentication once more: a reload meanwhile
  *      may have revoked the certificate or changed the roles (BTD-313)
  *      the role and CA check of the operation: 403 forbidden + auth.denied
- *   6. the handler: GET /v1/status and POST /v1/reload; every other
- *      operation of roles.json is a stub that answers 501 not_implemented
+ *   6. the handler: GET /v1/status, POST /v1/reload and the read resources
+ *      with their CA scope (read.h); every other operation of roles.json is
+ *      a stub that answers 501 not_implemented
  * The certificate of a connection is verified for each request, with the
  * CRLs in use (tls.h): one that has been revoked, or whose CRL has expired,
  * is 401 with the reason in auth.denied, and the connection is closed.
