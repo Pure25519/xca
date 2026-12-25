@@ -819,7 +819,6 @@ static AuditEntry writeCheckpoint(const ServiceContext &ctx, bool rotate,
 				bool ask, bool adopt = false,
 				bool *writing = nullptr);
 
-/* seq of the newest checkpoint entry, 0 if there is none */
 /* The longest unsigned tail a writer with the database password leaves
  * after a checkpoint that signed interval (BTD-133): that interval, but
  * the setting is not signed. Without a checkpoint (signedInterval 0) the
@@ -840,54 +839,28 @@ static int signedInterval(const QVariantMap &checkpointParams)
 	return n > 0 ? n : AuditLog::defaultCheckpointInterval;
 }
 
-/* The seq of the newest entry of the action, 0 for none, and its stored
- * params. The query only proposes it: the database may compare without
- * case, as MySQL does, and an index of a changed file may hold anything.
- * What is signed depends on checkUnsignedTail() (BTD-351). */
-static qint64 newestEntry(const QString &action, QString *params)
-{
-	XSqlQuery q, row;
-	/* bound: seq is a 32 bit INTEGER in PostgreSQL */
-	qint64 seq = headEntry().seq;
-
-	SQL_PREPARE(q, "SELECT seq FROM audit_log WHERE action=? AND seq<=? "
-			"ORDER BY seq DESC LIMIT 1");
-	SQL_PREPARE(row, "SELECT action, params FROM audit_log WHERE seq=?");
-	for (; seq > 0; seq--) {
-		q.bindValue(0, action);
-		q.bindValue(1, seq);
-		q.exec();
-		throwOnError(q);
-		if (!q.next())
-			return 0;
-		/* never upwards: an index may be out of order, too */
-		if (q.value(0).toLongLong() > seq)
-			throw serviceError("audit_chain_broken", QObject::tr(
-				"An index of the audit log is damaged, no "
-				"checkpoint is signed; run --audit-verify"));
-		seq = q.value(0).toLongLong();
-		row.bindValue(0, seq);
-		row.exec();
-		throwOnError(row);
-		if (row.next() && row.value(0).toString() == action) {
-			*params = row.value(1).toString();
-			return seq;
-		}
-	}
-	return 0;
-}
-
 /* The newest checkpoint: its seq, 0 for none, and the interval it signed, 0
- * for none */
+ * for none. Only says when a checkpoint is due and where scanUnsigned() may
+ * start: the answer comes from an index, which may hold anything in a
+ * changed file (BTD-351). */
 static qint64 lastCheckpointSeq(int *interval = nullptr)
 {
-	QString stored;
-	qint64 seq = newestEntry(AuditLog::actionCheckpoint, &stored);
+	XSqlQuery q;
 
+	SQL_PREPARE(q, "SELECT seq, params FROM audit_log WHERE action=? "
+			"ORDER BY seq DESC LIMIT 1");
+	q.bindValue(0, QString(AuditLog::actionCheckpoint));
+	q.exec();
+	throwOnError(q);
+	if (!q.next()) {
+		if (interval)
+			*interval = 0;
+		return 0;
+	}
 	if (interval)
-		*interval = seq ? signedInterval(QJsonDocument::fromJson(
-			stored.toUtf8()).toVariant().toMap()) : 0;
-	return seq;
+		*interval = signedInterval(QJsonDocument::fromJson(
+			q.value(1).toString().toUtf8()).toVariant().toMap());
+	return q.value(0).toLongLong();
 }
 
 void AuditLog::setCheckpointInterval(const ServiceContext &ctx,
@@ -999,15 +972,16 @@ static void checkpointIfDue(const ServiceContext &ctx, qint64 seq)
 	 * lowered one at once (BTD-133); a head whose checkpoint failed is
 	 * not tried again on every entry (BTD-144) */
 	int signedN = 0;
-	qint64 head = lastCheckpointSeq(&signedN);
-	if (seq - head < qMin(AuditLog::checkpointInterval(),
-				tailInterval(signedN)) ||
-	    head == failedCheckpointHead)
-		return;
+	qint64 head = -1;
 	bool writing = false;
 	/* insertEntry() has committed or joined the caller's transaction */
 	bool callerTransaction = DbTransaction::active();
 	try {
+		head = lastCheckpointSeq(&signedN);
+		if (seq - head < qMin(AuditLog::checkpointInterval(),
+					tailInterval(signedN)) ||
+		    head == failedCheckpointHead)
+			return;
 		writeCheckpoint(ctx, false, false, false, &writing);
 	} catch (errorEx &err) {
 		/* Failed before its first write: the entry and the caller's
@@ -1061,7 +1035,12 @@ void AuditBatch::append(const QString &action, const QString &objectType,
 	if (!started) {
 		SQL_PREPARE(insert, insertStatement);
 		head = headEntry();
-		unsigned_log = !lastCheckpointSeq();
+		try {
+			unsigned_log = !lastCheckpointSeq();
+		} catch (errorEx &) {
+			/* checkpointIfDue() reports it */
+			unsigned_log = true;
+		}
 		started = true;
 	}
 	head = makeEntry(ctx, head, action, objectType, objectId,
@@ -1210,11 +1189,16 @@ QList<AuditEntry> AuditLog::entries()
 
 QVariantMap AuditLog::lastParams(const QString &action)
 {
-	QString stored;
+	XSqlQuery q;
 	QVariantMap params;
 
-	if (newestEntry(action, &stored))
-		canonicalParams(stored, &params);
+	SQL_PREPARE(q, "SELECT params FROM audit_log WHERE action=? "
+			"ORDER BY seq DESC LIMIT 1");
+	q.bindValue(0, action);
+	q.exec();
+	throwOnError(q);
+	if (q.next())
+		canonicalParams(q.value(0).toString(), &params);
 	return params;
 }
 
@@ -1319,24 +1303,241 @@ static AuditEntry makeCheckpoint(const ServiceContext &ctx,
 			key, p.getValues());
 }
 
-/* The public key of the id from its announcement, empty if there is none.
- * The id is the hash of the key, so it does not matter where it is read. */
-static QByteArray announcedKey(const QString &id)
+/* The id of the key that e, an audit.key_create, announces; empty if it is
+ * not the id of the public key in it */
+static QString announcedId(const AuditEntry &e)
+{
+	QString id = e.params.value("key_id").toString();
+	return AuditKey::keyId(e.params.value("public_key").toString()
+			.toLatin1()) == id ? id : QString();
+}
+
+/* Follows the entries one after the other */
+namespace {
+class ChainCheck
+{
+  public:
+	qint64 seq;	// of the next entry
+	QByteArray prev;	// its prev_hash, empty: any
+
+	ChainCheck(qint64 from, const QByteArray &hash) : seq(from), prev(hash)
+	{
+	}
+	/* Why e does not follow, empty if it does */
+	QString add(const AuditEntry &e, bool canonical)
+	{
+		bool hashOk = false;
+		try {
+			hashOk = e.computeHash() == e.hash;
+		} catch (errorEx &) {
+			/* fail closed: no canonical form, no valid entry */
+		}
+		if (e.seq != seq)
+			return e.seq > seq ? "missing" : "sequence";
+		if (!prev.isEmpty() && e.prevHash != prev)
+			return "prev_hash";
+		if (!canonical)
+			return "params";
+		if (!hashOk)
+			return "hash";
+		prev = e.hash;
+		seq++;
+		return QString();
+	}
+};
+}
+
+/* Checks the checkpoints of the intact chain (every entry from seq 1 on, in
+ * order): each one signed by the current key over the hash of the entry
+ * just before it. An entry is anchored up to the checkpoint_seq of the
+ * last valid checkpoint; the checkpoint row itself only by the next one.
+ * finish() sets the checkpoint fields of r and, at the first invalid
+ * checkpoint, firstBrokenSeq to the first entry that is not anchored. A chain
+ * that passes still fails with checkpoint_missing when audit_keys holds a key
+ * the chain never announced, or when more entries are unanchored than a
+ * writer with the database password leaves (interval + 1). The same number
+ * between two checkpoints is a gap of the report (BTD-351). */
+namespace {
+class CheckpointCheck
+{
+	AuditVerifyResult &r;
+	QMap<QString, QByteArray> announced{};	// key id -> public PEM
+	qint64 anchored{}, entries{};
+	bool adopted{};		// by announcedSeq, for the first key
+	bool orphan{};		// one without the checkpoint after it
+
+	void gap(qint64 last, bool adopts)
+	{
+		AuditCheckpointGap g;
+		g.firstSeq = qMax(anchored, baseline.seq) + 1;
+		g.lastSeq = last;
+		g.adopted = adopts;
+		r.gaps << g;
+		if (adopts)
+			r.adoptedEntries += last - g.firstSeq + 1;
+	}
+	/* The interval the writer of checkpoint p had to keep; for the
+	 * first one that p signs, up to the default, not the setting of
+	 * today */
+	bool tooLong(qint64 tail, const QVariantMap &p) const
+	{
+		return tailTooLong(tail, interval > 0 ? interval :
+			qMin(signedInterval(p),
+				AuditLog::defaultCheckpointInterval));
+	}
+
+	void keyCreate(const AuditEntry &e)
+	{
+		const QVariantMap &p = e.params;
+		QString id = announcedId(e);
+		/* only the first key adopts, exactly the unsigned
+		 * entries before it */
+		bool adopts = p.contains("adopted_entries");
+		if (id.isEmpty() ||
+		    (adopts && (!signer.isEmpty() ||
+		     p.value("adopted_entries").toLongLong() !=
+				e.seq - 1 - baseline.seq))) {
+			reason = "checkpoint_key";
+			return;
+		}
+		announcedSeq = e.seq;
+		adopted = adopts;
+		announced[id] = p.value("public_key").toString().toLatin1();
+		/* the first key is trusted on first use */
+		if (signer.isEmpty()) {
+			signer = id;
+			r.auditKeys << id;
+		}
+	}
+	void checkpoint(const AuditEntry &e)
+	{
+		const QVariantMap &p = e.params;
+		QString key = p.value("key_id").toString();
+		QString next = p.value("next_key_id").toString();
+		qint64 n = p.value("checkpoint_seq").toLongLong();
+		QByteArray hash = p.value("checkpoint_hash").toString().toLatin1();
+		QByteArray sig = QByteArray::fromBase64(
+			p.value("signature").toString().toLatin1());
+
+		if (key.isEmpty() || key != signer)
+			reason = "checkpoint_key";
+		else if (!AuditKey::verify(announced[key],
+				AuditLog::checkpointPayload(p), sig))
+			reason = "checkpoint_signature";
+		/* the chain is intact: prevHash is the hash of entry seq - 1 */
+		else if (n < 1 || n != e.seq - 1 || e.prevHash != hash)
+			reason = "checkpoint_hash";
+		else if (!next.isEmpty() && !announced.contains(next))
+			reason = "checkpoint_key";
+		qint64 tail = unanchoredTail(n, anchored, baseline.seq);
+		bool adopts = p.contains("adopted_entries");
+		if (reason.isEmpty() && adopts &&
+		    p.value("adopted_entries").toLongLong() != tail)
+			reason = "checkpoint_key";
+		if (!reason.isEmpty())
+			return;
+		/* the announcement written with the checkpoint does not count */
+		int with = !adopts && announcedSeq == n;
+		adopts |= with && adopted;
+		if (adopts || orphan || tooLong(tail - with -
+				p.value("own_entries").toLongLong(), p))
+			gap(n - with, adopts);
+		announcedSeq = 0;
+		adopted = orphan = false;
+		anchored = n;
+		lastValid = e.seq;
+		r.lastCheckpointHash = e.hash;
+		if (e.seq == r.pins.minCheckpoint &&
+		    e.hash == r.pins.checkpointHash)
+			r.pinnedCheckpointFound = true;
+		interval = signedInterval(p);
+		r.checkpoints++;
+		if (!next.isEmpty()) {
+			signer = next;
+			r.auditKeys << next;
+		}
+	}
+
+  public:
+	/* after the last entry added, for writeCheckpoint() too */
+	QString reason{};	// why a checkpoint or key is invalid
+	QString signer{};	// the key that signs the next checkpoint
+	qint64 lastValid{};	// seq of the last valid checkpoint
+	int interval{};		// signed by it
+	qint64 announcedSeq{};	// the newest announcement after it
+	BaselineEnd baseline{};
+
+	explicit CheckpointCheck(AuditVerifyResult &res) : r(res)
+	{
+	}
+	void add(const AuditEntry &e)
+	{
+		entries++;
+		baseline.add(e);
+		if (!reason.isEmpty())
+			return;
+		if (announcedSeq && e.action != AuditLog::actionCheckpoint)
+			orphan = true;
+		if (e.action == AuditLog::actionKeyCreate)
+			keyCreate(e);
+		else if (e.action == AuditLog::actionCheckpoint)
+			checkpoint(e);
+		if (!reason.isEmpty())
+			r.failedCheckpointSeq = e.seq;
+	}
+	/* keys: the content of audit_keys */
+	void finish(const QStringList &keys)
+	{
+		if (!reason.isEmpty()) {
+			r.firstBrokenSeq = anchored + 1;
+			r.reason = reason;
+		}
+		r.lastCheckpointSeq = lastValid;
+		r.unanchoredEntries = r.entries - anchored;
+		if (!r.reason.isEmpty())
+			return;
+
+		bool unannounced = false;
+		for (const QString &key : keys)
+			unannounced |= !announced.contains(key);
+		/* a checkpoint would have cleared announcedSeq */
+		if (unannounced || announcedSeq || tailTooLong(unanchoredTail(entries,
+					anchored, baseline.seq), interval)) {
+			r.firstBrokenSeq = anchored + 1;
+			r.reason = "checkpoint_missing";
+		}
+	}
+};
+}
+
+/* Whether e is a checkpoint signed with the key of the public part pem that
+ * signs the following ones, too */
+static bool signedBy(const AuditEntry &e, const QString &key,
+			const QByteArray &pem)
+{
+	const QVariantMap &p = e.params;
+
+	return e.action == AuditLog::actionCheckpoint && !key.isEmpty() &&
+		p.value("key_id").toString() == key &&
+		p.value("next_key_id").toString().isEmpty() &&
+		p.value("checkpoint_seq").toLongLong() == e.seq - 1 &&
+		p.value("checkpoint_hash").toString().toLatin1() ==
+			e.prevHash &&
+		AuditKey::keyId(pem) == key &&
+		AuditKey::verify(pem, AuditLog::checkpointPayload(p),
+			QByteArray::fromBase64(p.value("signature")
+				.toString().toLatin1()));
+}
+
+static QByteArray publicKey(const QString &id)
 {
 	XSqlQuery q;
 
-	SQL_PREPARE(q, "SELECT params FROM audit_log WHERE action=?");
-	q.bindValue(0, QString(AuditLog::actionKeyCreate));
+	SQL_PREPARE(q, "SELECT public_key FROM audit_keys WHERE key_id=?");
+	q.bindValue(0, id);
 	q.exec();
 	throwOnError(q);
-	while (q.next()) {
-		QByteArray pem = QJsonDocument::fromJson(q.value(0).toString()
-			.toUtf8()).object().value("public_key").toString()
-			.toLatin1();
-		if (!id.isEmpty() && AuditKey::keyId(pem) == id)
-			return pem;
-	}
-	return QByteArray();
+	return q.next() ? q.value(0).toString().toLatin1() : QByteArray();
 }
 
 static bool anyAuditKey()
@@ -1349,67 +1550,111 @@ static bool anyAuditKey()
 	return q.next();
 }
 
-/* What a new checkpoint has to know about the entries it signs */
+/* What the next checkpoint signs, and what it has to know about it */
 namespace {
 class UnsignedTail
 {
   public:
-	QVariantMap last{};	// the params of the last checkpoint
+	AuditEntry end{};	// seq and hash of the last entry scanned
+	qint64 last{};		// seq of the last checkpoint, 0 for none
+	int interval{};		// signed by it
 	qint64 announced{};	// seq of the newest announcement after it
-	QString firstKey{};	// without a checkpoint: the first one announced
-	BaselineEnd baseline{};	// without a checkpoint
+	qint64 baseline{};	// end of the revocation baseline
+	QString signer{};	// the key the chain leads to, empty for none
 };
 }
 
-/* The entries from the last checkpoint on (0: all) must chain before they
- * are signed: a checkpoint never anchors a chain that is already broken. The
- * last one must be valid itself (BTD-351). Its signature is what a changed
- * file cannot make up: lastCheckpointSeq() asks an index, which may name any
- * entry. Everything else comes from the same scan as in verify(). */
-static UnsignedTail checkUnsignedTail(qint64 last)
+static serviceError damagedIndex()
+{
+	return serviceError("audit_chain_broken", QObject::tr(
+		"The database gives different answers about the audit log, no "
+		"checkpoint is signed. An index may be damaged: rebuild it "
+		"(SQLite: REINDEX) and run --audit-verify"));
+}
+
+/* What is signed is the last hash that this scan computed itself, and the
+ * scan began at genesis or at a checkpoint that the current key signed
+ * (BTD-351). So SHA-256 binds every entry between the two ends, whatever
+ * the queries answered: in a changed file an index may name a wrong last
+ * checkpoint, or hide entries from one query and not from another.
+ * key: the current audit key, empty for none. Without a checkpoint of it at
+ * the place the index names, e.g. after a rotation, the whole log is checked
+ * as verify() does it. */
+static UnsignedTail scanUnsigned(const QString &key)
 {
 	UnsignedTail t;
-	QByteArray prev = last ? QByteArray() : AuditLog::genesisHash;
-	qint64 expected = last ? last : 1;
+	/* another process may append meanwhile: up to here */
+	const AuditEntry head = headEntry();
+	if (!head.seq)
+		throw serviceError("empty_audit_log",
+			QObject::tr("The audit log has no entry to sign"));
+	const qint64 last = lastCheckpointSeq();
+	const QByteArray pem = publicKey(key);
 
-	eachEntry(expected, 0, [&](const AuditEntry &e, bool canonical) {
-		const QVariantMap &p = e.params;
-		bool ok = e.seq == expected && canonical &&
-			(prev.isEmpty() || e.prevHash == prev);
-		try {
-			ok = ok && e.computeHash() == e.hash;
-			if (ok && e.seq == last)
-				ok = e.action == AuditLog::actionCheckpoint &&
-				    p.value("checkpoint_seq").toLongLong() ==
-					e.seq - 1 &&
-				    p.value("checkpoint_hash").toString()
-					.toLatin1() == e.prevHash &&
-				    AuditKey::verify(announcedKey(
-					p.value("key_id").toString()),
-					AuditLog::checkpointPayload(p),
-					QByteArray::fromBase64(
-						p.value("signature").toString()
-						.toLatin1()));
-		} catch (errorEx &) {
-			ok = false;
-		}
-		if (!ok)
+	auto follow = [&t](ChainCheck &chain, const AuditEntry &e,
+				bool canonical) {
+		qint64 seq = chain.seq;
+		if (!chain.add(e, canonical).isEmpty())
 			throw serviceError("audit_chain_broken", QObject::tr(
 				"Audit entry %1 does not chain, no checkpoint "
-				"is signed; run --audit-verify").arg(expected));
-		if (e.seq == last)
-			t.last = p;
-		if (!last)
-			t.baseline.add(e);
-		if (e.action == AuditLog::actionKeyCreate) {
-			t.announced = e.seq;
-			if (t.firstKey.isEmpty())
-				t.firstKey = p.value("key_id").toString();
-		}
-		prev = e.hash;
-		expected++;
-		return true;
-	});
+				"is signed; run --audit-verify").arg(seq));
+		t.end = e;
+	};
+	auto invalid = [](const AuditEntry &e, const QString &reason) {
+		return serviceError("audit_chain_broken", QObject::tr(
+			"Audit entry %1 is not valid (%2), no checkpoint is "
+			"signed; run --audit-verify").arg(e.seq).arg(reason));
+	};
+
+	if (last > 0 && !pem.isEmpty()) {
+		ChainCheck chain(last, QByteArray());
+		eachEntry(last, 0, [&](const AuditEntry &e, bool canonical) {
+			if (e.seq > head.seq)
+				return false;
+			if (!t.last) {
+				if (!chain.add(e, canonical).isEmpty() ||
+				    !signedBy(e, key, pem))
+					return false;
+				t.end = e;
+				t.last = e.seq;
+				t.interval = signedInterval(e.params);
+				t.signer = key;
+				return true;
+			}
+			follow(chain, e, canonical);
+			if (e.action == AuditLog::actionCheckpoint)
+				throw damagedIndex();
+			if (e.action == AuditLog::actionKeyCreate) {
+				if (announcedId(e).isEmpty())
+					throw invalid(e, "checkpoint_key");
+				t.announced = e.seq;
+			}
+			return true;
+		});
+	}
+	if (!t.last) {
+		AuditVerifyResult r;
+		CheckpointCheck checkpoints(r);
+		ChainCheck chain(1, AuditLog::genesisHash);
+		eachEntry(1, 0, [&](const AuditEntry &e, bool canonical) {
+			if (e.seq > head.seq)
+				return false;
+			follow(chain, e, canonical);
+			checkpoints.add(e);
+			if (!checkpoints.reason.isEmpty())
+				throw invalid(e, checkpoints.reason);
+			return true;
+		});
+		if (checkpoints.lastValid != last)
+			throw damagedIndex();
+		t.last = checkpoints.lastValid;
+		t.interval = checkpoints.interval;
+		t.announced = checkpoints.announcedSeq;
+		t.baseline = checkpoints.baseline.seq;
+		t.signer = checkpoints.signer;
+	}
+	if (t.end.seq != head.seq || t.end.hash != head.hash)
+		throw damagedIndex();
 	return t;
 }
 
@@ -1422,31 +1667,20 @@ static UnsignedTail checkUnsignedTail(qint64 last)
 static AuditEntry writeCheckpoint(const ServiceContext &ctx, bool rotate,
 				bool ask, bool adopt, bool *writing)
 {
-	AuditEntry prev = headEntry();
-	if (!prev.seq)
-		throw serviceError("empty_audit_log",
-			QObject::tr("The audit log has no entry to sign"));
 	/* the password first: without it the export reads only */
 	Passwd pass = AuditKey::password(ask);
-	qint64 last = lastCheckpointSeq();
-	UnsignedTail unsignedTail = checkUnsignedTail(last);
-	int signedN = last ? signedInterval(unsignedTail.last) : 0;
 	QString key = AuditKey::current();
+	const UnsignedTail unsignedTail = scanUnsigned(key);
+	AuditEntry prev = unsignedTail.end;
 	/* Once the chain announced a key or audit_keys holds one, a missing
 	 * current key is an error, not a first use (BTD-110) */
-	if (key.isEmpty() && (last || unsignedTail.announced || anyAuditKey()))
+	if (key.isEmpty() && (!unsignedTail.signer.isEmpty() || anyAuditKey()))
 		throw serviceError("audit_key_missing", QObject::tr(
 			"The audit key that signs the checkpoints is missing "
 			"or retired; run --audit-verify"));
 	/* Another key than the one the chain leads to: its checkpoint would
 	 * make verify() fail for good, adopted or not (BTD-351) */
-	QString signer = unsignedTail.firstKey;
-	if (last) {
-		signer = unsignedTail.last.value("next_key_id").toString();
-		if (signer.isEmpty())
-			signer = unsignedTail.last.value("key_id").toString();
-	}
-	if (!key.isEmpty() && key != signer)
+	if (key != unsignedTail.signer)
 		throw serviceError("audit_key_missing", QObject::tr(
 			"The audit log does not lead to the current audit key; "
 			"entries that announced it may have been deleted. Run "
@@ -1457,14 +1691,15 @@ static AuditEntry writeCheckpoint(const ServiceContext &ctx, bool rotate,
 	 * did. An announcement and its checkpoint are written together, so
 	 * one without the other proves the deletion. */
 	/* a checkpoint signs the entry before it */
-	qint64 tail = unanchoredTail(prev.seq, last ? last - 1 : 0,
-					unsignedTail.baseline.seq);
+	qint64 tail = unanchoredTail(prev.seq, unsignedTail.last ?
+			unsignedTail.last - 1 : 0, unsignedTail.baseline);
 	bool orphan = unsignedTail.announced;
 	/* What this process wrote itself is no gap; a first key is stricter,
 	 * AuditBatch announces it in time */
 	qint64 own = key.isEmpty() ? 0 : qMin(ownRun.count(prev), tail);
-	bool late = tailTooLong(tail, signedN);
-	bool adopts = orphan || (late && tailTooLong(tail - own, signedN));
+	bool late = tailTooLong(tail, unsignedTail.interval);
+	bool adopts = orphan || (late && tailTooLong(tail - own,
+						unsignedTail.interval));
 	if (adopts && !adopt)
 		throw serviceError("audit_checkpoint_missing",
 			QObject::tr("%1 audit entries were never signed by a "
@@ -1682,166 +1917,6 @@ static QString auditDate(const QVariant &rfc)
 	return AuditLog::rfc3339(t);
 }
 
-/* Checks the checkpoints of the intact chain (every entry from seq 1 on, in
- * order): each one signed by the current key over the hash of the entry
- * just before it. An entry is anchored up to the checkpoint_seq of the
- * last valid checkpoint; the checkpoint row itself only by the next one.
- * finish() sets the checkpoint fields of r and, at the first invalid
- * checkpoint, firstBrokenSeq to the first entry that is not anchored. A chain
- * that passes still fails with checkpoint_missing when audit_keys holds a key
- * the chain never announced, or when more entries are unanchored than a
- * writer with the database password leaves (interval + 1). The same number
- * between two checkpoints is a gap of the report (BTD-351). */
-namespace {
-class CheckpointCheck
-{
-	AuditVerifyResult &r;
-	QMap<QString, QByteArray> announced{};	// key id -> public PEM
-	QString signer{}, reason{};
-	qint64 anchored{}, lastValid{}, entries{};
-	int interval{};		// signed by the last valid checkpoint
-	qint64 announcedSeq{};	// the newest since the last valid checkpoint
-	bool adopted{};		// by that one, for the first key
-	bool orphan{};		// one without the checkpoint after it
-	BaselineEnd baseline{};
-
-	void gap(qint64 last, bool adopts)
-	{
-		AuditCheckpointGap g;
-		g.firstSeq = qMax(anchored, baseline.seq) + 1;
-		g.lastSeq = last;
-		g.adopted = adopts;
-		r.gaps << g;
-		if (adopts)
-			r.adoptedEntries += last - g.firstSeq + 1;
-	}
-	/* The interval the writer of checkpoint p had to keep; for the
-	 * first one that p signs, up to the default, not the setting of
-	 * today */
-	bool tooLong(qint64 tail, const QVariantMap &p) const
-	{
-		return tailTooLong(tail, interval > 0 ? interval :
-			qMin(signedInterval(p),
-				AuditLog::defaultCheckpointInterval));
-	}
-
-	void keyCreate(const AuditEntry &e)
-	{
-		const QVariantMap &p = e.params;
-		QString id = p.value("key_id").toString();
-		QByteArray pem = p.value("public_key").toString().toLatin1();
-		/* only the first key adopts, exactly the unsigned
-		 * entries before it */
-		bool adopts = p.contains("adopted_entries");
-		if (id.isEmpty() || AuditKey::keyId(pem) != id ||
-		    (adopts && (!signer.isEmpty() ||
-		     p.value("adopted_entries").toLongLong() !=
-				e.seq - 1 - baseline.seq))) {
-			reason = "checkpoint_key";
-			return;
-		}
-		announcedSeq = e.seq;
-		adopted = adopts;
-		announced[id] = pem;
-		/* the first key is trusted on first use */
-		if (signer.isEmpty()) {
-			signer = id;
-			r.auditKeys << id;
-		}
-	}
-	void checkpoint(const AuditEntry &e)
-	{
-		const QVariantMap &p = e.params;
-		QString key = p.value("key_id").toString();
-		QString next = p.value("next_key_id").toString();
-		qint64 n = p.value("checkpoint_seq").toLongLong();
-		QByteArray hash = p.value("checkpoint_hash").toString().toLatin1();
-		QByteArray sig = QByteArray::fromBase64(
-			p.value("signature").toString().toLatin1());
-
-		if (key.isEmpty() || key != signer)
-			reason = "checkpoint_key";
-		else if (!AuditKey::verify(announced[key],
-				AuditLog::checkpointPayload(p), sig))
-			reason = "checkpoint_signature";
-		/* the chain is intact: prevHash is the hash of entry seq - 1 */
-		else if (n < 1 || n != e.seq - 1 || e.prevHash != hash)
-			reason = "checkpoint_hash";
-		else if (!next.isEmpty() && !announced.contains(next))
-			reason = "checkpoint_key";
-		qint64 tail = unanchoredTail(n, anchored, baseline.seq);
-		bool adopts = p.contains("adopted_entries");
-		if (reason.isEmpty() && adopts &&
-		    p.value("adopted_entries").toLongLong() != tail)
-			reason = "checkpoint_key";
-		if (!reason.isEmpty())
-			return;
-		/* the announcement written with the checkpoint does not count */
-		int with = !adopts && announcedSeq == n;
-		adopts |= with && adopted;
-		if (adopts || orphan || tooLong(tail - with -
-				p.value("own_entries").toLongLong(), p))
-			gap(n - with, adopts);
-		announcedSeq = 0;
-		adopted = orphan = false;
-		anchored = n;
-		lastValid = e.seq;
-		r.lastCheckpointHash = e.hash;
-		if (e.seq == r.pins.minCheckpoint &&
-		    e.hash == r.pins.checkpointHash)
-			r.pinnedCheckpointFound = true;
-		interval = signedInterval(p);
-		r.checkpoints++;
-		if (!next.isEmpty()) {
-			signer = next;
-			r.auditKeys << next;
-		}
-	}
-
-  public:
-	explicit CheckpointCheck(AuditVerifyResult &res) : r(res)
-	{
-	}
-	void add(const AuditEntry &e)
-	{
-		entries++;
-		baseline.add(e);
-		if (!reason.isEmpty())
-			return;
-		if (announcedSeq && e.action != AuditLog::actionCheckpoint)
-			orphan = true;
-		if (e.action == AuditLog::actionKeyCreate)
-			keyCreate(e);
-		else if (e.action == AuditLog::actionCheckpoint)
-			checkpoint(e);
-		if (!reason.isEmpty())
-			r.failedCheckpointSeq = e.seq;
-	}
-	/* keys: the content of audit_keys */
-	void finish(const QStringList &keys)
-	{
-		if (!reason.isEmpty()) {
-			r.firstBrokenSeq = anchored + 1;
-			r.reason = reason;
-		}
-		r.lastCheckpointSeq = lastValid;
-		r.unanchoredEntries = r.entries - anchored;
-		if (!r.reason.isEmpty())
-			return;
-
-		bool unannounced = false;
-		for (const QString &key : keys)
-			unannounced |= !announced.contains(key);
-		/* a checkpoint would have cleared announcedSeq */
-		if (unannounced || announcedSeq || tailTooLong(unanchoredTail(entries,
-					anchored, baseline.seq), interval)) {
-			r.firstBrokenSeq = anchored + 1;
-			r.reason = "checkpoint_missing";
-		}
-	}
-};
-}
-
 namespace {
 class revocationState
 {
@@ -1858,8 +1933,7 @@ AuditVerifyResult AuditLog::verify(const AuditVerifyPins &pins)
 	typedef QPair<qint64, QString> revKey;
 	AuditVerifyResult r;
 	r.pins = pins;
-	QByteArray prev = genesisHash;
-	qint64 expected = 1;
+	ChainCheck chain(1, genesisHash);
 	CheckpointCheck checkpoints(r);
 
 	/* The end of the log, its keys and the revocations of one moment: a
@@ -1962,27 +2036,13 @@ AuditVerifyResult AuditLog::verify(const AuditVerifyPins &pins)
 		r.entries++;
 		if (!r.reason.isEmpty())
 			return true;
-		bool hashOk = false;
-		try {
-			hashOk = e.computeHash() == e.hash;
-		} catch (errorEx &) {
-			/* fail closed: no canonical form, no valid entry */
-		}
-		if (e.seq != expected)
-			r.reason = e.seq > expected ? "missing" : "sequence";
-		else if (e.prevHash != prev)
-			r.reason = "prev_hash";
-		else if (!canonical)
-			r.reason = "params";
-		else if (!hashOk)
-			r.reason = "hash";
+		const qint64 expected = chain.seq;
+		r.reason = chain.add(e, canonical);
 		if (!r.reason.isEmpty()) {
 			r.firstBrokenSeq = r.reason == "missing" ||
 				r.reason == "sequence" ? expected : e.seq;
 			return true;
 		}
-		prev = e.hash;
-		expected++;
 		r.verifiedEntries++;
 		checkpoints.add(e);
 		replay(e);
@@ -1990,9 +2050,9 @@ AuditVerifyResult AuditLog::verify(const AuditVerifyPins &pins)
 	};
 	eachEntry(1, 0, check);
 	/* the end was there a moment ago: its entries are gone since */
-	if (r.reason.isEmpty() && expected <= last) {
+	if (r.reason.isEmpty() && chain.seq <= last) {
 		r.reason = "missing";
-		r.firstBrokenSeq = expected;
+		r.firstBrokenSeq = chain.seq;
 	}
 	checkpoints.finish(keys);
 
