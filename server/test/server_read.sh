@@ -828,11 +828,12 @@ ok "F2 one verification at a time"
 # a read that waited behind a reload has the rights of the new configuration
 conf 20 auditor
 start reload
-open 4 admin
+# read at the SIGHUP; written now, since an idle connection is closed after 5 s
 conf 20 ca-admin
+open 4 admin
 hold 6
 kill -HUP "$PID"
-sleep 3
+sleep 1
 say 4 /v1/audit/verify
 wait "$hold"
 for _ in $(seq 1 60); do grep -q '"forbidden"\|"entries"' "$R/open4" && break; sleep 0.5; done
