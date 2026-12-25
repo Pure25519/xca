@@ -63,8 +63,9 @@ To build XCA you need:
    option is OFF. The test of slow and
    silent clients (`test_server_slow`) runs on Linux only. While all workers
    are busy, a request may take longer than `limits.read_timeout_s`: the wait
-   for a worker is added, at most that value times the rounds of a full queue
-   (`server/connections.h`).
+   for a worker is added, at most that value times the rounds of a full queue,
+   and one second (`server/connections.h`). `limits.connections_per_peer_max`
+   counts an IPv4 address, or all clients of one IPv6 subnet (/64) together.
 
 ### Apple macos
 

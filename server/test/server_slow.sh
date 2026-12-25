@@ -80,7 +80,12 @@ config 5 limits/worker_threads 1 limits/read_timeout_s 2 \
 # behind a proxy, and for bodies that come late
 config 14 limits/connections_per_peer_max 16 > "$WORK/proxy.json" ||
     die "xs_config failed"
-config 14 limits/write_timeout_s 1 > "$WORK/late.json" || die "xs_config failed"
+# the client may reload: its request has a job after the body is read
+config 14 limits/write_timeout_s 1 \
+    roles "[ $(xs_role ca-admin '"client_certs": [ { "subject": "CN=client", "issuer": "CN=xca-server slow test CA" } ]') ]" \
+    > "$WORK/late.json" || die "xs_config failed"
+config 1 limits/worker_threads 1 limits/read_timeout_s 2 > "$WORK/short.json" ||
+    die "xs_config failed"
 # 1026 connections do not fit 256 descriptors; a soft limit is raised
 config 1024 > "$WORK/big.json" || die "xs_config failed"
 (ulimit -n 256 && "$SERVER" --config "$WORK/big.json" --check-config) \
@@ -99,12 +104,12 @@ config 14 limits/connections_per_peer_max 6 auth/api_keys true \
 "$PYTHON" "$SERVER_TEST_DIR/slow_clients.py" "$SERVER" "$WORK/xca-server.json" \
     "$PORT" "$P" "$WORK/server.err" "$WORK/default.json" \
     "$WORK/apikeys.json" "$WORK/stop.json" \
-    "$WORK/credit.json" "$WORK/proxy.json" "$WORK/late.json" "$DB" || exit 1
+    "$WORK/credit.json" "$WORK/proxy.json" "$WORK/late.json" "$DB" "$WORK/short.json" || exit 1
 "$SQL_EXEC" "$DB" -c "SELECT action FROM audit_log WHERE action LIKE 'server.%' ORDER BY seq" \
     > "$WORK/server-entries.txt" 2>&1
 # one pair per server the checks start
 expected=""
-for _ in 1 2 3 4 5 6 7 8 9; do expected="${expected}server.start server.stop "; done
+for _ in 1 2 3 4 5 6 7 8 9 10; do expected="${expected}server.start server.stop "; done
 [ "$(tr '\n' ' ' < "$WORK/server-entries.txt")" = "$expected" ] ||
     die "audit entries of the server: $(cat "$WORK/server-entries.txt")"
 echo "ok: slow clients" >&2

@@ -11,12 +11,12 @@
  *                  worker_threads + accept_queue_max open connections
  *                  (accept_queue_full), at most connections_per_peer_max
  *                  of one peer (peer_connections_full), where a peer is an
- *                  IPv4 address or an IPv6 /64. At a limit a connection
+ *                  IPv4 address or an IPv6 /64 (peer_group.h). At a limit a connection
  *                  that has proved nothing is closed for the new one: one
  *                  that waits without a client certificate, for its peer
  *                  or to go on with its handshake; of the same peer at its
- *                  limit, else of the peer with the most connections, there
- *                  the oldest. If there is none, the new one is refused.
+ *                  limit, else of the peer with the most such connections,
+ *                  there the oldest. If there is none, the new one is refused.
  *                  A connection counts until its descriptor is closed
  *   gate thread    polls every connection that waits for the peer: for the
  *                  handshake, for a request, between two requests
@@ -48,11 +48,14 @@
  * request that never completes keeps its connection, from its first byte:
  *   read_timeout_s * (1 + R)   its deadline with all of that credit
  *   + R * J                    one last wait that began before it
+ *   + 1 s                      a worker that begins a request with its
+ *                              whole header reads for at least that long,
+ *                              so that bytes that arrived in time are read
  * where J is the longest a worker is busy with one job: read_timeout_s for
  * a body and write_timeout_s for a response of a slow peer, and the
  * server's own time. A job never gets more read time than read_timeout_s,
  * the credit only makes up for the waiting. With bodies that do not come,
- * J is read_timeout_s: read_timeout_s * (1 + 2 R) in all.
+ * J is read_timeout_s: read_timeout_s * (1 + 2 R) + 1 s in all.
  *
  * A stop closes every waiting connection at once and ends a read in
  * progress; a request that is being handled gets its response.

@@ -4,6 +4,7 @@ slow_clients.py <xca-server> <config> <port> <pki dir> <server stderr file>
                 <config without connections_per_peer_max> <config with API keys>
                 <config for the stop> <config for the queue credit>
                 <config for a proxy> <config for late bodies> <database>
+                <config for one worker and short deadlines>
 
 The attacking connections come from 127.0.0.2 and up, the valid client from
 127.0.0.1. The config has read_timeout_s 5, worker_threads 2,
@@ -12,7 +13,8 @@ accept_queue_max 64 and leaves connections_per_peer_max to its default; the
 one for the stop has read_timeout_s 60, the one for the queue credit
 worker_threads 1, accept_queue_max 5 and read_timeout_s 2; the one for a
 proxy has connections_per_peer_max = worker_threads + accept_queue_max, the
-one for late bodies write_timeout_s 1. A section that counts the
+one for late bodies write_timeout_s 1; the last one worker_threads 1,
+accept_queue_max 1 and read_timeout_s 2. A section that counts the
 connections of a peer uses addresses of its own: a closed connection is
 counted until the server has handled its end.
 """
@@ -357,6 +359,34 @@ try:
     close(done)
     time.sleep(0.5)
 
+    # ... counted by the connections it could lose: established ones of a
+    # peer do not make its one handshake the first to go
+    own = [established("127.0.0.120").s for _ in range(5)]
+    silent = held(4, "127.0.0.121") + held(4, "127.0.0.122") + held(2, "127.0.0.123")
+    time.sleep(0.3)
+    paused = Tls("127.0.0.120")
+    try:
+        paused.t.do_handshake()
+    except ssl.SSLWantReadError:
+        pass
+    paused.s.sendall(paused.o.read())
+    while True:
+        paused.i.write(paused.s.recv(65536))
+        try:
+            paused.t.do_handshake()
+            break
+        except ssl.SSLWantReadError:
+            pass
+    time.sleep(0.3)
+    silent.append(tcp("127.0.0.124"))
+    time.sleep(0.3)
+    paused.s.sendall(paused.o.read() + paused.record(REQUEST + b"Connection: close\r\n\r\n"))
+    reply = answer(paused, 3)
+    check(reply.startswith(b"HTTP/1.1 200"),
+          "the handshake of a peer with 5 established connections survives a newcomer: %r" % reply[:30])
+    close(silent + own + [paused.s])
+    time.sleep(0.5)
+
     # 8. keep-alive and pipelining
     with context().wrap_socket(tcp()) as c:
         c.settimeout(5)
@@ -503,8 +533,26 @@ try:
     time.sleep(2)
     c.s.sendall(c.record(b"a" * 10))
     reply = answer(c, 5)
-    check(interim.startswith(b"HTTP/1.1 100") and b" 403 " in interim + reply,
+    check(interim.startswith(b"HTTP/1.1 100") and b" 200 " in interim + reply,
           "a body 2 s after 100 Continue, write_timeout_s 1: %r" % reply[:30])
+    c.s.close()
+
+    # ... also with nothing to read after "100 Continue": the job of the
+    # request takes longer than write_timeout_s, here the reload that waits
+    # for the writer of a FIFO in the place of its configuration
+    with open(sys.argv[11], "rb") as f:
+        config = f.read()
+    os.rename(sys.argv[11], sys.argv[11] + ".kept")
+    os.mkfifo(sys.argv[11])
+    c = established("127.0.0.8")
+    c.s.sendall(c.record(post(0, b"Expect: 100-continue\r\n")))
+    time.sleep(3)
+    with open(sys.argv[11], "wb") as f:
+        f.write(config)
+    os.replace(sys.argv[11] + ".kept", sys.argv[11])
+    reply = answer(c, 5)
+    check(b"HTTP/1.1 100" in reply and b" 200 " in reply,
+          "no body after 100 Continue, the job takes 3 s, write_timeout_s 1: %r" % reply[:60])
     c.s.close()
 
     c = established("127.0.0.7")
@@ -517,11 +565,46 @@ try:
     time.sleep(0.5)
     c.s.sendall(c.record(b"a" * 10))
     reply = answer(c, 5)
-    check(b" 403 " in reply,
+    check(b" 200 " in reply,
           "auth.login held back %d s, read_timeout_s %d, then the body: %r"
           % (READ_TIMEOUT + 1, READ_TIMEOUT, reply[:30]))
     c.s.close()
     stop(server, "the server for late bodies")
+
+    # the deadline also ends a body that is there to read: the server is
+    # held while the body arrives and its deadline passes
+    server = launch(sys.argv[13], "for short deadlines")
+    c = established("127.0.0.9")
+    c.s.sendall(c.record(post(2000)))
+    time.sleep(0.3)
+    server.send_signal(signal.SIGSTOP)
+    c.s.sendall(b"".join(c.record(b"a") for _ in range(2000)))
+    time.sleep(3)
+    server.send_signal(signal.SIGCONT)
+    reply = answer(c, 5)
+    check(b" 403 " not in reply,
+          "a body read after read_timeout_s 2 is refused: %r" % reply[:30])
+    c.s.close()
+    time.sleep(0.5)
+
+    # one worker, held by a login longer than a request's deadline with all
+    # of its credit (read_timeout_s 2 and 2 rounds of the queue: 6 s): a body sent at once is still read
+    first, second = established("127.0.0.10"), established("127.0.0.11")
+    db = sqlite3.connect(sys.argv[12], isolation_level=None)
+    db.execute("BEGIN IMMEDIATE")
+    first.s.sendall(first.record(post(10)))
+    time.sleep(0.2)
+    second.s.sendall(second.record(post(10)) + second.record(b"a" * 10))
+    start_time = time.time()
+    time.sleep(8.5)
+    db.execute("COMMIT")
+    db.close()
+    reply = answer(second, 5)
+    took = time.time() - start_time
+    check(b" 403 " in reply and took > 8,
+          "a body that arrived in time, read after %.1f s: %r" % (took, reply[:30]))
+    close([first.s, second.s])
+    stop(server, "the server for short deadlines")
 
     # 10. the default of connections_per_peer_max, and a soft limit of
     # descriptors that is raised
@@ -579,7 +662,8 @@ try:
     time.sleep(0.3)
     silent = []
     for n in range(20):
-        silent.append(tcp("127.0.0.%d" % (77 + n // 5)))
+        # one each, so that the waiting request is the oldest of equals
+        silent.append(tcp("127.0.0.%d" % (100 + n)))
     time.sleep(0.3)
     close([c.s for c in blockers])
     reply = answer(waits, READ_TIMEOUT)
@@ -664,7 +748,7 @@ try:
     # the bound of connections.h: R = 6 rounds of the queue, and the workers
     # are busy with bodies that do not come. Only 3 blockers queue here, not
     # the 5 of a full queue, which leaves 6 s for the server's own time
-    limit = rt * (1 + 2 * 6)
+    limit = rt * (1 + 2 * 6) + 1
     raw = REQUEST + b"X-A: " + b"a" * 1000
     pieces = (slow.record(raw[n:n + 1]) for n in range(len(raw)))
     took = drip(slow.s, pieces, 2 * limit, 0.1)

@@ -11,6 +11,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <cstring>
 #include <list>
 #include <map>
 #include <memory>
@@ -225,9 +226,6 @@ class TlsServer::Stream final : public httplib::Stream
 
 	ssize_t read(char *ptr, size_t size) override
 	{
-		/* a response starts after the last read: "100 Continue" does
-		 * not start its deadline */
-		writeDeadline = Clock::time_point();
 		int len = int(std::min<size_t>(size, 1 << 20));
 		if (c.hasBuffered()) {
 			size_t n = std::min(size_t(len),
@@ -273,6 +271,10 @@ class TlsServer::Stream final : public httplib::Stream
 
 	ssize_t write(const char *ptr, size_t size) override
 	{
+		/* a status line starts a response and its deadline: the one of
+		 * "100 Continue" does not count for the final response */
+		if (size >= 9 && !std::memcmp(ptr, "HTTP/1.1 ", 9))
+			writeDeadline = Clock::time_point();
 		Clock::time_point end = writeEnd();
 		int len = int(std::min<size_t>(size, 1 << 20));
 		for (;;) {
@@ -311,7 +313,7 @@ class TlsServer::Stream final : public httplib::Stream
 	 * the headers and the body */
 
   private:
-	/* the response deadline starts with its first write */
+	/* the response deadline starts with its status line */
 	Clock::time_point writeEnd() const
 	{
 		if (writeDeadline == Clock::time_point())
@@ -465,22 +467,29 @@ class TlsServer::Front final : public httplib::TaskQueue
 	 * held. One that has proved nothing: it waits without a client
 	 * certificate, for the peer, or for a worker to go on with its
 	 * handshake. Of the peer group, or else of the group with the most
-	 * connections, so that a peer with one is the last to lose it; there
+	 * of these, so that a peer with one is the last to lose it; there
 	 * the oldest */
 	std::unique_ptr<Connection> evict(const std::string &group)
 	{
+		std::map<std::string, size_t> candidates;
+		auto mayGo = [&group](const Connection &c, bool queued) {
+			return !c.certificate &&
+				(!queued || c.state == Connection::handshake) &&
+				(group.empty() || c.group == group);
+		};
+		for (Held *held : { &waiting, &ready })
+			for (const auto &c : *held)
+				if (mayGo(*c, held == &ready))
+					candidates[c->group]++;
 		Held *from = nullptr;
 		Held::iterator best;
 		size_t most = 0;
 		for (Held *held : { &waiting, &ready }) {
 			for (auto it = held->begin(); it != held->end(); ++it) {
 				const Connection &c = **it;
-				if (c.certificate ||
-				    (held == &ready &&
-				     c.state != Connection::handshake) ||
-				    (!group.empty() && c.group != group))
+				if (!mayGo(c, held == &ready))
 					continue;
-				size_t n = peers[c.group];
+				size_t n = candidates[c.group];
 				if (from && (n < most || (n == most &&
 					    c.number > (*best)->number)))
 					continue;
@@ -748,7 +757,10 @@ class TlsServer::Front final : public httplib::TaskQueue
 			return;
 		}
 		Stream strm(*c, stopPipe[0], stopping, writeTimeout);
-		strm.begin(c->deadline);
+		/* also after a long wait for this worker the bytes that are
+		 * there are read */
+		strm.begin(std::max(c->deadline,
+				Clock::now() + std::chrono::seconds(1)));
 		const size_t max = server.keep_alive_max_count_;
 		bool last = max && c->served + 1 >= max;
 		bool closed = false;
