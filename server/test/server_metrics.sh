@@ -2,9 +2,10 @@
 # GET /v1/metrics of xca-server (BTD-163), against a database with two
 # bootstrap CAs (ca-a, ca-b):
 #  1. before the start the command line issues certificates of ca-a,
-#     revokes one, renews ca-a and fails one issuance (unknown CA): the
-#     counters of the audit log show every issuance and renewal, 1
-#     revocation and 1 error of the channel cli
+#     revokes two, renews ca-a and fails one issuance (unknown CA): the
+#     counters of the audit log show every issuance and renewal, 2
+#     revocations (not again those the renewed CA takes over) and 1 error
+#     of the channel cli
 #  2. the remaining lifetime of all CA certificates (a renewed CA keeps its
 #     ca_id) and of the certificates, also of two with the same serial;
 #     none for a certificate without expiry; revoked and expired ones count

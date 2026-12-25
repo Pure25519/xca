@@ -128,7 +128,7 @@ hold() {
     "$SQL_EXEC" "$DB" -c "BEGIN $1" -c "SELECT 'locked'" --sleep "$2" > "$WORK/lock.out" 2>&1 &
     LOCK=$!
     for _ in $(seq 1 100); do
-        grep -q locked "$WORK/lock.out" && return 0
+        grep -qx locked "$WORK/lock.out" && return 0
         sleep 0.1
     done
     die "no database lock: $(cat "$WORK/lock.out")"
