@@ -140,25 +140,35 @@ bool DbTransaction::finish(bool commit, const char *file, int line)
 	XSqlQuery q;
 	SQL_PREPARE(q, "SELECT MAX(stamp) +1 from items");
 	q.exec();
-	if (q.first())
+	/* no row: a database without the table items yet */
+	QSqlError stampError;
+	if (q.first()) {
 		DatabaseStamp = q.value(0).toULongLong();
 
-	SQL_PREPARE(q, "UPDATE items SET stamp=? WHERE stamp=0");
-	q.bindValue(0, DatabaseStamp);
-	q.exec();
-
-	SQL_PREPARE(q, "UPDATE items SET stamp=? WHERE id=?");
-	q.bindValue(0, DatabaseStamp);
-	foreach(quint64 id, DbTransaction::items) {
-		q.bindValue(1, id);
+		SQL_PREPARE(q, "UPDATE items SET stamp=? WHERE stamp=0");
+		q.bindValue(0, DatabaseStamp);
 		q.exec();
+		stampError = q.lastError();
+
+		SQL_PREPARE(q, "UPDATE items SET stamp=? WHERE id=?");
+		q.bindValue(0, DatabaseStamp);
+		foreach(quint64 id, DbTransaction::items) {
+			if (stampError.isValid())
+				break;
+			q.bindValue(1, id);
+			q.exec();
+			stampError = q.lastError();
+		}
 	}
 	mutex--;
 	items.clear();
 
-	bool ret = hasTransaction ? db.commit() : true;
+	/* the stamp tells other processes about the change: without it the
+	 * transaction fails like a failed COMMIT (BTD-350) */
+	bool ret = !stampError.isValid() &&
+			(hasTransaction ? db.commit() : true);
 	if (!ret) {
-		failure = db.lastError();
+		failure = stampError.isValid() ? stampError : db.lastError();
 		/* TransCommitThrow() throws it typed */
 		qWarning() << "COMMIT failed:" << failure.databaseText();
 		/* SQLite keeps the transaction open after a failed COMMIT

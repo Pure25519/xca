@@ -46,7 +46,6 @@ class pki_x509 : public pki_x509super
 		QVariant caTemplateSqlId{};
 		X509 *cert{};
 		x509rev revocation{};
-		x509revList fromDataRevList{};
 		void init();
 		void resetX509ReqCount() const;
 
