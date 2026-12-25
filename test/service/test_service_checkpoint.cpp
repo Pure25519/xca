@@ -98,7 +98,8 @@ class test_service_checkpoint : public ServiceTestCase
 	QString writeFile(const QString &name, const QByteArray &data);
 	void changeFile(const QStringList &statements);
 	QStringList lyingIndex(const QString &name, const QString &content,
-			const QString &claimed);
+			const QString &claimed,
+			const QString &table = "audit_log");
 	QStringList seqWithoutKey();
 	QString keyAtCheckpoint(int n, const QString &name);
 #ifdef OPENSSL_PROGRAM
@@ -142,6 +143,9 @@ class test_service_checkpoint : public ServiceTestCase
 	void shortEndOfLog_data();
 	void shortEndOfLog();
 	void seqDoesNotGrow();
+	void rowsBetweenTheParts_data();
+	void rowsBetweenTheParts();
+	void revocationInTheIndex();
 	void readErrorDuringVerify_data();
 	void readErrorDuringVerify();
 	void tailGoneDuringVerify_data();
@@ -1679,11 +1683,12 @@ void test_service_checkpoint::changeFile(const QStringList &statements)
 	openDatabase();
 }
 
-/* An index of audit_log with one content and the text of another */
+/* An index with one content and the text of another */
 QStringList test_service_checkpoint::lyingIndex(const QString &name,
-		const QString &content, const QString &claimed)
+		const QString &content, const QString &claimed,
+		const QString &table)
 {
-	QString create = QString("CREATE INDEX %1 ON audit_log %2");
+	QString create = QString("CREATE INDEX %1 ON " + table + " %2");
 	QString text = create.arg(name, claimed);
 
 	return QStringList { "DROP INDEX IF EXISTS " + name,
@@ -1771,12 +1776,72 @@ void test_service_checkpoint::seqDoesNotGrow()
 		"FROM audit_log, n WHERE seq = 5");
 	QCOMPARE(sqlValue("SELECT COUNT(*) FROM audit_log").toLongLong(),
 		count + 1500);
-	/* 1000 rows from 1 on and 1000 from 6 on, both end with 5 */
-	QCOMPARE(int(AuditLog::entries().size()), 2000);
+	/* 1000 rows from 1 on and 1001 from 5 on, both end with 5 */
+	QCOMPARE(errorCode([&]() { AuditLog::entries(); }),
+		QString("audit_chain_broken"));
+	QCOMPARE(errorCode([&]() { AuditLog::exportRange(0, 5000); }),
+		QString("audit_chain_broken"));
 	AuditVerifyResult r = AuditLog::verify();
 	QCOMPARE(r.reason, QString("sequence"));
 	QCOMPARE(r.firstBrokenSeq, count + 1);
 	QCOMPARE(r.verifiedEntries, count);
+}
+
+void test_service_checkpoint::rowsBetweenTheParts_data()
+{
+	QTest::addColumn<QString>("seq");
+	QTest::newRow("the number again") << "1000";
+	QTest::newRow("a number between two") << "1000.4";
+}
+
+/* Forged rows where two parts of the reading meet: behind the last entry of
+ * the one and before the first of the other (BTD-156) */
+void test_service_checkpoint::rowsBetweenTheParts()
+{
+	QFETCH(QString, seq);
+
+	appendSample(1200);
+	qint64 count = AuditLog::entries().size();
+	changeFile(seqWithoutKey() << QString("WITH RECURSIVE n(i) AS (SELECT 1 "
+		"UNION ALL SELECT i + 1 FROM n WHERE i < 30) INSERT INTO "
+		"audit_log SELECT %1, created, 'os:mallory', channel, action, "
+		"object_type, object_id, params, result, error_code, "
+		"prev_hash, hash FROM audit_log, n WHERE seq = 7").arg(seq));
+	AuditVerifyResult r = AuditLog::verify();
+	QCOMPARE(r.reason, QString("sequence"));
+	QCOMPARE(r.firstBrokenSeq, qint64(1001));
+	QCOMPARE(r.entries, count + 30);
+	/* the export shows them */
+	QCOMPARE(qint64(AuditLog::entries().size()), count + 30);
+	QCOMPARE(AuditLog::exportRange(500, 1000).lines
+			.count("os:mallory"), 30);
+}
+
+/* A deleted revocation that an index with all columns still has: the check
+ * reads the table (BTD-156) */
+void test_service_checkpoint::revocationInTheIndex()
+{
+	const QString columns = "caId, serial, date, invaldate, crlNo, "
+				"reasonBit";
+	appendSample(3);
+	forgeEntry(AuditLog::actionRevocationBaseline, "1", {
+		{ "ca_id", 1 }, { "serial", "0345" },
+		{ "revocation_date", "2026-01-01T00:00:00Z" },
+		{ "reason_bit", 0 } });
+	sql("INSERT INTO revocations (caId, serial, date, reasonBit) "
+		"VALUES (1, '0345', '20260101000000Z', 0)");
+	QVERIFY(AuditLog::verify().ok());
+	changeFile(QStringList {
+		"UPDATE revocations SET serial='0999'" }
+		<< lyingIndex("i_rev", "(" + QString(columns).replace("serial",
+			"CASE serial WHEN '0999' THEN '0345' ELSE serial END")
+			+ ")", "(" + columns + ")", "revocations"));
+	/* what a query answers that is free to use the index */
+	QCOMPARE(sqlValue("SELECT serial FROM revocations INDEXED BY i_rev")
+		.toString(), QString("0345"));
+	AuditVerifyResult r = AuditLog::verify();
+	QVERIFY2(!r.ok(), r.toJson().constData());
+	QCOMPARE(int(r.mismatches.size()), 2);
 }
 
 void test_service_checkpoint::readErrorDuringVerify_data()
