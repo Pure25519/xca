@@ -665,7 +665,6 @@ class OwnRun
 	static const int size = 32;	// SHA-256
 	qint64 start{};
 	QByteArray hashes{};
-	bool signedHead{};
 
 	bool holds(qint64 seq, const QByteArray &hash) const
 	{
@@ -677,20 +676,21 @@ class OwnRun
 	void add(const AuditEntry &e)
 	{
 		if (!hashes.isEmpty() && holds(e.seq - 1, e.prevHash)) {
-			qsizetype kept = (e.seq - start) * size;
-			/* what followed was rolled back, a checkpoint, too */
-			signedHead &= kept == hashes.size();
-			hashes.truncate(kept);
-			if (signedHead) {
-				start = e.seq - 1;
-				hashes = hashes.right(size);
-			}
+			/* what followed was rolled back */
+			hashes.truncate((e.seq - start) * size);
 		} else {
 			start = e.seq;
 			hashes.clear();
 		}
 		hashes += QByteArray::fromHex(e.hash);
-		signedHead = e.action == AuditLog::actionCheckpoint;
+	}
+	/* Before a committed checkpoint the run is not needed any more */
+	void signedBy(const AuditEntry &checkpoint)
+	{
+		if (!holds(checkpoint.seq, checkpoint.hash))
+			return;
+		hashes.remove(0, (checkpoint.seq - start) * size);
+		start = checkpoint.seq;
 	}
 	/* how many up to head, the newest entry of the log */
 	qint64 count(const AuditEntry &head) const
@@ -720,6 +720,8 @@ static void execEntry(XSqlQuery &q, const AuditEntry &e)
 	throwOnError(q);
 	checkStored(e);
 	ownRun.add(e);
+	if (e.action == AuditLog::actionCheckpoint)
+		DbTransaction::afterCommit([e]() { ownRun.signedBy(e); });
 }
 
 static serviceError notStored(const AuditEntry &e, const QString &why)
@@ -754,7 +756,8 @@ static void checkStored(const AuditEntry &e)
 
 /* What removes a stored entry later leaves no gap: the next entry takes its
  * number. A trigger on audit_log itself cannot do that unnoticed, since the
- * entry that fires it follows the removed one. No version of XCA creates
+ * entry that fires it follows the removed one. The same for a trigger that
+ * reaches the rows through another table on the same page. No version of XCA creates
  * such objects. By their text, not their type: SQLite takes a type in any
  * case, and refuses a wrong one. */
 static void checkSchema(const AuditEntry &e)
@@ -765,7 +768,9 @@ static void checkSchema(const AuditEntry &e)
 	SQL_PREPARE(q, "SELECT lower(type), name FROM sqlite_master WHERE "
 		"(sql LIKE 'CREATE%TRIGGER%' AND sql LIKE '%audit_log%' AND "
 			"lower(tbl_name)<>'audit_log') OR "
-		"(sql LIKE 'CREATE%VIEW%' AND lower(name)='audit_log')");
+		"(sql LIKE 'CREATE%VIEW%' AND lower(name)='audit_log') OR "
+		"(lower(name)<>'audit_log' AND rootpage=(SELECT rootpage "
+			"FROM sqlite_master WHERE lower(name)='audit_log'))");
 	q.exec();
 	throwOnError(q);
 	if (q.next())
@@ -833,34 +838,49 @@ static int signedInterval(const QVariantMap &checkpointParams)
 	return n > 0 ? n : AuditLog::defaultCheckpointInterval;
 }
 
-/* The newest checkpoint: its seq, 0 for none, the interval it signed, 0
- * for none, and its params. The database may compare without case: only
- * the exact action is a checkpoint, as for verify() (BTD-351). */
-static qint64 lastCheckpointSeq(int *interval = nullptr,
-				QVariantMap *params = nullptr)
+/* The seq of the newest entry of the action, 0 for none, and its stored
+ * params. The query only proposes it: the database may compare without case,
+ * and an index of a changed file may hold anything. What counts is the row
+ * itself, read by its seq as verify() reads it (BTD-351). */
+static qint64 newestEntry(const QString &action, QString *params)
 {
-	XSqlQuery q;
-	qint64 seq = std::numeric_limits<qint64>::max();
+	XSqlQuery q, row;
+	/* bound: seq is a 32 bit INTEGER in PostgreSQL */
+	qint64 seq = headEntry().seq;
 
-	if (interval)
-		*interval = 0;
-	SQL_PREPARE(q, "SELECT seq, action, params FROM audit_log "
-			"WHERE action=? AND seq<? ORDER BY seq DESC LIMIT 1");
-	while (true) {
-		q.bindValue(0, QString(AuditLog::actionCheckpoint));
+	SQL_PREPARE(q, "SELECT seq FROM audit_log WHERE action=? AND seq<=? "
+			"ORDER BY seq DESC LIMIT 1");
+	SQL_PREPARE(row, "SELECT action, params FROM audit_log WHERE seq=?");
+	for (; seq > 0; seq--) {
+		q.bindValue(0, action);
 		q.bindValue(1, seq);
 		q.exec();
 		throwOnError(q);
 		if (!q.next())
 			return 0;
 		seq = q.value(0).toLongLong();
-		if (q.value(1).toString() == AuditLog::actionCheckpoint)
-			break;
+		row.bindValue(0, seq);
+		row.exec();
+		throwOnError(row);
+		if (row.next() && row.value(0).toString() == action) {
+			*params = row.value(1).toString();
+			return seq;
+		}
 	}
-	QVariantMap p = QJsonDocument::fromJson(
-			q.value(2).toString().toUtf8()).toVariant().toMap();
+	return 0;
+}
+
+/* The newest checkpoint: its seq, 0 for none, the interval it signed, 0
+ * for none, and its params */
+static qint64 lastCheckpointSeq(int *interval = nullptr,
+				QVariantMap *params = nullptr)
+{
+	QString stored;
+	qint64 seq = newestEntry(AuditLog::actionCheckpoint, &stored);
+	QVariantMap p = QJsonDocument::fromJson(stored.toUtf8())
+						.toVariant().toMap();
 	if (interval)
-		*interval = signedInterval(p);
+		*interval = seq ? signedInterval(p) : 0;
 	if (params)
 		*params = p;
 	return seq;
@@ -916,7 +936,8 @@ static QString checkpointRemedy(const QString &code)
 {
 	if (code == "audit_key_unavailable")
 		return QObject::tr("Open the database with its password; "
-			"the next entry is signed then.");
+			"the next entry is signed then, or after more entries "
+			"than the interval allows --audit-adopt.");
 	if (code == "audit_password_rejected")
 		return QObject::tr("Check the password source.");
 	if (code == "audit_checkpoint_missing")
@@ -924,7 +945,8 @@ static QString checkpointRemedy(const QString &code)
 			"sign it with --audit-adopt.");
 	if (code == "audit_key_missing")
 		return QObject::tr("Run --audit-verify and restore the audit "
-			"key from a backup of the database.");
+			"key, or the entries that announced it, from a backup "
+			"of the database.");
 	return QObject::tr("Run --audit-verify.");
 }
 
@@ -974,7 +996,8 @@ static void checkpointIfDue(const ServiceContext &ctx, qint64 seq)
 	 * not tried again on every entry (BTD-144) */
 	int signedN = 0;
 	qint64 head = lastCheckpointSeq(&signedN);
-	if (seq - head < qMin(AuditLog::checkpointInterval(), tailInterval(signedN)) ||
+	if (seq - head < qMin(AuditLog::checkpointInterval(),
+				tailInterval(signedN)) ||
 	    head == failedCheckpointHead)
 		return;
 	bool writing = false;
@@ -1040,7 +1063,7 @@ void AuditBatch::append(const QString &action, const QString &objectType,
 	head = makeEntry(ctx, head, action, objectType, objectId,
 			contextParams(ctx, params).getValues());
 	execEntry(insert, head);
-	if (unsigned_log && head.seq >= AuditLog::checkpointInterval()) {
+	if (unsigned_log && head.seq >= tailInterval(0)) {
 		unsigned_log = false;
 		checkpointIfDue(ctx, head.seq);
 		head = headEntry();
@@ -1183,16 +1206,11 @@ QList<AuditEntry> AuditLog::entries()
 
 QVariantMap AuditLog::lastParams(const QString &action)
 {
-	XSqlQuery q;
+	QString stored;
 	QVariantMap params;
 
-	SQL_PREPARE(q, "SELECT params FROM audit_log WHERE action=? "
-			"ORDER BY seq DESC LIMIT 1");
-	q.bindValue(0, action);
-	q.exec();
-	throwOnError(q);
-	if (q.next())
-		canonicalParams(q.value(0).toString(), &params);
+	if (newestEntry(action, &stored))
+		canonicalParams(stored, &params);
 	return params;
 }
 
@@ -1376,8 +1394,8 @@ static AuditEntry writeCheckpoint(const ServiceContext &ctx, bool rotate,
 	/* the password first: without it the export reads only */
 	Passwd pass = AuditKey::password(ask);
 	int signedN = 0;
-	QVariantMap lastParams;
-	qint64 last = lastCheckpointSeq(&signedN, &lastParams);
+	QVariantMap lastP;
+	qint64 last = lastCheckpointSeq(&signedN, &lastP);
 	checkUnsignedTail(last ? last : 1);
 	QString key = AuditKey::current();
 	if (key.isEmpty() && keyAnnounced())
@@ -1389,9 +1407,9 @@ static AuditEntry writeCheckpoint(const ServiceContext &ctx, bool rotate,
 	QString signer;
 	qint64 announced = lastAnnouncement(&signer);
 	if (last) {
-		signer = lastParams.value("next_key_id").toString();
+		signer = lastP.value("next_key_id").toString();
 		if (signer.isEmpty())
-			signer = lastParams.value("key_id").toString();
+			signer = lastP.value("key_id").toString();
 	}
 	if (!key.isEmpty() && key != signer)
 		throw serviceError("audit_key_missing", QObject::tr(

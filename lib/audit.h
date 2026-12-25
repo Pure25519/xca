@@ -84,7 +84,8 @@
  *
  * The writer reads every entry back before its transaction ends and, on
  * SQLite, refuses a schema that can remove entries later: a trigger on
- * another table that names audit_log, or a view in its place (BTD-351).
+ * another table that names audit_log, a view in its place, or a second
+ * table on its page (BTD-351).
  *
  * Caller contract (service functions of BTD-31..35):
  *  - Every service function receives a ServiceContext and appends exactly
@@ -501,7 +502,7 @@ class AuditLog
 	/* Signs the newest entry; the first call creates the audit key.
 	 * Throws serviceError: audit_key_unavailable (no database password),
 	 * audit_key_missing (a key was announced, but no usable current key
-	 * is left; no new key is created), audit_checkpoint_missing (too long
+	 * is left, or the log does not lead to it; no new key is created), audit_checkpoint_missing (too long
 	 * an unsigned tail, see adoptUnanchored()),
 	 * audit_chain_broken (the entries
 	 * since the last checkpoint do not chain, nothing is signed),

@@ -179,6 +179,11 @@ class test_service_checkpoint : public ServiceTestCase
 	void adoptionNeedsKeyOfChain_data();
 	void adoptionNeedsKeyOfChain();
 	void checkpointInOtherCase();
+	void checkpointOfTheIndex();
+	void ownRunAfterRollback_data();
+	void ownRunAfterRollback();
+	void bulkWithRaisedInterval();
+	void checkpointWithoutInterval();
 	void droppedEntryFails_data();
 	void droppedEntryFails();
 	void droppedCheckpointFails();
@@ -2467,6 +2472,138 @@ void test_service_checkpoint::checkpointInOtherCase()
 	QCOMPARE(AuditLog::verify().reason, QString("checkpoint_missing"));
 }
 
+/* An index of the file that calls an ordinary entry a checkpoint. A query
+ * by the action, also one that reads the action, answers from it. */
+void test_service_checkpoint::checkpointOfTheIndex()
+{
+	Settings["audit_checkpoint_interval"] = 5;
+	appendSample(25);
+	QList<AuditEntry> cps = byAction(AuditLog::actionCheckpoint);
+	sql(QString("DELETE FROM audit_log WHERE action='%1' AND seq > %2")
+		.arg(AuditLog::actionCheckpoint).arg(cps[0].seq));
+	renumber();
+	qint64 fake = AuditLog::entries().last().seq - 1;
+	setParams(fake, QVariantMap { { "key_id", AuditKey::current() },
+					{ "checkpoint_interval", 5 } });
+	recomputeFrom(1);
+	QString name = sqlValue("SELECT name FROM sqlite_master WHERE "
+		"type='index' AND tbl_name='audit_log' AND "
+		"sql LIKE '%(action)%'").toString();
+	QVERIFY(!name.isEmpty());
+	QString ddl = sqlValue(QString("SELECT sql FROM sqlite_master WHERE "
+				"name='%1'").arg(name)).toString();
+	sql("DROP INDEX " + name);
+	sql(QString("CREATE INDEX %1 ON audit_log (CASE seq WHEN %2 THEN '%3' "
+		"ELSE action END)").arg(name).arg(fake)
+		.arg(AuditLog::actionCheckpoint));
+	sql("PRAGMA writable_schema=ON");
+	sql(QString("UPDATE sqlite_master SET sql='%1' WHERE name='%2'")
+		.arg(ddl, name));
+	sql("PRAGMA writable_schema=OFF");
+	reopenDatabase();
+	/* the index does what it was made for */
+	QCOMPARE(sqlValue(QString("SELECT seq FROM audit_log INDEXED BY %1 "
+		"WHERE action='%2' ORDER BY seq DESC LIMIT 1").arg(name,
+		AuditLog::actionCheckpoint)).toLongLong(), fake);
+	appendSample(8);
+	QCOMPARE(byAction(AuditLog::actionCheckpoint).size(), 1);
+	QCOMPARE(AuditLog::verify().reason, QString("checkpoint_missing"));
+}
+
+void test_service_checkpoint::ownRunAfterRollback_data()
+{
+	QTest::addColumn<QString>("what");
+	QTest::newRow("entry") << "entry";
+	QTest::newRow("checkpoint and an entry after it") << "checkpoint";
+	QTest::newRow("batch") << "batch";
+}
+
+/* What a rollback removes does not count as an own entry, and what was
+ * there before it still does */
+void test_service_checkpoint::ownRunAfterRollback()
+{
+	QFETCH(QString, what);
+
+	Settings["audit_checkpoint_interval"] = 2;
+	appendSample(2);
+	KeyContext::session()->password.cleanse();
+	appendSample(6);
+	qint64 head = AuditLog::entries().last().seq;
+	{
+		Transaction;
+		TransThrow();
+		if (what == "checkpoint")
+			KeyContext::session()->password = dbPassword;
+		if (what == "batch") {
+			AuditBatch batch(ctx);
+			for (int i = 0; i < 5; i++)
+				batch.append("key.generate", "key", "1",
+					AuditParams());
+			batch.finish();
+		} else {
+			appendSample(2);
+		}
+		QCOMPARE(byAction(AuditLog::actionCheckpoint).size(),
+			what == "checkpoint" ? 2 : 1);
+	}
+	QCOMPARE(AuditLog::entries().last().seq, head);
+	KeyContext::session()->password = dbPassword;
+	appendSample(1);
+	QList<AuditEntry> cps = byAction(AuditLog::actionCheckpoint);
+	QCOMPARE(cps.size(), 2);
+	/* the new entry, the six and the checkpoint before them */
+	QCOMPARE(cps[1].params.value("own_entries").toInt(), 8);
+	AuditVerifyResult r = AuditLog::verify();
+	QVERIFY2(r.ok() && r.gaps.isEmpty(), r.toJson().constData());
+}
+
+/* A setting above the default is not signed before the first checkpoint:
+ * a batch in a new database must not wait for it */
+void test_service_checkpoint::bulkWithRaisedInterval()
+{
+	Settings["audit_checkpoint_interval"] = 500;
+	{
+		Transaction;
+		TransThrow();
+		AuditBatch batch(ctx);
+		for (int i = 0; i < 300; i++)
+			batch.append("key.generate", "key", "1", AuditParams());
+		batch.finish();
+		TransCommitThrow();
+	}
+	QCOMPARE(byAction(AuditLog::actionCheckpoint).size(), 1);
+	AuditVerifyResult r = AuditLog::verify();
+	QVERIFY2(r.ok() && r.gaps.isEmpty(), r.toJson().constData());
+}
+
+/* A last checkpoint from before BTD-133 signed no interval: a setting
+ * lowered since does not make its log need an adoption */
+void test_service_checkpoint::checkpointWithoutInterval()
+{
+	appendSample(2);
+	AuditLog::checkpoint(ctx);
+	AuditEntry head = AuditLog::entries().last();
+	QVariantMap p;
+	p["checkpoint_seq"] = head.seq;
+	p["checkpoint_hash"] = QString::fromLatin1(head.hash);
+	p["checkpoint_time"] = "2026-10-20T00:00:00Z";
+	p["key_id"] = AuditKey::current();
+	EVP_PKEY *pkey = auditPrivateKey();
+	QVERIFY(pkey);
+	p["signature"] = signature(pkey, p);
+	EVP_PKEY_free(pkey);
+	forgeEntry(AuditLog::actionCheckpoint, p["key_id"].toString(), p);
+	for (int i = 0; i < 50; i++)
+		forgeEntry("key.generate", "1", QVariantMap());
+	Settings["audit_checkpoint_interval"] = 5;
+	AuditVerifyResult r = AuditLog::verify();
+	QVERIFY2(r.ok(), r.toJson().constData());
+	appendSample(1);
+	QCOMPARE(byAction(AuditLog::actionCheckpoint).size(), 3);
+	r = AuditLog::verify();
+	QVERIFY2(r.ok() && r.gaps.isEmpty(), r.toJson().constData());
+}
+
 void test_service_checkpoint::droppedEntryFails_data()
 {
 	QTest::addColumn<QString>("trigger");
@@ -2554,6 +2691,14 @@ void test_service_checkpoint::removingSchemaFails_data()
 		"audit_log WHERE seq=(SELECT MAX(seq) FROM audit_log); END",
 		"PRAGMA writable_schema=ON",
 		"UPDATE sqlite_master SET type='TRIGGER' WHERE name='btd351'",
+		"PRAGMA writable_schema=OFF" };
+	QTest::newRow("table on the same page") << QStringList {
+		"CREATE TABLE btd351 (seq INTEGER PRIMARY KEY)",
+		"CREATE TRIGGER btd351t AFTER INSERT ON items BEGIN DELETE FROM "
+		"btd351 WHERE seq=(SELECT MAX(seq) FROM btd351); END",
+		"PRAGMA writable_schema=ON",
+		"UPDATE sqlite_master SET rootpage=(SELECT rootpage FROM "
+		"sqlite_master WHERE name='audit_log') WHERE name='btd351'",
 		"PRAGMA writable_schema=OFF" };
 	QTest::newRow("view") << QStringList {
 		"ALTER TABLE audit_log RENAME TO a_log",

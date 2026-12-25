@@ -73,17 +73,19 @@ xca --no-gui --database pki.xdb --password file:db.pass --audit-adopt --audit-ve
 
 In a log that has its key, the process that wrote the entries itself, one after the other, is not
 bound by the limit: a bulk writer (`AuditBatch`, e.g. a CRL imported with many revocations), a
-checkpoint that failed with a database error, or a GUI that was unlocked only later. The process
+checkpoint that failed with a database error, or entries written before the password was there. The process
 keeps the hashes of its own entries; since each covers everything before it, one that is still in its
 place proves that nothing before it changed. The checkpoint then carries their number as
 `own_entries`, and what was unsigned before them still has to be within the limit. A single entry of
 another process at the moment a checkpoint is due is covered by this too. More entries of a process
-without the password, e.g. a series of `xca --no-gui` calls beside a server, need `--audit-adopt`.
+without the password, e.g. a series of `xca --no-gui` calls, need `--audit-adopt`.
 
 An `audit.key_create` and the checkpoint after it are written together. One without the other proves
 a deletion, however short the log is. And only the key the chain leads to signs: if the current key
 of `audit_keys` was never announced, or the rotation to it was deleted, every checkpoint and the
 adoption fail with `audit_key_missing`, since a signature of it would make the log invalid for good.
+The way out is a backup of the database that still holds the entries; without one the log stays
+unsigned, and `--audit-verify` keeps failing.
 
 A skipped automatic checkpoint is reported to the user (BTD-148), once per error code and open
 database: the GUI shows it in the status bar (no dialog, the work goes on), `xca --no-gui` prints
@@ -112,7 +114,7 @@ After the insert, and before its transaction can end, the writer reads the entry
 every column. If the row is missing or differs, e.g. because a trigger in the database file drops it
 with `RAISE(IGNORE)`, the operation fails with `audit_entry_not_stored` and is rolled back. On SQLite
 the same error refuses a schema that can remove a stored entry with a later write: a trigger on
-another table that names `audit_log`, or a view called `audit_log`. XCA creates neither. On a
+another table that names `audit_log`, a view called `audit_log`, or a second table on its page. XCA creates neither. On a
 database server only the row is compared; who may create triggers there is a matter of its
 permissions.
 
@@ -264,7 +266,8 @@ before BTD-351 also a bulk writer or, before BTD-133, an interval above 100. Ent
 Remaining limits without a trust anchor: entries after the last checkpoint have the hash chain
 only; cutting off the newest entries including their checkpoints still verifies unless that
 removes a key announcement; deleting the whole log or its checkpoints together with the
-`audit_keys` rows verifies when the rest is at most interval + 1 entries long; an adopted log is
+`audit_keys` rows verifies when the rest is at most interval + 1 entries long (by the unsigned
+setting, so up to 101); an adopted log is
 only as trustworthy as the check before `--audit-adopt`; whoever deletes the newest checkpoint and
 leaves at most interval + 1 unsigned entries gets them signed again; a log rewritten from the first key
 announcement with a new key verifies too.
