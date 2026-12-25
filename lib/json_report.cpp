@@ -68,7 +68,9 @@ QJsonValue JsonReport::oidName(const ASN1_OBJECT *obj)
 	int nid = OBJ_obj2nid(obj);
 	const char *sn = nid == NID_undef ? nullptr : OBJ_nid2sn(nid);
 	QJsonObject o;
-	o["oid"] = OBJ_obj2QString(obj, 1);
+	QString oid = OBJ_obj2QString(obj, 1);
+	/* too long for OpenSSL: the word it prints then (BTD-345) */
+	o["oid"] = oid.isEmpty() ? QString("<INVALID>") : oid;
 	o["name"] = sn ? QJsonValue(QString(sn)) : QJsonValue();
 	return o;
 }
@@ -316,25 +318,6 @@ QJsonObject JsonReport::certificate(const pki_x509 *cert)
 	return o;
 }
 
-/* A value of a request attribute: the text of a string type, any other
- * type as '#' and the hex DER (RFC 4514 2.4) */
-static QString attributeValue(const ASN1_TYPE *t)
-{
-	switch (t->type) {
-	case V_ASN1_UTF8STRING:
-	case V_ASN1_PRINTABLESTRING:
-	case V_ASN1_IA5STRING:
-	case V_ASN1_T61STRING:
-	case V_ASN1_BMPSTRING:
-	case V_ASN1_UNIVERSALSTRING:
-	case V_ASN1_VISIBLESTRING:
-	case V_ASN1_NUMERICSTRING:
-		return asn1ToQString(t->value.asn1_string);
-	}
-	QByteArray der = i2d_bytearray(I2D_VOID(i2d_ASN1_TYPE), t);
-	return QString("#") + QString::fromLatin1(der.toHex()).toUpper();
-}
-
 QJsonObject JsonReport::request(const pki_x509req *req)
 {
 	QJsonObject o = base("urn:bxc-pki:schema:csr:v1", req);
@@ -372,7 +355,7 @@ QJsonObject JsonReport::request(const pki_x509req *req)
 			continue;
 		QStringList values;
 		for (int j = 0; j < X509_ATTRIBUTE_count(att); j++)
-			values << attributeValue(X509_ATTRIBUTE_get0_type(att, j));
+			values << asn1TypeToQString(X509_ATTRIBUTE_get0_type(att, j));
 		QJsonObject a = oidName(obj).toObject();
 		a["value"] = values.join(", ");
 		attributes.append(a);

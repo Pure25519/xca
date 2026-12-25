@@ -8,6 +8,10 @@
 #     one of another collection 404 wrong_object_type; listProfiles/
 #     getProfile, listPolicies/getPolicy, exportIndex flat and by issuer,
 #     listTokens
+#     All of A, B and C also with damaged foreign objects (D4IO-01, BTD-345):
+#     certificates whose basicConstraints does not decode, with a very long
+#     OID or an unreadable public key, a request with such a key, leaves
+#     and a further certificate of ca-a: one GET of the first ended the server
 #  B. no private key material in any answer: every key of every key type
 #     (RSA, EC, Ed25519, Ed448, ML-DSA, SLH-DSA) read with getObject
 #  C. the CA scope of a role limited to ca-a (BTD-311, decisions of
@@ -176,20 +180,69 @@ done
 for d in c-policy a-c a_c; do
     sql "INSERT INTO policies (name, version, document, created, retired) SELECT '$d', 1, replace(document, 'free-policy', '$d'), created, 0 FROM policies WHERE name = 'free-policy'"
 done
+# damaged foreign objects. dmg <name> <OID> <DER value> <openssl x509 arguments>:
+# one imported certificate with this extension value
+o ecparam -genkey -name prime256v1 -noout -out "$P/dmg.key"
+dmg() {
+    name=$1
+    printf '%s=DER:%s\n' "$2" "$3" > "$P/$name.cnf"
+    shift 3
+    o x509 "$@" -days 200 -extfile "$P/$name.cnf" -out "$P/$name.pem"
+    import "$name"
+}
+import() {
+    QT_QPA_PLATFORM=offscreen "$XCA" --no-gui --database="$DB" $PW --import "$P/$1.pem" > "$WORK/import-$1.out" 2>&1 ||
+        die "import of $1 failed: $(cat "$WORK/import-$1.out")"
+}
+bc=2.5.29.19
+dmg dmg-null $bc 05:00 -new -force_pubkey "$P/dmg.key" -key "$P/dmg.key" -subj /CN=dmg-null
+dmg dmg-bool $bc 01:01:ff -new -force_pubkey "$P/dmg.key" -key "$P/dmg.key" -subj /CN=dmg-bool
+dmg dmg-cut $bc 30:05:01 -new -force_pubkey "$P/dmg.key" -key "$P/dmg.key" -subj /CN=dmg-cut
+# two leaves of ca-a and one more certificate of ca-a itself, its name and key.
+# OpenSSL finds no issuer for a certificate with an extension that does not
+# decode, so dmg-leaf belongs to no CA; an unknown OID does not matter there
+mkdir "$P/a-key" "$P/a-crt"
+bxc exp-key export "Scope CA A" --type certificate --format pkcs8 --key-unencrypted --out "$P/a-key"
+bxc exp-crt export "Scope CA A" --type certificate --format pem --out "$P/a-crt"
+A_KEY_FILE=$(ls "$P"/a-key/*)
+A_CRT_FILE=$(ls "$P"/a-crt/*)
+dmg dmg-oid "1.2$(printf '.127%.0s' $(seq 1 500))" 05:00 \
+    -new -force_pubkey "$P/dmg.key" -subj /CN=dmg-oid -CA "$A_CRT_FILE" -CAkey "$A_KEY_FILE"
+dmg dmg-leaf $bc 05:00 -new -force_pubkey "$P/dmg.key" -subj /CN=dmg-leaf -CA "$A_CRT_FILE" -CAkey "$A_KEY_FILE"
+dmg dmg-ca $bc 05:00 -in "$A_CRT_FILE" -clrext -signkey "$A_KEY_FILE" -set_serial 0x345
+# an unknown algorithm in the public key: id-ecPublicKey ...2.1 becomes ...2.9
+unreadable() {
+    o "$1" -in "$P/$2" -outform DER -out "$P/$3.der"
+    LC_ALL=C sed 's/\x2a\x86\x48\xce\x3d\x02\x01/\x2a\x86\x48\xce\x3d\x02\x09/' "$P/$3.der" > "$P/$3.pem"
+    cmp -s "$P/$3.der" "$P/$3.pem" && die "$3: the public key was not changed"
+    import "$3"
+}
+o req -new -key "$P/dmg.key" -subj /CN=dmg-req -out "$P/dmg.csr"
+unreadable x509 dmg-null.pem dmg-key
+unreadable req dmg.csr dmg-req
+DMG_CERTS=$(sql "SELECT id FROM items WHERE del = 0 AND type = 3 AND id > $BOTH_C ORDER BY id" | tr '\n' ' ')
+DMG_REQ=$(sql "SELECT id FROM items WHERE del = 0 AND type = 2 AND id > $BOTH_C")
+[ "$(echo $DMG_CERTS | wc -w)" = 7 ] && [ -n "$DMG_REQ" ] ||
+    die "damaged objects in the database: certificates [$DMG_CERTS], request [$DMG_REQ]"
+ID_AD=$(sql "SELECT item FROM certs WHERE item IN ($(echo $DMG_CERTS | tr ' ' ',')) AND serial = '0345'")
+[ -n "$ID_AD" ] || die "the damaged certificate of ca-a is missing: $(sql "SELECT item, serial, ca, issuer FROM certs")"
 ids_of() { sql "SELECT id FROM items WHERE del = 0 AND type IN ($1) ORDER BY id" | tr '\n' ' '; }
 # the item types (lib/pki_export.h): asym_key 1, x509_req 2, x509 3, revocation 4, smartCard 7
 ALL_KEYS=$(ids_of "1,7")
 ALL_REQS=$(ids_of "2")
 ALL_CERTS=$(ids_of "3")
 ALL_CRLS=$(ids_of "4")
-of_a="(c.item IN ($ID_A, $ID_A2) OR c.issuer IN ($ID_A, $ID_A2))"
+of_a="(c.item IN ($ID_A, $ID_A2, $ID_AD) OR c.issuer IN ($ID_A, $ID_A2, $ID_AD))"
 A_CERTS=$(sql "SELECT c.item FROM certs c JOIN items i ON i.id = c.item WHERE i.del = 0 AND $of_a ORDER BY c.item" | tr '\n' ' ')
 A_KEYS=$(sql "SELECT DISTINCT x.pkey FROM x509super x JOIN certs c ON c.item = x.item WHERE $of_a AND x.pkey > 0 ORDER BY x.pkey" | tr '\n' ' ')
 A_REQS=$(sql "SELECT r.item FROM x509super r JOIN items i ON i.id = r.item WHERE i.type = 2 AND i.del = 0 AND r.key_hash IN (SELECT x.key_hash FROM x509super x JOIN certs c ON c.item = x.item WHERE $of_a) ORDER BY r.item" | tr '\n' ' ')
-A_CRLS=$(sql "SELECT item FROM crls WHERE issuer IN ($ID_A, $ID_A2) ORDER BY item" | tr '\n' ' ')
+A_CRLS=$(sql "SELECT item FROM crls WHERE issuer IN ($ID_A, $ID_A2, $ID_AD) ORDER BY item" | tr '\n' ' ')
 ORPHAN=$(sql "SELECT id FROM items WHERE name = 'orphan' AND type = 2")
 B_LEAF=$(sql "SELECT id FROM items WHERE name = 'b-leaf' AND type = 3")
 [ -n "$ORPHAN" ] && [ -n "$B_LEAF" ] && [ -n "$A_REQS" ] || die "the test objects are missing"
+[ "$(for id in $DMG_CERTS; do echo " $A_CERTS " | grep -o " $id "; done | wc -l)" = 2 ] ||
+    die "not two damaged certificates of ca-a: [$DMG_CERTS] in [$A_CERTS]"
+DMG_LEAF=$(id_of dmg-leaf 3)
 
 # --- configuration ---------------------------------------------------------------
 cc() { printf '{ "subject": "CN=%s", "issuer": "%s" }' "$1" "$CA1"; }
@@ -302,6 +355,11 @@ for id in $ALL_CERTS; do
         { grep -q '"schema": *"urn:bxc-pki:schema:certificate:v1"' "$R/g-$id.body" ||
             fail "certificate $id: not a certificate document"; }
 done
+for id in $DMG_CERTS; do
+    grep -q '"ca": *false' "$R/g-$id.body" || fail "damaged certificate $id: ca is not false"
+done
+get "$R/g-dmg-req" admin "/v1/requests/$DMG_REQ"
+expect "request with an unreadable key" "$R/g-dmg-req" 200
 for id in $ALL_CRLS; do
     get "$R/g-$id" admin "/v1/crls/$id"
     expect "CRL $id" "$R/g-$id" 200
@@ -357,7 +415,7 @@ list scoped keys "$A_KEYS"
 list scoped requests "$A_REQS"
 list scoped certificates "$A_CERTS"
 list scoped crls "$A_CRLS"
-for id in $B_LEAF $ID_B $ORPHAN; do
+for id in $B_LEAF $ID_B $DMG_LEAF $ORPHAN; do
     coll=certificates
     [ "$id" = "$ORPHAN" ] && coll=requests
     get "$R/s-g-$id" scoped "/v1/$coll/$id"
@@ -401,8 +459,9 @@ for n in orphan-nokey; do
     expect "scoped request $n" "$R/s-$n" 404 unknown_reference
 done
 # two keys with one hash: the row the database finds for ca-a is dropped after
-# the comparison of the keys, in a list, in its pages and as an object
-sql "UPDATE x509super SET key_hash = (SELECT key_hash FROM x509super WHERE item = $BOTH_REQ) WHERE item = $ORPHAN"
+# the comparison of the keys, in a list, in its pages and as an object; the
+# same for a request whose key cannot be read
+sql "UPDATE x509super SET key_hash = (SELECT key_hash FROM x509super WHERE item = $BOTH_REQ) WHERE item IN ($ORPHAN, $DMG_REQ)"
 list scoped requests "$A_REQS"
 after=0 joined=""
 for _ in $(seq 1 20); do
@@ -410,12 +469,14 @@ for _ in $(seq 1 20); do
     expect "scoped requests by 1" "$R/s-p" 200 || break
     joined="$joined $(list_ids "$R/s-p.body")"
     after=$(grep -o '"next": *[0-9]*' "$R/s-p.body" | sed 's/.*: *//')
-    [ "$after" != "$ORPHAN" ] || fail "scoped requests by 1: next is a hidden request"
+    [ "$after" != "$ORPHAN" ] && [ "$after" != "$DMG_REQ" ] || fail "scoped requests by 1: next is a hidden request"
     [ -n "$after" ] || break
 done
 same "scoped requests by 1" "$joined" "$A_REQS"
 get "$R/s-hash" scoped "/v1/requests/$ORPHAN"
 expect "scoped request with the hash of another key" "$R/s-hash" 404 unknown_reference
+get "$R/s-dmg-req" scoped "/v1/requests/$DMG_REQ"
+expect "scoped request with an unreadable key" "$R/s-dmg-req" 404 unknown_reference
 ok "C1 CA scope of ca-a, renewed CA and requests without a stored key"
 
 # the issuer of ca-c is outside the scope

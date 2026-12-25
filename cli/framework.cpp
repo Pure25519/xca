@@ -480,9 +480,7 @@ void runInTransaction(CommandContext &ctx,
 		healIssuers(ctx);
 		for (const auto &step : steps)
 			step(ctx);
-		if (!TransCommit())
-			throw serviceError("database_error", QObject::tr(
-				"Failed to commit the database transaction"));
+		TransCommitThrow();
 		/* committed with the objects */
 		capture.discard();
 	} catch (errorEx &err) {

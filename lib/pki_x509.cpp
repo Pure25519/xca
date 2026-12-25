@@ -124,8 +124,6 @@ QSqlError pki_x509::insertSqlData()
 	q.bindValue(2, crlExpire.toPlain());
 	q.bindValue(3, crlDays);
 	q.exec();
-	if (fromDataRevList.size() > 0)
-		fromDataRevList.sqlUpdate(sqlItemId);
 	return q.lastError();
 }
 
@@ -188,7 +186,7 @@ QSqlError pki_x509::deleteSqlData()
 	/* another generation of the issuer keeps the CRLs (BTD-342) */
 	QVariant next;
 	foreach(pki_x509 *g, IssuerState::generations(this)) {
-		if (g != this) {
+		if (g != this && g->isCA()) {
 			next = g->getSqlItemId();
 			break;
 		}
@@ -368,13 +366,20 @@ QString pki_x509::getTaKey()
 	if (owner != this)
 		return owner->getTaKey();
 
-	ReadTransaction;
-	TransThrow();
-
-	SQL_PREPARE(q, "SELECT value FROM takeys WHERE item = ?");
-	q.bindValue(0, sqlItemId);
-	q.exec();
-	if (q.next()) {
+	auto load = [&]() {
+		SQL_PREPARE(q, "SELECT value FROM takeys WHERE item = ?");
+		q.bindValue(0, sqlItemId);
+		return q.exec() && q.next();
+	};
+	bool stored = load();
+	/* only a new key needs the write lock; asked again under it, another
+	 * process may have been quicker (BTD-346) */
+	Transaction;
+	if (!stored) {
+		TransThrow();
+		stored = load();
+	}
+	if (stored) {
 		b = QByteArray::fromBase64(q.value(0).toByteArray());
 		qDebug() << "Loaded TA key" << this << b.size() << QString::fromLatin1(b.toHex()).left(6);
 	} else {
@@ -744,6 +749,17 @@ bool pki_x509::isCA() const
 	return X509_check_ca(cert) == 1;
 }
 
+bool pki_x509::countsAsCA() const
+{
+	if (isCA())
+		return true;
+	if (!(X509_get_extension_flags(cert) & EXFLAG_INVALID))
+		return false;
+	bool ca = false;
+	return caAndPathLen(&ca, nullptr, nullptr) ? ca :
+		X509_get_ext_by_NID(cert, NID_basic_constraints, -1) >= 0;
+}
+
 bool pki_x509::canSign() const
 {
 	pki_key *privkey = getRefKey();
@@ -859,6 +875,10 @@ void pki_x509::fillJWK(QJsonObject &json, const pki_export *xport) const
 	QByteArray der = i2d();
 	pki_key *key = getPubKey();
 
+	if (!key)
+		throw serviceError("format_not_applicable",
+			tr("The public key of '%1' cannot be read, there is no JSON Web Key of it")
+			.arg(getIntName()));
 	key->fillJWK(json, xport);
 	json["kid"] = getIntName();
 	json["x5t"] = BioByteArray(Digest(der, EVP_sha1())).base64UrlEncode();
@@ -1075,6 +1095,9 @@ bool pki_x509::caAndPathLen(bool *ca, a1int *pathlen, bool *hasLen) const
 	if (e.nid() != NID_basic_constraints)
 		return false;
 	BASIC_CONSTRAINTS *bc = (BASIC_CONSTRAINTS *)e.d2i();
+	/* a foreign value that does not decode (BTD-345) */
+	if (!bc)
+		return false;
 	if (hasLen)
 		*hasLen = bc->pathlen ? true : false;
 	if (pathlen && bc->pathlen)
@@ -1387,7 +1410,8 @@ QList<X509_PURPOSE *> pki_x509::purposes() const
 		Q_CHECK_PTR(purp);
 		int r = X509_check_purpose(cert, id, 0);
 		qDebug() << "Purpose" << i << X509_PURPOSE_get0_name(purp) << isCA() << r;
-		if (r)
+		/* -1: an extension does not decode, fit for nothing */
+		if (r > 0)
 			purposes << purp;
 	}
 	return purposes;
@@ -1405,7 +1429,9 @@ int pki_x509::name_constraint_check(pki_x509 *issuer) const
 		return rc;
 
 	NAME_CONSTRAINTS *nc = (NAME_CONSTRAINTS *)e.d2i();
-	Q_CHECK_PTR(nc);
+	/* constraints nobody can read are not fulfilled (BTD-345) */
+	if (!nc)
+		return X509_V_ERR_UNSUPPORTED_CONSTRAINT_SYNTAX;
 	rc = NAME_CONSTRAINTS_check(cert, nc);
 	if (!isCA() && rc == X509_V_OK)
 		rc = NAME_CONSTRAINTS_check_CN(cert, nc);

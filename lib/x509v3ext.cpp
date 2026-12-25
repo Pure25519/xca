@@ -581,6 +581,11 @@ genName2conf(GENERAL_NAME *gen, QString tag, QString *single, QString *sect)
 		return true;
 	case GEN_OTHERNAME: {
 		int type = gen->d.otherName->value->type;
+		/* the types that are not kept as a string: the caller takes
+		 * the DER of the whole extension (BTD-345) */
+		if (type == V_ASN1_BOOLEAN || type == V_ASN1_NULL ||
+		    type == V_ASN1_OBJECT)
+			return false;
 		ASN1_STRING *a;
 		a = gen->d.otherName->value->value.asn1_string;
 		if (asn1TypePrintable(type)) {

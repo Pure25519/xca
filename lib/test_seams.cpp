@@ -24,8 +24,6 @@ bool TestSeams::nestedCommitRollsBack()
 	return nestedRollback > 0 && --nestedRollback == 0;
 }
 
-std::function<void()> TestSeams::duringAuditVerify;
-
 static bool openFailure;
 
 void TestSeams::failNextOpenAfterUnlock()
@@ -53,6 +51,10 @@ bool TestSeams::openFailsAfterModels()
 	lateOpenFailure = false;
 	return fail;
 }
+
+std::function<void()> TestSeams::duringMigration;
+std::function<void()> TestSeams::duringAuditVerify;
+std::function<void()> TestSeams::duringAuditCompute;
 
 static unsigned long ecParamsFailure;
 

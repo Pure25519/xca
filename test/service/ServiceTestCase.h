@@ -11,6 +11,7 @@
 #include <QList>
 #include <QObject>
 #include <QPair>
+#include <QProcess>
 #include <QStringList>
 #include <QTemporaryDir>
 #include <QTest>
@@ -30,6 +31,33 @@ class ServiceViolations
   public:
 	static void add(const QString &msg);
 	static QStringList take();
+};
+
+/* A second process that has the write lock of the database for some
+ * seconds: a writer that waits in COMMIT until the readers are done */
+class OtherWriter
+{
+	QProcess process{};
+
+  public:
+	bool start(const QString &file, int seconds)
+	{
+		process.start(QCoreApplication::applicationDirPath() +
+			"/sql_exec", { file, "-c", "BEGIN IMMEDIATE",
+			"-c", "SELECT 'locked'", "--sleep",
+			QString::number(seconds) });
+		return process.waitForReadyRead(10000) &&
+			process.readAllStandardOutput().contains("locked");
+	}
+	bool running() const
+	{
+		return process.state() == QProcess::Running;
+	}
+	~OtherWriter()
+	{
+		process.kill();
+		process.waitForFinished();
+	}
 };
 
 /* Password and PIN source: answers only the prompts a test expects,

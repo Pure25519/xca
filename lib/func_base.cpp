@@ -137,12 +137,32 @@ const char *OBJ_obj2sn(ASN1_OBJECT *a)
 
 QString OBJ_obj2QString(const ASN1_OBJECT *a, int no_name)
 {
-	char buf[512];
-	int len;
-
-	len = OBJ_obj2txt(buf, sizeof buf, a, no_name);
+	/* the return value is the full length, whatever the buffer holds */
+	int len = OBJ_obj2txt(nullptr, 0, a, no_name);
 	openssl_error();
-	return QString::fromLatin1(buf, len);
+	if (len <= 0)
+		return QString();
+	QByteArray buf(len + 1, 0);
+	OBJ_obj2txt(buf.data(), buf.size(), a, no_name);
+	openssl_error();
+	return QString::fromLatin1(buf.constData());
+}
+
+QString asn1TypeToQString(const ASN1_TYPE *t)
+{
+	switch (t->type) {
+	case V_ASN1_UTF8STRING:
+	case V_ASN1_PRINTABLESTRING:
+	case V_ASN1_IA5STRING:
+	case V_ASN1_T61STRING:
+	case V_ASN1_BMPSTRING:
+	case V_ASN1_UNIVERSALSTRING:
+	case V_ASN1_VISIBLESTRING:
+	case V_ASN1_NUMERICSTRING:
+		return asn1ToQString(t->value.asn1_string);
+	}
+	QByteArray der = i2d_bytearray(I2D_VOID(i2d_ASN1_TYPE), t);
+	return QString("#") + QString::fromLatin1(der.toHex()).toUpper();
 }
 
 namespace encodeFault

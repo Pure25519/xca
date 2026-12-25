@@ -162,6 +162,8 @@ int main(int argc, char *argv[])
 		qDebug() << "wargv" << argc << i << CCHAR(args[i]);
 	try {
 		if (gui && !console_only) {
+			/* xca --no-gui creates none (BTD-346) */
+			database_model::create_remote_tables = true;
 			mainwin = new MainWindow();
 			gui->setMainwin(mainwin);
 			read_cmdline(argc, argv, console_only, &cmdline_items);

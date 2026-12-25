@@ -1617,15 +1617,15 @@ void test_service_checkpoint::logReadInParts()
 void test_service_checkpoint::writeDuringVerify()
 {
 	/* Another process revokes a certificate and rotates the audit key
-	 * between the read of the log and that of the two tables: no
+	 * after the end of the log and the two tables were read and before
+	 * the entries are: the check covers the log up to that end, with no
 	 * unaudited revocation and no missing checkpoint (BTD-156) */
 	appendSample(3);
 	AuditLog::checkpoint(ctx);
-	int before = AuditLog::entries().size();
+	qint64 before = AuditLog::entries().size();
 	int runs = 0;
-	TestSeams::duringAuditVerify = [&]() {
-		if (runs++)
-			return;
+	TestSeams::duringAuditCompute = [&]() {
+		runs++;
 		forgeEntry(AuditLog::actionRevocationBaseline, "1", {
 			{ "ca_id", 1 }, { "serial", "0345" },
 			{ "revocation_date", "2026-01-01T00:00:00Z" },
@@ -1636,15 +1636,19 @@ void test_service_checkpoint::writeDuringVerify()
 	};
 	AuditVerifyResult r;
 	QString code = errorCode([&]() { r = AuditLog::verify(); });
-	TestSeams::duringAuditVerify = nullptr;
+	TestSeams::duringAuditCompute = nullptr;
 	QCOMPARE(code, QString());
-	/* the tables were read again */
-	QCOMPARE(runs, 2);
+	QCOMPARE(runs, 1);
 	QVERIFY2(r.ok(), r.toJson().constData());
 	QCOMPARE(r.unauditedRevocations, qint64(0));
+	QCOMPARE(int(r.auditKeys.size()), 1);
+	QCOMPARE(r.entries, before);
+	/* the next check covers what was written */
+	r = AuditLog::verify();
+	QVERIFY2(r.ok(), r.toJson().constData());
 	QCOMPARE(int(r.auditKeys.size()), 2);
-	QVERIFY(r.entries > before);
 	QCOMPARE(r.entries, qint64(AuditLog::entries().size()));
+	QVERIFY(r.entries > before);
 }
 
 void test_service_checkpoint::exportWithWrongPassword()

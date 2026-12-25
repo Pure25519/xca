@@ -1524,6 +1524,49 @@ AuditVerifyResult AuditLog::verify(const AuditVerifyPins &pins)
 	qint64 expected = 1;
 	CheckpointCheck checkpoints(r);
 
+	/* The end of the log, its keys and the revocations of one moment: a
+	 * revocation between two reads was reported as unaudited (BTD-346).
+	 * SQLite only: PostgreSQL reads each statement afresh (READ
+	 * COMMITTED). The entries up to last never change, so they are read
+	 * afterwards, in parts and without the transaction, which would keep
+	 * other processes from committing (BTD-156). */
+	qint64 last = 0;
+	QStringList keys;
+	/* caId, serial, date, invaldate, crlNo, reasonBit */
+	QList<QList<QVariant> > revocations;
+	{
+		ReadTransaction;
+		TransThrow();
+		XSqlQuery q;
+		SQL_PREPARE(q, "SELECT MAX(seq) FROM audit_log");
+		q.exec();
+		throwOnError(q);
+		if (q.next())
+			last = q.value(0).toLongLong();
+#ifdef BXC_PKI_TEST_SEAMS
+		if (TestSeams::duringAuditVerify)
+			TestSeams::duringAuditVerify();
+#endif
+		SQL_PREPARE(q, "SELECT key_id FROM audit_keys");
+		q.exec();
+		throwOnError(q);
+		while (q.next())
+			keys << q.value(0).toString();
+		SQL_PREPARE(q, "SELECT caId, serial, date, invaldate, crlNo, "
+				"reasonBit FROM revocations");
+		q.exec();
+		throwOnError(q);
+		while (q.next())
+			revocations << QList<QVariant> { q.value(0), q.value(1),
+				q.value(2), q.value(3), q.value(4), q.value(5) };
+		q.finish();
+		TransCommitThrow();
+	}
+#ifdef BXC_PKI_TEST_SEAMS
+	if (TestSeams::duringAuditCompute)
+		TestSeams::duringAuditCompute();
+#endif
+
 	/* What the intact part of the chain says about revocations */
 	QMap<revKey, revocationState> state;
 	auto replay = [&state](const AuditEntry &e) {
@@ -1570,9 +1613,9 @@ AuditVerifyResult AuditLog::verify(const AuditVerifyPins &pins)
 		}
 	};
 
-	qint64 last = 0;
 	auto check = [&](const AuditEntry &e, bool canonical) {
-		last = e.seq;
+		if (e.seq > last)
+			return false;
 		r.entries++;
 		if (!r.reason.isEmpty())
 			return true;
@@ -1602,43 +1645,7 @@ AuditVerifyResult AuditLog::verify(const AuditVerifyPins &pins)
 		replay(e);
 		return true;
 	};
-	/* The keys and the revocations belong to the entries read before
-	 * them: if another process has written meanwhile, its entries are
-	 * checked too and both are read again */
-	QStringList keys;
-	QList<QList<QVariant> > revocations;
 	eachEntry(1, 0, check);
-	for (;;) {
-		XSqlQuery q;
-		keys.clear();
-		revocations.clear();
-#ifdef BXC_PKI_TEST_SEAMS
-		if (TestSeams::duringAuditVerify)
-			TestSeams::duringAuditVerify();
-#endif
-		SQL_PREPARE(q, "SELECT key_id FROM audit_keys");
-		q.exec();
-		throwOnError(q);
-		while (q.next())
-			keys << q.value(0).toString();
-		SQL_PREPARE(q, "SELECT caId, serial, date, invaldate, crlNo, "
-				"reasonBit FROM revocations");
-		q.exec();
-		throwOnError(q);
-		while (q.next()) {
-			QList<QVariant> row;
-			for (int i = 0; i < 6; i++)
-				row << q.value(i);
-			revocations << row;
-		}
-		SQL_PREPARE(q, "SELECT MAX(seq) FROM audit_log");
-		q.exec();
-		throwOnError(q);
-		if (!q.next() || q.value(0).toLongLong() <= last)
-			break;
-		q.finish();
-		eachEntry(last + 1, 0, check);
-	}
 	checkpoints.finish(keys);
 
 	QSet<revKey> seen;
