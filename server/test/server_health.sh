@@ -292,6 +292,9 @@ while time.monotonic() < end:
             c.send(b"x")
         except OSError:
             pass
+    # 24 new ones a round: a probe has a round or so between its connect and
+    # its request, also on a loaded host
+    time.sleep(0.05)
 print(opened)
 EOF
 "$PYTHON" "$WORK/refill.py" "$HPORT" 8 > "$WORK/refill.out" 2>&1 &

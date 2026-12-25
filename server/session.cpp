@@ -254,8 +254,8 @@ QJsonObject statusJob(const QString &actor, const CaScope &scope)
  * DB worker only */
 static bool auditWritten = true;
 
-/* A shorter wait for the lock of another process than the connection has;
- * PostgreSQL waits for no such lock */
+/* A shorter wait for the lock of another process than the connection has. The
+ * pragma is SQLite's; the server opens only SQLite files */
 class ShortBusyTimeout
 {
 	static void set(int ms)
