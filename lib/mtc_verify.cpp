@@ -16,6 +16,7 @@
 
 #include "mtc_verify.h"
 
+#include <QSet>
 #include <openssl/asn1.h>
 #include <openssl/bio.h>
 #include <openssl/err.h>
@@ -131,7 +132,14 @@ bool parseExtensions(const QByteArray &tlv, QList<CertExtension> &list,
 		why = "extensions";
 		return false;
 	}
+	if (all.isEmpty()) {
+		/* Extensions is SIZE (1..MAX) */
+		why = "an empty extension list";
+		return false;
+	}
 	Reader r(all);
+	/* a set: the number of extensions is the input's choice */
+	QSet<QByteArray> seen;
 	while (!r.atEnd()) {
 		CertExtension e;
 		if (!r.element(tagSequence, extension)) {
@@ -156,12 +164,11 @@ bool parseExtensions(const QByteArray &tlv, QList<CertExtension> &list,
 			why = "extension value";
 			return false;
 		}
-		for (const CertExtension &seen : list) {
-			if (seen.oid == e.oid) {
-				why = "an extension appears twice";
-				return false;
-			}
+		if (seen.contains(e.oid)) {
+			why = "an extension appears twice";
+			return false;
 		}
+		seen.insert(e.oid);
 		list << e;
 	}
 	return true;
@@ -249,6 +256,23 @@ bool parseCertificate(const QByteArray &in, Certificate &c, Reason &reason,
 		return false;
 	}
 	c.rest = c.issuerUniqueId + subjectUniqueId + extensions;
+	/* RFC 5280 4.1.2: v1 is the DEFAULT and left out, then v2 and
+	 * v3; unique IDs from v2 on, extensions in v3 */
+	const bool v3 = c.version == QByteArray::fromHex("a003020102");
+	if (!c.version.isEmpty() && !v3 &&
+	    c.version != QByteArray::fromHex("a003020101")) {
+		why = "version";
+		return false;
+	}
+	if (c.version.isEmpty() &&
+	    (!c.issuerUniqueId.isEmpty() || !subjectUniqueId.isEmpty())) {
+		why = "unique identifier in version 1";
+		return false;
+	}
+	if (!extensions.isEmpty() && !v3) {
+		why = "extensions outside version 3";
+		return false;
+	}
 	if (!extensions.isEmpty() &&
 	    !parseExtensions(extensions, c.extensions, why))
 		return false;
@@ -287,40 +311,55 @@ QString dottedOid(const QByteArray &contents)
 }
 
 /* -1, 0 or 1 as "time" (a DER Time element) is before, at or after t;
- * -2 if it cannot be read */
+ * -2 if "time" cannot be read */
 int compareTime(const QByteArray &time, int64_t t)
 {
 	const unsigned char *p =
 		reinterpret_cast<const unsigned char *>(time.constData());
 	int ret = -2;
+	struct tm tm;
 
 	ERR_set_mark();
 	ASN1_TIME *a = d2i_ASN1_TIME(nullptr, &p, time.size());
-	if (a)
+	if (a && ASN1_TIME_to_tm(a, &tm) == 1) {
 		ret = ASN1_TIME_cmp_time_t(a, static_cast<time_t>(t));
+		/* the time is good, t is outside the years an ASN.1
+		 * time has: before all of them or after all of them */
+		if (ret == -2)
+			ret = t < 0 ? 1 : -1;
+	}
 	ASN1_TIME_free(a);
 	ERR_pop_to_mark();
 	return ret;
+}
+
+/* The two times of a Validity; false if they cannot be read */
+bool validityTimes(const QByteArray &validity, QByteArray &notBefore,
+			QByteArray &notAfter)
+{
+	QByteArray body, contents;
+
+	if (!validityOk(validity) || !single(validity, tagSequence, body))
+		return false;
+	Reader r(body);
+	return r.element(r.peek(), contents, &notBefore) &&
+		r.element(r.peek(), contents, &notAfter) &&
+		compareTime(notBefore, 0) != -2 &&
+		compareTime(notAfter, 0) != -2;
 }
 
 /* True if "validity" covers "time", both bounds included */
 bool checkValidity(const QByteArray &validity, int64_t time, const char *who,
 			Reason &reason, QString &detail)
 {
-	QByteArray body, contents, notBefore, notAfter;
+	QByteArray notBefore, notAfter;
 
 	detail = who;
 	reason = Reason::notDer;
-	if (!validityOk(validity) || !single(validity, tagSequence, body))
-		return false;
-	Reader r(body);
-	if (!r.element(r.peek(), contents, &notBefore) ||
-	    !r.element(r.peek(), contents, &notAfter))
+	if (!validityTimes(validity, notBefore, notAfter))
 		return false;
 	int before = compareTime(notBefore, time);
 	int after = compareTime(notAfter, time);
-	if (before == -2 || after == -2)
-		return false;
 	if (before > 0) {
 		reason = Reason::notYetValid;
 		return false;
@@ -441,6 +480,10 @@ bool loadCa(const QByteArray &der, CaConfig &ca, QString *error)
 	ERR_pop_to_mark();
 	if (!hasKey)
 		return refuse(error, "the public key cannot be read");
+
+	QByteArray notBefore, notAfter;
+	if (!validityTimes(c.validity, notBefore, notAfter))
+		return refuse(error, "the validity cannot be read");
 
 	QByteArray lowestLog;
 	if (!logId(out.caId, out.params.minSerial >> 48, lowestLog))

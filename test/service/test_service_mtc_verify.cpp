@@ -1030,8 +1030,6 @@ class test_service_mtc_verify : public QObject
 		const QByteArray signedProof = control.proof();
 		const QList<QPair<QString, std::function<void(EeSpec &)> > >
 				changes {
-		{ "version", [](EeSpec &e) {
-			e.version = element(0xa0, derInteger(1)); } },
 		{ "validity", [](EeSpec &e) {
 			e.validity = period(utc("260101000001Z"),
 					utc("261231235959Z")); } },
@@ -1060,6 +1058,21 @@ class test_service_mtc_verify : public QObject
 			if (c.first != "publicKey" && c.first != "spkiAlgorithm")
 				QCOMPARE(r.leafHash, e.entryHash());
 		}
+		/* version 2 is only possible without extensions */
+		EeSpec bare = control;
+		bare.exts.clear();
+		const QByteArray bareProof = bare.proof();
+		EeSpec v2 = bare;
+		v2.version = element(0xa0, derInteger(1));
+		QCOMPARE(outcome(verifyCertificate(ca, seq(bare.tbs() +
+				bare.outer + bits(bareProof)), now)),
+				QString("valid"));
+		VerifyResult old = verifyCertificate(ca,
+				seq(v2.tbs() + v2.outer + bits(bareProof)),
+				now);
+		QCOMPARE(outcome(old), invalid);
+		QCOMPARE(old.leafHash, v2.entryHash());
+
 		/* the issuer is compared before the hash; an entry
 		 * extension is part of the proof */
 		EeSpec e = control;

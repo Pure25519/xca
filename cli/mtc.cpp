@@ -96,6 +96,13 @@ static void cmdMtcVerify(CommandContext &ctx)
 
 	const QDateTime at = o.has("at") ?
 		QDateTime(parseTimestamp(o.value("at"), "at")) : nowSeconds();
+	/* parseTimestamp() sees the written year; an offset can move
+	 * the instant out of what "time" of the result can say */
+	const int year = at.toUTC().date().year();
+	if (year < 1 || year > 9999)
+		throw usageError("invalid_value", QObject::tr(
+			"--at '%1' is outside the years 1 to 9999 (UTC)")
+			.arg(o.value("at"))).with("field", "at");
 
 	QJsonArray results;
 	QString text;
