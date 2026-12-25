@@ -479,6 +479,8 @@ grep -q '"ok":true' "$R/verify.body" || fail "audit verify: not ok: $(cat "$R/ve
 ok "D1 /audit/verify is the report of --audit-verify"
 
 checkpoints() { sql "SELECT COUNT(*) FROM audit_log WHERE action = 'audit.checkpoint'"; }
+# (the server signs one by itself every 100 entries; the requests before this
+# one are the same in every run and do not end there)
 cp_before=$(checkpoints)
 get "$R/export" auditor /v1/audit
 expect "audit export" "$R/export" 200
@@ -606,18 +608,22 @@ expect "after the database is free" "$R/after" 200
 [ "$(exports)" = "$before" ] || fail "an export was done although its client had got 503"
 grep -q 'audit_entry_delayed' "$WORK/srv/busy.err" || fail "no audit_entry_delayed: $(cat "$WORK/srv/busy.err")"
 grep -q 'audit_entry_lost' "$WORK/srv/busy.err" && fail "an entry that came late was reported as lost"
-# the places of the queued entries are free again; at the stop the queued ones
-# are written although the database is held once more
+# the places of the queued entries are free again
 nocert() { timeout 20 "$OPENSSL" s_client -connect "127.0.0.1:$PORT" -CAfile "$P/ca.pem" < /dev/null > /dev/null 2>&1; }
 before=$(refused)
 nocert
 for _ in $(seq 1 60); do [ "$(refused)" -gt "$before" ] && break; sleep 0.5; done
-"$SQL_EXEC" "$DB" -c "BEGIN IMMEDIATE" --sleep 3 -c "COMMIT" > "$WORK/hold.out" 2>&1 &
+stop busy
+# a stop waits for the queued entries: the database is held once more, and the
+# new server has no summary whose entry would wait instead
+start stopped
+"$SQL_EXEC" "$DB" -c "BEGIN IMMEDIATE" --sleep 4 -c "COMMIT" > "$WORK/hold.out" 2>&1 &
 hold=$!
 sleep 0.5
 nocert
 nocert
-stop busy
+sleep 1
+stop stopped
 wait "$hold"
 [ "$(refused)" = $((before + 3)) ] || fail "refusals after the busy time and at the stop: $(($(refused) - before)) entries, expected 3"
 marks=$((marks + 3))

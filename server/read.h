@@ -17,9 +17,9 @@
  * An object outside the scope is unknown_reference (404), so its existence
  * does not leak; a document that names one (issuer_item, the issuer of a
  * hierarchy node) has null there, and its counters (certificate_count,
- * use_count) count the visible objects only. Tokens and the audit log belong to no CA and are not
- * filtered: routes.cpp refuses them for a restricted identity
- * (ca_scope_unfiltered).
+ * use_count) count the visible objects only. Tokens and the audit log
+ * belong to no CA and are not filtered: routes.cpp refuses them for a
+ * restricted identity (ca_scope_unfiltered).
  *
  * Lists are ordered by item id and paged by keyset: limit (1-1000) items
  * after the item id after; next is the item id to continue after, or null

@@ -30,8 +30,8 @@
  *                  refused one is answered without it, the role check comes
  *                  after it), and for the peer to take the response. After
  *                  each request the connection goes behind those that wait.
- *                  A refused handshake also waits for the DB worker, which
- *                  writes its auth.denied entry
+ *                  A refused handshake does not wait for the DB worker,
+ *                  which writes its auth.denied entry
  *
  * Deadlines, each over all the bytes, however they are spread:
  *   TLS handshake                     limits.read_timeout_s

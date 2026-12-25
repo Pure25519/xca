@@ -252,14 +252,18 @@ class AuthAudit
 	QList<DeniedLimit::Summary> due{};
 
 	/* wait false: only queues the entry (done), unless the queue is
-	 * full; beyondMax: DbWorker::submit(). A lost or late entry is
-	 * reported on stderr. */
+	 * full. summary: its refusals are recorded nowhere else, so it goes
+	 * into a full queue, too, and takes no place of queuedMax. A lost or
+	 * late entry is reported on stderr. */
 	JobResult write(const QString &actor, const QString &action,
 		const QString &objectType, const QString &objectId,
 		const QVariantMap &params, const QString &result,
 		const QString &errorCode, bool wait = true,
-		bool beyondMax = false);
-	void summaries(const QList<DeniedLimit::Summary> &ended);
+		bool summary = false);
+	/* wait: one after the other; when one takes longer than the job
+	 * timeout, the rest is left to the next tick() */
+	void summaries(const QList<DeniedLimit::Summary> &ended,
+		bool wait = true);
 
   public:
 	AuthAudit(DbWorker &w, const Config &config)

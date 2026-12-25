@@ -74,8 +74,8 @@ class DbWorker: public QThread
 	/* Queues job without waiting: done (queued), queueFull or stopping.
 	 * finish gets the result of a queued job, also stopping if the
 	 * server stops before; it runs on the worker, or on the thread that
-	 * calls shutdown(). beyondMax: also into a full queue, only for a
-	 * caller that waits for one such job before the next. */
+	 * calls shutdown(). beyondMax: also into a full queue, only for
+	 * jobs whose number something else bounds. */
 	enum JobResult::state submit(Job job, Finish finish,
 			bool beyondMax = false);
 	/* Queues job and waits at most timeoutS seconds (0: no limit) for
