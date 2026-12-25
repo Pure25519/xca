@@ -72,9 +72,11 @@ sign noeku noeku ca -days 2
 # every test client has a role: a refusal can only come from TLS
 # the base config of the server tests with this test's members (BTD-320)
 . "$SERVER_TEST_DIR/config/lib.sh"
+# the CRL of the client CA, required by tls/client_crl (BTD-313)
+xs_crl "$P" ca "$P/ca-crl.pem" || die "the CRL of the test CA failed"
 xs_config listen/port "$PORT" database/path "$(xs_str "$DB")" \
     tls/cert "$(xs_str "$P/server.pem")" tls/key "$(xs_str "$P/server.key")" \
-    tls/client_ca "$(xs_str "$P/ca.pem")" \
+    tls/client_ca "$(xs_str "$P/ca.pem")" tls/client_crl "$(xs_str "$P/ca-crl.pem")" \
     auth/denied_per_minute 1000 \
     roles "[ $(xs_role reader '"client_certs": [ { "subject": "CN=client", "issuer": "CN=xca-server TLS test CA" }, { "subject": "CN=expired", "issuer": "CN=xca-server TLS test CA" }, { "subject": "CN=serveronly", "issuer": "CN=xca-server TLS test CA" }, { "subject": "CN=noeku", "issuer": "CN=xca-server TLS test CA" } ]') ]" \
     > "$WORK/xca-server.json" || die "xs_config failed"
