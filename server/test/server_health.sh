@@ -382,14 +382,25 @@ until_code "worker free after ten /ready" /ready 200 15
 unset BXC_PKI_TEST_SEAMS
 ok "10. /ready at the same time share one answer"
 
-# one connection of the auditor, whose login is done before the locks. A
-# connection closed early is a failed check, not the end of the shell
+# connect: a connection of the auditor, whose login is done before the lock;
+# an idle one is closed after 5 s. A connection closed early is a failed
+# check, not the end of the shell
 trap '' PIPE
 mkfifo "$WORK/pipe"
-timeout 120 "$OPENSSL" s_client -quiet -connect "127.0.0.1:$PORT" -CAfile "$P/ca.pem" \
-    -cert "$P/auditor.pem" -key "$P/auditor.key" < "$WORK/pipe" > "$WORK/open" 2> /dev/null &
-open=$!
-exec 4> "$WORK/pipe"
+connect() {
+    : > "$WORK/open"
+    timeout 60 "$OPENSSL" s_client -quiet -connect "127.0.0.1:$PORT" -CAfile "$P/ca.pem" \
+        -cert "$P/auditor.pem" -key "$P/auditor.key" < "$WORK/pipe" > "$WORK/open" 2> /dev/null &
+    open=$!
+    exec 4> "$WORK/pipe"
+    say /v1/status
+    answers 1
+}
+disconnect() {
+    exec 4>&-
+    kill "$open" 2> /dev/null
+    wait "$open" 2> /dev/null
+}
 say() { printf 'GET %s HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n' "$1" >&4; }
 # answers <n>: waits up to 15 s until the connection has n answers
 answers() {
@@ -399,10 +410,9 @@ answers() {
     done
     fail "no answer $1 on the open connection: $(tail -c 300 "$WORK/open")"
 }
-say /v1/status
-answers 1
 
 # 11. another process writes: the read after the probe is answered in time
+connect
 hold IMMEDIATE 8
 get "$WORK/r11" GET /ready
 [ "$(code "$WORK/r11")" = 503 ] || fail "/ready while another process writes: $(code "$WORK/r11")"
@@ -411,12 +421,14 @@ answers 2
 kill -0 "$LOCK" 2> /dev/null || fail "the lock was gone before the answer"
 [ "$(grep -a '^HTTP/1.1 ' "$WORK/open" | tail -1 | cut -d' ' -f2)" = 200 ] ||
     fail "a read after /ready while another process writes: $(grep -a '^HTTP/1.1 ' "$WORK/open" | tail -1)"
+disconnect
 wait "$LOCK"
 until_code "write lock released" /ready 200 15
 ok "11. /ready gives the worker back after a second"
 
 # 12. another process reads: the export writes its entry, but the COMMIT of the
 # transaction around it fails after 10 s
+connect
 : > "$WORK/lock.out"
 "$SQL_EXEC" "$DB" -c BEGIN -c "SELECT COUNT(*) FROM audit_log" -c "SELECT 'locked'" --sleep 20 \
     > "$WORK/lock.out" 2>&1 &
@@ -432,9 +444,7 @@ kill -0 "$LOCK" 2> /dev/null || fail "the lock was gone before /ready"
 [ "$(code "$WORK/r12")" = 503 ] || fail "/ready after the lost entry of an export: $(code "$WORK/r12")"
 wait "$LOCK"
 until_code "entry can be committed" /ready 200 15
-exec 4>&-
-kill "$open" 2> /dev/null
-wait "$open" 2> /dev/null
+disconnect
 ok "12. an entry lost with its transaction: not ready"
 
 # 13. a stop while another process has the lock: server.stop waits for it
