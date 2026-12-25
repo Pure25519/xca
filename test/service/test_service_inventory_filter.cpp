@@ -49,6 +49,7 @@ class test_service_inventory_filter : public ServiceTestCase
 	}
 	pki_x509 *cert(const QString &cn, pki_x509 *ca, const QString &job,
 			int fromDays, int toDays, const QString &san = QString());
+	pki_x509 *renew(pki_x509 *old);
 	static qint64 id(pki_base *p)
 	{
 		return p->getSqlItemId().toLongLong();
@@ -79,6 +80,8 @@ class test_service_inventory_filter : public ServiceTestCase
 	void crlFilters();
 	void hashCollisionGivesOnlyTheExactMatch();
 	void subjectAndSanAreNormalized();
+	void caMeansEveryGeneration();
+	void revokedUnderAnotherGeneration();
 };
 
 pki_x509 *test_service_inventory_filter::cert(const QString &cn, pki_x509 *ca,
@@ -109,6 +112,22 @@ pki_x509 *test_service_inventory_filter::cert(const QString &cn, pki_x509 *ca,
 		return certs()->newCert(ctx, spec);
 	} catch (errorEx &err) {
 		qWarning() << "newCert" << cn << "failed:" << err.getString();
+		return nullptr;
+	}
+}
+
+/* the next generation: the same name and key, a new item */
+pki_x509 *test_service_inventory_filter::renew(pki_x509 *old)
+{
+	try {
+		RenewalSpec r;
+		r.predecessor = old;
+		r.notBefore = a1time(QDateTime::currentDateTimeUtc());
+		r.validity = IsoDuration::parse("P20Y");
+		r.hashAlgo = digest(NID_sha256);
+		return certs()->renew(ctx, { r }).value(0);
+	} catch (errorEx &err) {
+		qWarning() << "renew failed:" << err.getString();
 		return nullptr;
 	}
 }
@@ -399,6 +418,60 @@ void test_service_inventory_filter::subjectAndSanAreNormalized()
 	QCOMPARE(InventoryFilter::fromJson("certificates", json(
 		"{\"san\": \"urn:bxc:Case\"}")).toJson()["san"].toString(),
 		QString("urn:bxc:Case"));
+}
+
+/* ca is the issuer, subject name and key (BTD-342): the id of any
+ * generation lists what every generation issued. A CA of the same name
+ * with another key is another issuer. */
+void test_service_inventory_filter::caMeansEveryGeneration()
+{
+	pki_x509 *renewed = renew(caA);
+	QVERIFY(renewed);
+	pki_x509 *leaf = cert("new.a.example", renewed, "EC:prime256v1", 0, 90);
+	pki_x509 *other = cert("Filter CA A", nullptr, "EC:prime256v1", -30, 3650);
+	QVERIFY(leaf && other);
+	pki_x509 *otherLeaf = cert("other.a.example", other, "EC:prime256v1",
+			-1, 90);
+	QVERIFY(otherLeaf);
+	pki_crl *oldCrl = Database.model<db_crl>()->newCrl(ctx, crljob(caA));
+	pki_crl *newCrl = Database.model<db_crl>()->newCrl(ctx, crljob(renewed));
+	pki_crl *otherCrl = Database.model<db_crl>()->newCrl(ctx, crljob(other));
+	QVERIFY(oldCrl && newCrl && otherCrl);
+
+	for (pki_x509 *ca : { caA, renewed }) {
+		QByteArray f = QString("{\"ca\": %1}").arg(id(ca)).toUtf8();
+		QCOMPARE(ids("certificates", f.constData()), ids({ caA, renewed,
+			valid, expired, revoked, future, leaf }));
+		QCOMPARE(ids("crls", f.constData()), ids({ oldCrl, newCrl }));
+	}
+	QByteArray f = QString("{\"ca\": %1}").arg(id(other)).toUtf8();
+	QCOMPARE(ids("certificates", f.constData()), ids({ other, otherLeaf }));
+	QCOMPARE(ids("crls", f.constData()), ids({ otherCrl }));
+
+	/* a certificate that is no CA issued nothing */
+	QByteArray none = QString("{\"ca\": %1}").arg(id(valid)).toUtf8();
+	QCOMPARE(ids("certificates", none.constData()), QList<qint64>());
+}
+
+/* A reader does not complete the generations, it only warns: until the
+ * next opening that writes, a revocation may stand under another
+ * generation than the one the certificate hangs on. It is revoked. */
+void test_service_inventory_filter::revokedUnderAnotherGeneration()
+{
+	pki_x509 *renewed = renew(caA);
+	QVERIFY(renewed);
+	QSqlQuery q(QSqlDatabase::database());
+	QVERIFY(q.exec(QString("SELECT issuer FROM certs WHERE item=%1")
+		.arg(id(revoked))) && q.next());
+	QVERIFY(q.exec(QString("DELETE FROM revocations WHERE caId=%1")
+		.arg(q.value(0).toLongLong())));
+	QVERIFY(q.exec("SELECT COUNT(*) FROM revocations") && q.next());
+	QCOMPARE(q.value(0).toInt(), 1);
+
+	QCOMPARE(ids("certificates", "{\"status\": [\"revoked\"]}"),
+		 ids({ revoked }));
+	QCOMPARE(ids("certificates", "{\"status\": [\"valid\"]}"),
+		 ids({ caA, renewed, caB, valid, rsaLeaf, edLeaf }));
 }
 
 XCA_SERVICE_TEST_MAIN(test_service_inventory_filter)
