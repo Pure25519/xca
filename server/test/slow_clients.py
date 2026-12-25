@@ -117,7 +117,16 @@ class Tls:
                 d = self.o.read()
                 if d:
                     self.s.sendall(d)
-                self.i.write(self.s.recv(65536))
+                self.receive()
+
+    def receive(self):
+        """Feeds what the server sent; its close ends a handshake with an
+        error, not a wait for more that never comes."""
+        data = self.s.recv(65536)
+        if data:
+            self.i.write(data)
+        else:
+            self.i.write_eof()
 
     def record(self, data):
         self.t.write(data)
@@ -371,7 +380,7 @@ try:
         pass
     paused.s.sendall(paused.o.read())
     while True:
-        paused.i.write(paused.s.recv(65536))
+        paused.receive()
         try:
             paused.t.do_handshake()
             break
