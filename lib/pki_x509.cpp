@@ -1075,6 +1075,9 @@ bool pki_x509::caAndPathLen(bool *ca, a1int *pathlen, bool *hasLen) const
 	if (e.nid() != NID_basic_constraints)
 		return false;
 	BASIC_CONSTRAINTS *bc = (BASIC_CONSTRAINTS *)e.d2i();
+	/* a foreign value that does not decode (BTD-345) */
+	if (!bc)
+		return false;
 	if (hasLen)
 		*hasLen = bc->pathlen ? true : false;
 	if (pathlen && bc->pathlen)
@@ -1405,7 +1408,9 @@ int pki_x509::name_constraint_check(pki_x509 *issuer) const
 		return rc;
 
 	NAME_CONSTRAINTS *nc = (NAME_CONSTRAINTS *)e.d2i();
-	Q_CHECK_PTR(nc);
+	/* constraints nobody can read are not fulfilled (BTD-345) */
+	if (!nc)
+		return X509_V_ERR_UNSUPPORTED_CONSTRAINT_SYNTAX;
 	rc = NAME_CONSTRAINTS_check(cert, nc);
 	if (!isCA() && rc == X509_V_OK)
 		rc = NAME_CONSTRAINTS_check_CN(cert, nc);

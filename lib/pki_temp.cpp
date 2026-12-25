@@ -184,10 +184,13 @@ static int bitsToInt(extList &el, int nid, bool *crit)
 	int ret = 0, i = el.idxByNid(nid);
 
 	if (i != -1) {
-		if (crit)
-			*crit = el[i].getCritical();
 		ASN1_BIT_STRING *bits;
 		bits = (ASN1_BIT_STRING *)el[i].d2i();
+		/* stays in el, so it is taken over as DER (BTD-345) */
+		if (!bits)
+			return 0;
+		if (crit)
+			*crit = el[i].getCritical();
 
 		for (int j=0; j<9; j++) {
 			if (ASN1_BIT_STRING_get_bit(bits, j))
@@ -272,7 +275,7 @@ extList pki_temp::fromCert(pki_x509super *cert_or_req)
 	settings["nsCertType"] = QString::number(
 				(nsCT & 0xf) | ((nsCT & 0xf0) >> 1));
 
-	bool kuCritical;
+	bool kuCritical = false;
 	settings["keyUse"] = QString::number(
 				bitsToInt(el, NID_key_usage, &kuCritical));
 

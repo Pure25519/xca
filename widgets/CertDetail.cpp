@@ -273,7 +273,7 @@ void CertDetail::setReq(pki_x509req *req)
 			int count = X509_ATTRIBUTE_count(att);
 			for (int j=0; j<count; j++) {
 				const ASN1_TYPE *at = X509_ATTRIBUTE_get0_type(att, j);
-				label = labelFromAsn1String(at->value.asn1_string);
+				label = labelFromAsn1Type(at);
 				label->setObjectName(j ? QString("attr_%1_%2")
 						.arg(id).arg(j +1) : "attr_" + id);
 				attrLayout->addWidget(label, ii, j +1);
@@ -289,12 +289,12 @@ void CertDetail::setReq(pki_x509req *req)
 	}
 }
 
-QLabel *CertDetail::labelFromAsn1String(ASN1_STRING *s)
+QLabel *CertDetail::labelFromAsn1Type(const ASN1_TYPE *t)
 {
 	QLabel *label;
 	label = new CopyLabel(this);
-	label->setText(asn1ToQString(s));
-	label->setToolTip(QString(ASN1_tag2str(ASN1_STRING_type(s))));
+	label->setText(asn1TypeToQString(t));
+	label->setToolTip(QString(ASN1_tag2str(t->type)));
 	return label;
 }
 

@@ -510,8 +510,8 @@ void test_service_damaged_extensions::keyUsageStaysInTemplate()
 void test_service_damaged_extensions::longOid_data()
 {
 	QTest::addColumn<int>("arcs");
-	/* 511 characters fit into the former buffer; OpenSSL encodes an OID
-	 * of up to 585 arcs, d2i takes any length */
+	/* 511 characters fit into the former buffer; OpenSSL writes an OID
+	 * of up to 586 bytes, d2i takes any length */
 	for (int arcs : { 1, 126, 127, 128, 130, 500, 585, 586, 2000 })
 		QTest::addRow("%d arcs", arcs) << arcs;
 }
@@ -533,7 +533,9 @@ void test_service_damaged_extensions::longOid()
 	ASN1_OBJECT *o = d2i_ASN1_OBJECT(nullptr, &p, der.size());
 	QVERIFY(o);
 	QString want = "1.2" + QString(".127").repeated(arcs);
-	QCOMPARE(OBJ_obj2QString(o, 1), want);
+	QCOMPARE(OBJ_obj2QString(o, 1), arcs > 585 ? QString() : want);
+	if (arcs > 585)
+		want = "<INVALID>";
 
 	ASN1_OCTET_STRING *s = ASN1_OCTET_STRING_new();
 	ASN1_OCTET_STRING_set(s, (const unsigned char *)"\5\0", 2);
