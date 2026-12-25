@@ -50,7 +50,16 @@ class pki_evp: public pki_key
 		static QString md5passwd(QByteArray pass);
 		static QString sha512passwd(QByteArray pass, QString salt);
 		static QString sha512passwT(QByteArray pass, QString salt);
-		static bool validateDatabasePassword(const Passwd &passwd);
+		/* Whether the password is the one of the stored hash, in the
+		 * form given or in its legacy form (fitPassword()); passwd is
+		 * the form that encrypts the private keys afterwards */
+		static bool fitsHash(Passwd &passwd, const QString &hash);
+		static bool validateDatabasePassword(Passwd &passwd);
+		/* only checked, never used for a key */
+		static bool validateDatabasePassword(Passwd &&passwd)
+		{
+			return validateDatabasePassword(passwd);
+		}
 
 		pki_evp(const QString &n = QString(), int type = EVP_PKEY_RSA);
 		pki_evp(const pki_evp *pkey);
@@ -70,7 +79,7 @@ class pki_evp: public pki_key
 			const ExportOptions &opts = ExportOptions()) const;
 		EVP_PKEY *tryDecryptKey() const;
 		EVP_PKEY *legacyDecryptKey(QByteArray &myencKey,
-					Passwd &ownPassBuf) const;
+					const Passwd &ownPassBuf) const;
 		EVP_PKEY *priv2pub(EVP_PKEY* key);
 		static QString removeTypeFromIntName(QString n);
 

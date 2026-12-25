@@ -102,3 +102,27 @@ unsigned char *Passwd::constUchar() const
 {
 	return (unsigned char *)(size() ? constData() : "");
 }
+
+Passwd passwordBytes(const QString &text)
+{
+	QByteArray utf8 = text.toUtf8();
+	Passwd pass(utf8);
+	secretCleanse(utf8);
+	return pass;
+}
+
+Passwd legacyPassword(const Passwd &pass)
+{
+	/* the "x": fromUtf8() drops a leading byte order mark */
+	Passwd marked("x");
+	marked.append(pass.constData(), pass.size());
+	QString text = QString::fromUtf8(marked.constData(), marked.size());
+	SecretGuard guard(text);
+	QByteArray latin = text.toLatin1();
+	Passwd old;
+	/* bytes that are no UTF-8 do not come back the same */
+	if (passwordBytes(text) == marked && latin != marked)
+		old.append(latin.constData() + 1, latin.size() - 1);
+	secretCleanse(latin);
+	return old;
+}

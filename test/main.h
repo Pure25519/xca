@@ -64,6 +64,9 @@ class test_main: public QObject
 	void passwordDialogParent();
 	void helpWithoutCollection();
 
+	/* passwordEncoding.cpp */
+	void passwordDialogEncoding();
+
 	/* pinHexOption.cpp */
 	void pinHexOption();
 

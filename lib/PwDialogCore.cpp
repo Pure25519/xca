@@ -184,7 +184,8 @@ Passwd PwDialogHeadless::secret(enum pass_info::purpose purpose)
 	entry &s = sources[purpose];
 	if (!s.read) {
 		try {
-			s.secret = readSource(s.name);
+			s.secret = readSource(s.name,
+						pass_info::isPin(purpose));
 		} catch (secretError &err) {
 			err.purpose = purpose;
 			throw;
@@ -238,16 +239,16 @@ static Passwd readFirstLine(QFile &f, const QString &source)
 	return pass;
 }
 
-Passwd PwDialogHeadless::readSource(const QString &source)
+Passwd PwDialogHeadless::readSource(const QString &source, bool pin)
 {
 	Passwd pass;
 
 	if (source.startsWith("pass:")) {
-		/* no QString copy of the secret; the Latin-1 bytes are
-		 * wiped once they are in the Passwd (BTD-74) */
-		QByteArray latin = source.toLatin1();
-		pass.append(latin.constData() + 5, latin.size() - 5);
-		secretCleanse(latin);
+		/* no QString copy of the secret; the bytes are wiped once
+		 * they are in the Passwd (BTD-74) */
+		QByteArray bytes = pin ? source.toLatin1() : source.toUtf8();
+		pass.append(bytes.constData() + 5, bytes.size() - 5);
+		secretCleanse(bytes);
 	} else if (source.startsWith("env:")) {
 		QString var = source.mid(4);
 		const char *value = getenv(var.toLocal8Bit());

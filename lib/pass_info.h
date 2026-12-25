@@ -70,10 +70,14 @@ class pass_info: public QObject
 	}
 	/* A token PIN or SO PIN, also a new one; by the purpose, since the
 	 * type text is translated (BTD-73) */
+	static bool isPin(enum purpose p)
+	{
+		return p == TokenPin || p == TokenSoPin ||
+			p == NewTokenPin || p == NewTokenSoPin;
+	}
 	bool isPin() const
 	{
-		return purpose == TokenPin || purpose == TokenSoPin ||
-			purpose == NewTokenPin || purpose == NewTokenSoPin;
+		return isPin(purpose);
 	}
 	/* How often this request has been answered, the current one included */
 	int getAttempts() const

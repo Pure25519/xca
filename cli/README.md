@@ -36,6 +36,14 @@ bxc-pki export "BxC OT Issuing" --format trustlist --target-format opcua-dir --o
   (`invalid_secret_source`), `pass:` warns. One option per purpose: `--password` (database and
   key passwords), `--sqlpass`, `--import-pass`, `--export-pass`; `--pin`, `--so-pin`, `--new-pin`,
   `--new-so-pin` are reserved for BTD-17. A missing source is `missing_password` naming the option.
+- A password is UTF-8, whatever source it comes from (BTD-348): `pass:` and the GUI dialogs give the
+  same bytes as `env:`, `file:`, `fd:` and `stdin`, whose bytes are passed on as they are. Older
+  versions turned what came from `pass:` and the GUI into Latin-1, with `?` for every other
+  character. What they encrypted still opens with the same password: if the UTF-8 bytes do not fit
+  a database, a private key or an imported file, their Latin-1 form is tried. A database keeps the
+  old form until its password is changed, so one whose password had `?` in place of other characters
+  opens with any password of the same shape until then: change the password. A token PIN from
+  `pass:` or the GUI stays Latin-1, because a wrong second try would cost a retry of the token.
 - Keys: `--key <type>` generates a new key; the type names are exactly those of the bootstrap
   file (bxc-pki `schemas/bootstrap.schema.json` `$defs/keyType`: `rsa-2048`, `rsa-3072`,
   `rsa-4096`, `ec-p256`, `ec-p384`, `ec-p521`, `ec-brainpoolp256r1/384r1/512r1`, `ed25519`,

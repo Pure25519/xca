@@ -98,7 +98,11 @@ class PwDialogHeadless: public PwDialogUI_i
 		return interactive;
 	}
 	static bool isSource(const QString &source);
-	static Passwd readSource(const QString &source);
+	/* The bytes of env:, file:, fd: and stdin as they are; the text of
+	 * pass: as UTF-8 (BTD-348). A token PIN from pass: stays Latin-1: the
+	 * PIN set on a token by an older version cannot be tried in two
+	 * forms, a wrong one costs a retry of the token */
+	static Passwd readSource(const QString &source, bool pin = false);
 	static QString sourceName(const QString &source);
 
 	enum open_result execute(pass_info *p, Passwd *passwd,

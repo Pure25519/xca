@@ -44,14 +44,39 @@ struct RecordedPass
 {
 	pass_info *info;
 	Passwd pass{};
+	/* how often the password was used */
+	int used{};
+	/* answers the next request instead of asking: the legacy form of
+	 * pass, for a file encrypted by an older version (BTD-348) */
+	Passwd legacy{};
+	bool isLegacy{};
+
+	/* After pass did not fit: true if its legacy form is next */
+	bool nextForm()
+	{
+		if (!isLegacy)
+			legacy = legacyPassword(pass);
+		return !legacy.isEmpty();
+	}
 };
 
 static int recordingCallback(char *buf, int size, int rwflag, void *userdata)
 {
 	RecordedPass *r = static_cast<RecordedPass *>(userdata);
-	int len = PwDialogCore::pwCallback(buf, size, rwflag, r->info);
-	if (len > 0)
-		r->pass = QByteArray(buf, len);
+	int len;
+	r->isLegacy = !r->legacy.isEmpty();
+	if (r->isLegacy) {
+		len = MIN(size, (int)r->legacy.size());
+		memcpy(buf, r->legacy.constData(), len);
+		r->legacy.cleanse();
+	} else {
+		len = PwDialogCore::pwCallback(buf, size, rwflag, r->info);
+	}
+	if (len > 0) {
+		r->pass.cleanse();
+		r->pass.append(buf, len);
+	}
+	r->used++;
 	return len;
 }
 
@@ -308,13 +333,14 @@ void pki_evp::fromPEMbyteArray(const QByteArray &ba, const QString &name)
 	QString reason;
 	RecordedPass rec{ &p };
 	while (!pkey) {
-		int asked = p.getAttempts();
+		int used = rec.used;
 		pkey = PEM_read_bio_PrivateKey(BioByteArray(ba).ro(), NULL,
 						recordingCallback, &rec);
 		p.throwError();
 		if (p.getResult() != pw_ok)
 			throw p.getResult();
-		if (!pkey && openssl_pw_error(p.getAttempts() > asked))
+		if (!pkey && openssl_pw_error(rec.used > used) &&
+		    !rec.nextForm())
 			PwDialogCore::passwordRetry(p.getPurpose());
 		/* an empty queue asks again; take_openssl_errors() names an
 		 * empty queue too (BTD-95), so look first */
@@ -471,13 +497,14 @@ void pki_evp::fromBytes(const QByteArray &ba, const QString &fname)
 	EVP_PKEY *pkey;
 
 	do {
-		int asked = p.getAttempts();
+		int used = rec.used;
 		pkey = PEM_read_bio_PrivateKey(BioByteArray(ba).ro(),
 						NULL, recordingCallback, &rec);
 		p.throwError();
 		if (p.getResult() != pw_ok)
 			throw p.getResult();
-		if (!pkey && openssl_pw_error(p.getAttempts() > asked))
+		if (!pkey && openssl_pw_error(rec.used > used) &&
+		    !rec.nextForm())
 			PwDialogCore::passwordRetry(p.getPurpose());
 		if (pki_ign_openssl_error())
 			break;
@@ -489,8 +516,14 @@ void pki_evp::fromBytes(const QByteArray &ba, const QString &fname)
 	}
 	if (!pkey) {
 		pki_ign_openssl_error();
+		int used = rec.used;
 		pkey = d2i_PKCS8PrivateKey_bio(BioByteArray(ba).ro(),
 						NULL, recordingCallback, &rec);
+		if (!pkey && rec.used > used && rec.nextForm()) {
+			pki_ign_openssl_error();
+			pkey = d2i_PKCS8PrivateKey_bio(BioByteArray(ba).ro(),
+						NULL, recordingCallback, &rec);
+		}
 		p.throwError();
 	}
 	if (!pkey) {
@@ -538,12 +571,19 @@ void pki_evp::fromBytes(const QByteArray &ba, const QString &fname)
 	set_EVP_PKEY(pkey, fname, &ba, &rec.pass);
 }
 
-bool pki_evp::validateDatabasePassword(const Passwd &passwd)
+bool pki_evp::fitsHash(Passwd &passwd, const QString &hash)
 {
-	QString passHash = sessionHash();
-	return !passHash.isEmpty() &&
-			(sha512passwT(passwd, passHash) == passHash ||
-			 sha512passwd(passwd, passHash) == passHash);
+	return !hash.isEmpty() && fitPassword(passwd,
+		[&hash](const Passwd &p) {
+			return sha512passwT(p, hash) == hash ||
+				sha512passwd(p, hash) == hash ||
+				md5passwd(p) == hash;
+		});
+}
+
+bool pki_evp::validateDatabasePassword(Passwd &passwd)
+{
+	return fitsHash(passwd, sessionHash());
 }
 
 EVP_PKEY *pki_evp::tryDecryptKey() const
@@ -585,8 +625,13 @@ EVP_PKEY *pki_evp::tryDecryptKey() const
 	EVP_PKEY *priv = NULL;
 	X509_SIG *p8 = d2i_PKCS8_bio(BioByteArray(myencKey).ro(), NULL);
 	if (p8) {
-		PKCS8_PRIV_KEY_INFO *p8inf = PKCS8_decrypt(p8,
-				ownPassBuf.constData(), ownPassBuf.size());
+		PKCS8_PRIV_KEY_INFO *p8inf = nullptr;
+		fitPassword(ownPassBuf, [&](const Passwd &pass) {
+			p8inf = PKCS8_decrypt(p8, pass.constData(), pass.size());
+			if (!p8inf)
+				pki_ign_openssl_error();
+			return p8inf != nullptr;
+		});
 		if (p8inf) {
 			/* ML-DSA in a context that openssl.cnf does not
 			 * reach (mlDsaContext()) */
@@ -618,14 +663,20 @@ EVP_PKEY *pki_evp::tryDecryptKey() const
 		}
 	} else {
 		pki_ign_openssl_error();
-		priv = legacyDecryptKey(myencKey, ownPassBuf);
+		fitPassword(ownPassBuf, [&](const Passwd &pass) {
+			/* wiped by legacyDecryptKey() */
+			QByteArray blob(myencKey.constData(), myencKey.size());
+			priv = legacyDecryptKey(blob, pass);
+			return priv != nullptr;
+		});
+		myencKey.fill(0);
 	}
 	pki_openssl_error();
 	return priv;
 }
 
 EVP_PKEY *pki_evp::legacyDecryptKey(QByteArray &myencKey,
-				    Passwd &ownPassBuf) const
+				    const Passwd &ownPassBuf) const
 {
 	unsigned char *p;
 	const unsigned char *p1;
