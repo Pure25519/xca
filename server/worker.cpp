@@ -83,6 +83,8 @@ void DbWorker::run()
 			queue.pop_front();
 		}
 		JobResult r = execute(task.job);
+		/* what the job holds ends before its caller goes on */
+		task.job = nullptr;
 		task.finish(r);
 		/* at a stop one that fails (another process holds the
 		 * database) would be followed by a wait for each other */

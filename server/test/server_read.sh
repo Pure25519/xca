@@ -159,6 +159,8 @@ BOTH_C=$(id_of both-c 3)
     die "the objects of the renewed CA or of two CAs are missing"
 [ -z "$(sql "SELECT pkey FROM x509super WHERE item = $(id_of a-nokey 2) AND pkey > 0")" ] ||
     die "the key of a-nokey is in the database"
+# as the GUI writes it for a public key taken from a certificate
+sql "UPDATE items SET comment = 'Extracted from Certificate both-c' WHERE id = $BOTH_KEY"
 # documents bound to ca-c: a policy through a profile (by-assignment), a
 # profile and a policy by the certificate both-c; a_c differs from a-c only
 # in a wildcard character of LIKE
@@ -484,17 +486,17 @@ hidden "unknown and foreign CA name" "$R/w-nosuchCA" - "$R/w-$ID_B" -
 # the renewed certificate of ca-a passes the CA check of a write
 send "$R/w-a2" scoped POST /v1/crls "" "{ \"issuer\": $ID_A2 }"
 expect "CRL of the renewed ca-a" "$R/w-a2" 501
-# a read refused by the CA scope is an auth.denied, one for a missing object
-# is not
-denials() { sql "SELECT COUNT(*) FROM audit_log WHERE action = 'auth.denied' AND json_extract(CAST(params AS TEXT), '\$.reason') = 'ca_scope' AND json_extract(CAST(params AS TEXT), '\$.$1') = $2"; }
+# a read refused by the CA scope is an auth.denied; so is one for a missing
+# object, else the time of the next request would tell them apart
+denials() { sql "SELECT COUNT(*) FROM audit_log WHERE action = 'auth.denied' AND json_extract(CAST(params AS TEXT), '\$.reason') = '$3' AND error_code = 'forbidden' AND json_extract(CAST(params AS TEXT), '\$.$1') = $2"; }
 get "$R/h-none" scoped /v1/certificates/999999
-for c in "item_id $B_LEAF" "name 'b-profile'"; do
+for c in "item_id $B_LEAF ca_scope" "name 'b-profile' ca_scope" \
+    "item_id 999999 unknown_reference" "name 'no-profile' unknown_reference"; do
     # shellcheck disable=SC2086
     for _ in $(seq 1 60); do [ "$(denials $c)" -ge 1 ] && break; sleep 0.5; done
     # shellcheck disable=SC2086
     [ "$(denials $c)" -ge 1 ] || fail "no auth.denied for $c"
 done
-[ "$(denials item_id 999999)" = 0 ] || fail "auth.denied for a missing object"
 ok "C3 documents bound to a CA, one answer for hidden and missing"
 
 # === D. the audit log ===================================================================
@@ -724,8 +726,9 @@ conf() {
                  $(xs_role auditor "\"client_certs\": [ $(cc auditor) ]") ]" > "$WORK/xca-server.json" ||
         die "no configuration"
 }
-conf 4 ca-admin
+conf 7 ca-admin
 start places
+# the lock is waited for at most 10 s
 hold 8
 # four threads: three may wait, two of them for one identity
 jobs=""
@@ -733,13 +736,13 @@ for i in $(seq 1 8); do
     get "$R/place$i" auditor /v1/status &
     jobs="$jobs $!"
 done
-sleep 1
+sleep 3
 t0=$(date +%s)
 get "$R/place-health" admin /v1/health
 expect "health while reads wait" "$R/place-health" 200
 [ $(($(date +%s) - t0)) -le 2 ] || fail "waiting reads held every thread: health after $(($(date +%s) - t0)) s"
 get "$R/place-admin" admin /v1/status
-expect "another identity has a place" "$R/place-admin" 503 job_timeout
+expect "another identity has a place" "$R/place-admin" 200
 # shellcheck disable=SC2086
 wait $jobs "$hold"
 full=0
@@ -756,10 +759,10 @@ ok "F1 places of the waiting threads"
 # one verification of the whole log at a time
 open 4 auditor
 open 5 auditor
-hold 3
+hold 6
 get "$R/verify-block" admin /v1/status &
 block=$!
-sleep 0.5
+sleep 2
 say 4 /v1/audit/verify
 sleep 0.5
 say 5 /v1/audit/verify
@@ -771,6 +774,16 @@ get "$R/verify-again" auditor /v1/audit/verify
 expect "a verification after the first one" "$R/verify-again" 200
 hangup 4
 hangup 5
+# an export that has started when its caller gives up records that
+open 4 auditor
+given_up() { sql "SELECT COUNT(*) FROM audit_log WHERE action = 'audit.export' AND result = 'failure' AND error_code = 'job_timeout'"; }
+hold 9
+say 4 "/v1/audit?limit=2"
+wait "$hold"
+for _ in $(seq 1 60); do [ "$(given_up)" -ge 1 ] && break; sleep 0.5; done
+[ "$(given_up)" = 1 ] || fail "$(given_up) exports recorded as given up, expected 1"
+grep -q '"job_timeout"' "$R/open4" || fail "export with a held database: $(tail -c 300 "$R/open4")"
+hangup 4
 stop places
 ok "F2 one verification at a time"
 
@@ -779,9 +792,9 @@ conf 20 auditor
 start reload
 open 4 admin
 conf 20 ca-admin
-hold 4
+hold 6
 kill -HUP "$PID"
-sleep 1
+sleep 3
 say 4 /v1/audit/verify
 wait "$hold"
 for _ in $(seq 1 60); do grep -q '"forbidden"\|"entries"' "$R/open4" && break; sleep 0.5; done

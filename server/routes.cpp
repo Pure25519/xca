@@ -416,16 +416,21 @@ class Verification
 };
 
 /* The answer for an object or document outside the CA scope is that for a
- * missing one; the difference is in auth.denied, for which it does not wait:
- * the time would tell */
+ * missing one. For an identity limited to some CAs both are an auth.denied:
+ * only its reason tells them apart, not the answer, and not the time of the
+ * next request, which waits for the entry. */
 void hideOutsideScope(Context &ctx, const Operation &op,
 		const httplib::Request &req, const Identity &id,
-		const char *missing, const QVariantMap &what, JobResult *r)
+		const CaScope &scope, const char *missing,
+		const QVariantMap &what, JobResult *r)
 {
-	if (r->state != JobResult::failed || r->code != outsideScope)
+	bool outside = r->code == outsideScope;
+	if (scope.all || r->state != JobResult::failed ||
+	    (!outside && r->code != missing))
 		return;
 	r->code = missing;
-	ctx.audit.denied(deniedEvent(req, missing, id, &op, "ca_scope", what),
+	ctx.audit.denied(deniedEvent(req, "forbidden", id, &op,
+			outside ? "ca_scope" : "unknown_reference", what),
 			false);
 }
 
@@ -460,7 +465,7 @@ bool readOperation(Context &ctx, Authorized &authorized, const Operation &op,
 		r = readFor(ctx, authorized, id, [=]() {
 			return getObjectJob(collection, item, scope);
 		});
-		hideOutsideScope(ctx, op, req, id, "unknown_reference",
+		hideOutsideScope(ctx, op, req, id, scope, "unknown_reference",
 			QVariantMap{ { "item_id", item } }, &r);
 	} else if (o == "listProfiles" || o == "listPolicies") {
 		QString kind = o == "listProfiles" ? "profile" : "policy";
@@ -478,7 +483,7 @@ bool readOperation(Context &ctx, Authorized &authorized, const Operation &op,
 		r = readFor(ctx, authorized, id, [=]() {
 			return getDocumentJob(kind, name, scope);
 		});
-		hideOutsideScope(ctx, op, req, id, "document_not_found",
+		hideOutsideScope(ctx, op, req, id, scope, "document_not_found",
 			QVariantMap{ { "name", name } }, &r);
 	} else if (o == "exportIndex") {
 		QString h = req.has_param("hierarchy") ? QString::fromStdString(

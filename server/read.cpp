@@ -175,6 +175,9 @@ QJsonObject scopedDocument(const pki_base *pki, const Scope &scope)
 		o["issuer_item"] = QJsonValue();
 	if (const pki_x509req *req = dynamic_cast<const pki_x509req *>(pki))
 		o["certificate_count"] = visibleCerts(req, scope);
+	/* visible because of a visible certificate, whoever signed it */
+	if (o.contains("signed"))
+		o["signed"] = true;
 	/* "Signed on ... by '<CA>'", in any language and editable: a line of
 	 * another CA cannot be told apart, and it outlives the certificate */
 	if (dynamic_cast<const pki_x509req *>(pki) ||

@@ -16,7 +16,7 @@
  *                      to a CA of its scope;
  *   the index          the entries of the certificates it sees.
  * An object outside the scope is unknown_reference (404), so its existence
- * does not leak (the refusal is an auth.denied of routes.cpp); a document that
+ * does not leak (both are an auth.denied of routes.cpp); a document that
  * names one (issuer_item, the issuer of a hierarchy node) has null there, as
  * has crl_expiration of a CA whose CRLs are outside; its counters
  * (certificate_count, use_count) count the visible objects only, and the

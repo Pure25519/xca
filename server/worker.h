@@ -19,12 +19,14 @@
 #ifndef __XCA_SERVER_WORKER_H
 #define __XCA_SERVER_WORKER_H
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <functional>
 #include <future>
-#include <map>
+#include <list>
 #include <memory>
 #include <mutex>
 
@@ -45,45 +47,72 @@ class JobResult
 	QString detail{};
 };
 
-/* The HTTP threads that may wait for the worker at a time, in total and per
- * identity (BTD-156). The rest stays free for handshakes and /v1/health
- * while a job is slow, and one identity cannot take every place. */
+/* The HTTP threads that may wait for the worker, in total and per identity
+ * (BTD-156). While jobs are fast, a thread without a place waits for one. Once
+ * a place has been held for patience, the worker is slow: a further thread is
+ * refused, so that handshakes and /v1/health keep a thread and one identity
+ * cannot take every place. */
 class WaitPlaces
 {
+	using Clock = std::chrono::steady_clock;
+	struct Place
+	{
+		QString identity;
+		Clock::time_point since;
+	};
 	std::mutex mutex{};
+	std::condition_variable cv{};
 	const int total;
 	const int perIdentity;
-	int waiting{};
-	std::map<QString, int> identities{};
+	const Clock::duration patience;
+	/* oldest first */
+	std::list<Place> held{};
 
-	void leave(const QString &identity)
+	/* The oldest place in the way of identity, null if one is free */
+	const Place *inTheWay(const QString &identity) const
 	{
-		std::lock_guard<std::mutex> lock(mutex);
-		waiting--;
-		auto it = identities.find(identity);
-		if (--it->second == 0)
-			identities.erase(it);
+		const Place *own = nullptr;
+		int n = 0;
+		for (const Place &p : held) {
+			if (p.identity != identity)
+				continue;
+			own = own ? own : &p;
+			n++;
+		}
+		if (n >= perIdentity)
+			return own;
+		return int(held.size()) >= total ? &held.front() : nullptr;
 	}
 
   public:
 	/* one thread stays free; with a single thread it has to wait */
-	explicit WaitPlaces(int threads)
+	explicit WaitPlaces(int threads, std::chrono::milliseconds wait =
+					std::chrono::milliseconds(1000))
 		: total(threads > 2 ? threads - 1 : 1),
-		  perIdentity((total + 1) / 2)
+		  perIdentity((total + 1) / 2), patience(wait)
 	{
 	}
-	/* A place until the result is destroyed, null if there is none */
+	/* A place until the result is destroyed; null if there is none and
+	 * the worker is slow, or none became free within patience */
 	std::shared_ptr<void> enter(const QString &identity)
 	{
-		std::lock_guard<std::mutex> lock(mutex);
-		auto it = identities.find(identity);
-		if (waiting >= total || (it != identities.end() &&
-					 it->second >= perIdentity))
-			return nullptr;
-		waiting++;
-		identities[identity]++;
-		return std::shared_ptr<void>(this, [identity](void *p) {
-			static_cast<WaitPlaces *>(p)->leave(identity);
+		std::unique_lock<std::mutex> lock(mutex);
+		const Clock::time_point end = Clock::now() + patience;
+		while (const Place *p = inTheWay(identity)) {
+			Clock::time_point until =
+					std::min(end, p->since + patience);
+			if (Clock::now() >= until)
+				return nullptr;
+			cv.wait_until(lock, until);
+		}
+		auto it = held.insert(held.end(),
+				Place{ identity, Clock::now() });
+		return std::shared_ptr<void>(this, [this, it](void *) {
+			{
+				std::lock_guard<std::mutex> l(mutex);
+				held.erase(it);
+			}
+			cv.notify_all();
 		});
 	}
 };

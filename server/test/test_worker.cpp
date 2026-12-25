@@ -10,6 +10,7 @@
 #include <future>
 #include <stdexcept>
 #include <thread>
+#include <vector>
 #include <unistd.h>
 
 #include <QElapsedTimer>
@@ -110,6 +111,7 @@ class test_worker: public QObject
 	void tickDoesNotWait();
 	void refusalWithoutPlaceIsCounted();
 	void places();
+	void placesTurnOver();
 };
 
 /* a stop runs the queued audit entries, in order, and refuses the rest */
@@ -120,8 +122,11 @@ void test_worker::stopRunsKeptJobs()
 	SlowJob slow(worker);
 	QStringList ran;
 	QList<int> results;
-	auto finish = [&results](const JobResult &r) {
+	std::promise<void> refused;
+	auto finish = [&results, &refused](const JobResult &r) {
 		results << r.state;
+		if (r.state == JobResult::stopping)
+			refused.set_value();
 	};
 	auto job = [&ran](const QString &name) {
 		return [&ran, name]() {
@@ -134,8 +139,9 @@ void test_worker::stopRunsKeptJobs()
 	QCOMPARE(int(worker.submit(job("read"), finish)), int(JobResult::done));
 	QCOMPARE(int(worker.submit(job("entry 2"), finish, false, true)),
 			int(JobResult::done));
-	std::thread release([&slow]() {
-		std::this_thread::sleep_for(std::chrono::milliseconds(300));
+	/* the slow job ends once the stop has begun */
+	std::thread release([&slow, &refused]() {
+		refused.get_future().wait();
 		slow.end();
 	});
 	JobResult r = worker.shutdown(job("last"));
@@ -161,8 +167,12 @@ void test_worker::stopEndsAfterAFailedKeptJob()
 		}, [&results](const JobResult &r) {
 			results << r.state;
 		}, false, true);
-	std::thread release([&slow]() {
-		std::this_thread::sleep_for(std::chrono::milliseconds(300));
+	std::promise<void> refused;
+	worker.submit([]() { return QJsonObject(); },
+		[&refused](const JobResult &) { refused.set_value(); });
+	/* the slow job ends once the stop has begun */
+	std::thread release([&slow, &refused]() {
+		refused.get_future().wait();
 		slow.end();
 	});
 	JobResult r = worker.shutdown([]() { return QJsonObject(); });
@@ -228,7 +238,8 @@ void test_worker::refusalWithoutPlaceIsCounted()
 /* the threads that may wait: all but one, half of them for one identity */
 void test_worker::places()
 {
-	WaitPlaces p(8);
+	const std::chrono::milliseconds patience(200);
+	WaitPlaces p(8, patience);
 	QList<std::shared_ptr<void>> held;
 	for (int i = 0; i < 4; i++) {
 		held << p.enter("a");
@@ -244,12 +255,39 @@ void test_worker::places()
 	held.removeFirst();
 	QVERIFY(p.enter("a"));
 	/* one thread: it has to wait */
-	WaitPlaces one(1);
+	WaitPlaces one(1, patience);
 	std::shared_ptr<void> place = one.enter("a");
 	QVERIFY(place);
 	QVERIFY(!one.enter("b"));
 	place.reset();
 	QVERIFY(one.enter("b"));
+}
+
+/* many requests at once are served one after the other while the jobs are
+ * fast; once a job is slow, a request without a place is refused at once */
+void test_worker::placesTurnOver()
+{
+	WaitPlaces p(4, std::chrono::seconds(10));
+	std::atomic<int> served{ 0 };
+	std::vector<std::thread> threads;
+	for (int i = 0; i < 30; i++)
+		threads.emplace_back([&p, &served]() {
+			std::shared_ptr<void> place = p.enter("a");
+			std::this_thread::sleep_for(
+					std::chrono::milliseconds(5));
+			served += place ? 1 : 0;
+		});
+	for (std::thread &t : threads)
+		t.join();
+	QCOMPARE(served.load(), 30);
+
+	WaitPlaces slow(2, std::chrono::seconds(1));
+	std::shared_ptr<void> place = slow.enter("a");
+	std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+	QElapsedTimer t;
+	t.start();
+	QVERIFY(!slow.enter("b"));
+	QVERIFY2(t.elapsed() < 500, qPrintable(QString::number(t.elapsed())));
 }
 
 QTEST_GUILESS_MAIN(test_worker)
