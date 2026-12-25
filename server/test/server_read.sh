@@ -617,7 +617,7 @@ stop busy
 # a stop waits for the queued entries: the database is held once more, and the
 # new server has no summary whose entry would wait instead
 start stopped
-"$SQL_EXEC" "$DB" -c "BEGIN IMMEDIATE" --sleep 4 -c "COMMIT" > "$WORK/hold.out" 2>&1 &
+"$SQL_EXEC" "$DB" -c "BEGIN IMMEDIATE" --sleep 3 -c "COMMIT" > "$WORK/hold.out" 2>&1 &
 hold=$!
 sleep 0.5
 nocert
