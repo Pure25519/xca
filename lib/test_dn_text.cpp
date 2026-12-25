@@ -60,6 +60,10 @@ void test_dn_text::canonicalForm_data()
 		<< "cn = a.example , o=BxC" << "CN=a.example,O=BxC";
 	QTest::newRow("descriptor alias") << "emailaddress=a@b.example,CN=x"
 		<< "emailAddress=a@b.example,CN=x";
+	/* two UTF-16 units: were lost in issued names (R2, xca#220) */
+	QTest::newRow("outside the BMP")
+		<< QString::fromUtf8("CN=\xf0\xa0\xae\xb7\xe7\x94\xb0,O=x")
+		<< QString::fromUtf8("CN=\xf0\xa0\xae\xb7\xe7\x94\xb0,O=x");
 	QTest::newRow("escaped comma") << "CN=a\\,b,O=BxC" << "CN=a\\,b,O=BxC";
 	QTest::newRow("multi-valued RDN") << "CN=a+OU=b,O=BxC"
 		<< dntext::parseDn("CN=a+OU=b,O=BxC", "s").rfc4514();
@@ -162,9 +166,12 @@ void test_dn_text::invalidUtf8AndNul()
 	/* NUL, escaped and raw */
 	QVERIFY(ok.contains(dnCode("CN=a\\00b")));
 	QVERIFY(ok.contains(dnCode(QString("CN=a") + QChar(0) + "b")));
-	/* lone surrogates */
-	QString surrogate = QString("CN=") + QChar(0xd800) + "x";
-	QVERIFY(ok.contains(dnCode(surrogate)));
+	/* lone surrogates have no UTF-8; '?' would be another name */
+	for (const QString &s : { QString(QChar(0xd842)),
+			QString(QChar(0xd842)) + "x", QString(QChar(0xdfb7)),
+			QString(QChar(0xdfb7)) + QChar(0xd842),
+			QString(QChar(0xd842)) + QChar(0xd842) + QChar(0xdfb7) })
+		QCOMPARE(dnCode("CN=" + s), QString("invalid_subject"));
 }
 
 void test_dn_text::fuzz()
@@ -203,11 +210,23 @@ void test_dn_text::searchForm_data()
 		<< "1.2.3.4=foo,CN=x";
 	QTest::newRow("hex PrintableString, spaces, lower case")
 		<< "1.2.3.4=#1303666f6f , CN=x" << "1.2.3.4=foo,CN=x";
+	QTest::newRow("outside the BMP")
+		<< QString::fromUtf8("CN=\xf0\xa0\xae\xb7")
+		<< QString::fromUtf8("CN=\xf0\xa0\xae\xb7");
+	/* values that are no string are printed as their DER (R5) */
+	QTest::newRow("BIT STRING") << "x500UniqueIdentifier=#030204b0,CN=x"
+		<< "x500UniqueIdentifier=#030204B0,CN=x";
+	QTest::newRow("BIT STRING with zero bits at the end")
+		<< "CN=x+2.5.4.45=#03020080" << "CN=x+x500UniqueIdentifier=#03020080";
+	QTest::newRow("SEQUENCE") << "1.2.3.4=#3000" << "1.2.3.4=#3000";
+	/* the order inside an RDN does not come from the DER (R6) */
+	QTest::newRow("multi-valued RDN")
+		<< "serialNumber=123+CN=ab,O=x" << "CN=ab+serialNumber=123,O=x";
 	QTest::newRow("only #") << "CN=\\#,O=x" << "CN=#,O=x";
 	QTest::newRow("only #, as printed") << "CN=#,O=x" << "CN=#,O=x";
 	QTest::newRow("escaped #") << "CN=\\#0C03" << "CN=\\#0C03";
 	for (const char *hex : { "0", "0C", "0C0366", "0C03666F6F00",
-			"0201FF", "3000", "0101FF", "0500", "xx", "0C84FFFFFFFF",
+			"0201FF", "0101FF", "0500", "xx", "0C84FFFFFFFF",
 			"0C02FFFE" })
 		QTest::newRow(qPrintable(QString("refused #%1").arg(hex)))
 			<< QString("1.2.3.4=#%1").arg(hex) << "<invalid_subject>";
@@ -234,7 +253,9 @@ void test_dn_text::searchFormIsAFixedPoint()
 		QString s = "CN=";
 		int len = rng.bounded(12);
 		for (int i = 0; i < len; i++)
-			s += alphabet[rng.bounded(alphabet.size())];
+			s += rng.bounded(12) ?
+				QString(alphabet[rng.bounded(alphabet.size())]) :
+				QString::fromUtf8("\xf0\xa0\xae\xb7");
 		QString once;
 		if (code([&]() { once = dntext::parseSearchDn(s, "subject")
 				.searchText(); }) != "<ok>")

@@ -57,7 +57,8 @@ class test_service_inventory_filter : public ServiceTestCase
 	/* a certificate and a CRL of another PKI: names and times this build
 	 * would not issue. nextUpdate nullptr: none */
 	pki_x509 *foreignCert(const x509name &subject,
-			const QList<QPair<int, QByteArray>> &sans = {});
+			const QList<QPair<int, QByteArray>> &sans = {},
+			const char *keyAlg = "EC", const char *group = "P-256");
 	pki_crl *foreignCrl(const char *nextUpdate);
 	static QString canonical(const char *filter, const char *field);
 	static x509name name(const QList<QPair<QString, QString>> &entries,
@@ -109,6 +110,11 @@ class test_service_inventory_filter : public ServiceTestCase
 	void subjectOutsideTheIssuanceRules();
 	void sanOutsideTheIssuanceRules();
 	void limitBelowOne();
+	void subjectOutsideTheBmp();
+	void nulInASan();
+	void stringTypeInAMultiValuedRdn();
+	void oidNamedLater();
+	void keyTypesOfOtherPkis();
 };
 
 pki_x509 *test_service_inventory_filter::cert(const QString &cn, pki_x509 *ca,
@@ -568,9 +574,16 @@ void test_service_inventory_filter::unreadableTimeHasNoTimeStatus()
 }
 
 pki_x509 *test_service_inventory_filter::foreignCert(const x509name &subject,
-		const QList<QPair<int, QByteArray>> &sans)
+		const QList<QPair<int, QByteArray>> &sans,
+		const char *keyAlg, const char *group)
 {
 	EVP_PKEY *key = EVP_EC_gen("P-256");
+	EVP_PKEY *subjectKey = nullptr;
+	EVP_PKEY_CTX *kc = EVP_PKEY_CTX_new_from_name(nullptr, keyAlg, nullptr);
+	EVP_PKEY_keygen_init(kc);
+	EVP_PKEY_CTX_set_group_name(kc, group);
+	EVP_PKEY_generate(kc, &subjectKey);
+	EVP_PKEY_CTX_free(kc);
 	X509 *x = X509_new();
 	X509_set_version(x, X509_VERSION_3);
 	ASN1_INTEGER *serial = ASN1_INTEGER_new();
@@ -585,13 +598,15 @@ pki_x509 *test_service_inventory_filter::foreignCert(const x509name &subject,
 	ASN1_TIME_set_string_X509(t, "20360101000000Z");
 	X509_set1_notAfter(x, t);
 	ASN1_TIME_free(t);
-	X509_set_pubkey(x, key);
+	X509_set_pubkey(x, subjectKey);
+	EVP_PKEY_free(subjectKey);
 	if (!sans.isEmpty()) {
 		GENERAL_NAMES *names = GENERAL_NAMES_new();
 		for (const auto &san : sans) {
 			GENERAL_NAME *n = GENERAL_NAME_new();
 			ASN1_IA5STRING *v = ASN1_IA5STRING_new();
-			ASN1_STRING_set1_string(v, san.second.constData());
+			ASN1_STRING_set1_data(v, reinterpret_cast<const uint8_t *>(
+				san.second.constData()), san.second.size());
 			GENERAL_NAME_set0_value(n, san.first, v);
 			sk_GENERAL_NAME_push(names, n);
 		}
@@ -819,6 +834,84 @@ void test_service_inventory_filter::limitBelowOne()
 {
 	QCOMPARE(ids("certificates", "{}", QString(), 0, 0), QList<qint64>());
 	QCOMPARE(ids("certificates", "{}", QString(), 0, -1), QList<qint64>());
+}
+
+/* R2: a character of two UTF-16 units */
+void test_service_inventory_filter::subjectOutsideTheBmp()
+{
+	const QString cn = QString::fromUtf8("\xf0\xa0\xae\xb7\xe7\x94\xb0");
+	pki_x509 *c = foreignCert(name({ { "CN", cn } }));
+	QVERIFY(c);
+	QByteArray filter = ("{\"subject\": \"CN=" + cn + "\"}").toUtf8();
+	QCOMPARE(canonical(filter.constData(), "subject"), "CN=" + cn);
+	QCOMPARE(ids("certificates", filter.constData()), ids({ c }));
+}
+
+/* R4: every name the index holds can be asked for */
+void test_service_inventory_filter::keyTypesOfOtherPkis()
+{
+	pki_x509 *dh = foreignCert(name({ { "CN", "dh" } }), {}, "DH", "ffdhe2048");
+	pki_x509 *sm2 = foreignCert(name({ { "CN", "sm2" } }), {}, "SM2", "SM2");
+	QVERIFY(dh && sm2);
+	QCOMPARE(ids("certificates", "{\"key_type\": [\"DH\"]}"), ids({ dh }));
+	QCOMPARE(ids("certificates", "{\"key_type\": [\"SM2\"]}"), ids({ sm2 }));
+	QCOMPARE(ids("certificates", "{\"key_type\": [\"DHX\"]}"),
+		QList<qint64>());
+	/* a key OpenSSL cannot read */
+	QSqlQuery q(QSqlDatabase::database());
+	QVERIFY(q.exec(QString("UPDATE cert_index SET key_type='unknown' "
+		"WHERE item=%1").arg(id(dh))));
+	QCOMPARE(ids("certificates", "{\"key_type\": [\"unknown\"]}"),
+		ids({ dh }));
+}
+
+/* R8: PostgreSQL takes no NUL in a text; stored as the subject shows one */
+void test_service_inventory_filter::nulInASan()
+{
+	pki_x509 *c = foreignCert(name({ { "CN", "nul" } }), {
+		{ GEN_DNS, QByteArray("good.example\0.evil.example", 26) },
+		{ GEN_EMAIL, QByteArray("a\0b", 3) } });
+	QVERIFY(c);
+	QSqlQuery q(QSqlDatabase::database());
+	QVERIFY(q.exec(QString("SELECT value FROM cert_san WHERE item=%1 "
+		"ORDER BY type").arg(id(c))));
+	QStringList values;
+	while (q.next())
+		values << q.value(0).toString();
+	QCOMPARE(values, QStringList() << "good.example\\00.evil.example"
+		<< "a\\00b");
+	for (const char *san : { "good.example\\\\00.evil.example",
+				"good.example\\u0000.EVIL.example", "a\\u0000b" })
+		QCOMPARE(ids("certificates", QByteArray("{\"san\": \"" +
+			QByteArray(san) + "\"}").constData()), ids({ c }));
+}
+
+/* R6: the DER order of the parts of an RDN depends on their string types */
+void test_service_inventory_filter::stringTypeInAMultiValuedRdn()
+{
+	X509_NAME *n = X509_NAME_new();
+	X509_NAME_add_entry_by_NID(n, NID_commonName, V_ASN1_BMPSTRING,
+		reinterpret_cast<const unsigned char *>("\0a\0b"), 4, -1, 0);
+	X509_NAME_add_entry_by_NID(n, NID_serialNumber, V_ASN1_PRINTABLESTRING,
+		reinterpret_cast<const unsigned char *>("123"), 3, -1, -1);
+	pki_x509 *c = foreignCert(x509name(n));
+	X509_NAME_free(n);
+	QVERIFY(c);
+	for (const QString &dn : { QString("CN=ab+serialNumber=123"),
+			QString("serialNumber=123+CN=ab"), c->getSubject().rfc4514() })
+		QCOMPARE(ids("certificates", QString("{\"subject\": \"%1\"}")
+			.arg(dn).toUtf8().constData()), ids({ c }));
+}
+
+/* R7: a name for the OID in oids.txt does not change what is stored */
+void test_service_inventory_filter::oidNamedLater()
+{
+	pki_x509 *c = foreignCert(name({ { "CN", "oid" }, { "1.2.3.220", "foo" } }));
+	QVERIFY(c);
+	QVERIFY(OBJ_create("1.2.3.220", "plantId220", "Plant ID 220") != NID_undef);
+	for (const char *dn : { "1.2.3.220=foo,CN=oid", "plantId220=foo,CN=oid" })
+		QCOMPARE(ids("certificates", QByteArray("{\"subject\": \"" +
+			QByteArray(dn) + "\"}").constData()), ids({ c }));
 }
 
 XCA_SERVICE_TEST_MAIN(test_service_inventory_filter)

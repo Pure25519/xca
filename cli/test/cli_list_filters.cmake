@@ -159,3 +159,29 @@ endif()
 # with the password the open writes the row
 expect_ids("completed" "${rootA};${rootB};${a1};${b1}"
     --type certificate --status valid)
+
+# a row the database refuses: this command had the password, the advice to
+# run one with it would be wrong (R3)
+sql("a1 without a row again" "DELETE FROM cert_index WHERE item=${a1}")
+sql("a1 refused" "CREATE TRIGGER refuse BEFORE INSERT ON cert_index WHEN NEW.item = ${a1} BEGIN SELECT RAISE(ABORT, 'refused'); END")
+bxc("refused" 0 list --db "${DB}" ${PW} --type certificate --status valid)
+if(NOT err MATCHES "warning filter_index_incomplete: 1 [^\n]*\\(${a1}\\)")
+  fail("no warning about the refused row: ${err}")
+endif()
+if(err MATCHES "a command with the database password")
+  fail("advice that does not help: ${err}")
+endif()
+# a certificate that does not load is in no list, nothing is missing here
+sql("a1 accepted" "DROP TRIGGER refuse")
+sql("a1 damaged" "UPDATE certs SET cert='AAAA' WHERE item=${a1}")
+bxc("damaged" 0 list --db "${DB}" ${PW} --type certificate --status valid)
+if(err MATCHES "filter_index_incomplete")
+  fail("a warning about a certificate no list shows: ${err}")
+endif()
+
+# --- a name outside the BMP (R2) ---------------------------------------------------
+bxc("issue" 0 init --db "${DB}" ${PW} --subject "CN=𠮷田,O=x" --key ec-p256)
+bxc("show" 0 show "𠮷田" --db "${DB}" ${PW} --type certificate)
+if(NOT out MATCHES "CN=𠮷田,O=x")
+  fail("the issued name: ${out}")
+endif()
