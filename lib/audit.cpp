@@ -19,6 +19,7 @@
 #include <QSet>
 #include <cmath>
 #include <functional>
+#include <limits>
 
 #if !defined(Q_OS_WIN32)
 #include <pwd.h>
@@ -917,40 +918,59 @@ static bool canonicalParams(const QString &stored, QVariantMap *params)
 }
 
 /* Calls each for the entries from fromSeq on (at most limit, 0: all) until it
- * returns false; only one entry is in memory at a time. canonical: its params
- * column is the canonical JSON of an object */
+ * returns false. canonical: its params column is the canonical JSON of an
+ * object. Reads a part at a time, so that a large log is not held in memory,
+ * and calls each between the queries: another process can write while a long
+ * verification computes. The log only grows at its end, so the parts fit. */
 static void eachEntry(qint64 fromSeq, qint64 limit,
 		const std::function<bool(const AuditEntry &, bool canonical)> &each)
 {
-	XSqlQuery q;
+	static const qint64 partMax = 1000;
+	qint64 left = limit > 0 ? limit : -1;
 
-	SQL_PREPARE(q, "SELECT seq, created, actor, channel, action, "
-			"object_type, object_id, params, result, error_code, "
-			"prev_hash, hash FROM audit_log WHERE seq >= ? "
-			"ORDER BY seq" + (limit > 0 ?
-				QString(" LIMIT %1").arg(limit) : QString()));
-	q.bindValue(0, fromSeq);
-	q.exec();
-	throwOnError(q);
-	while (q.next()) {
-		AuditEntry e;
-		e.seq = q.value(0).toLongLong();
-		e.time = q.value(1).toString();
-		e.actor = q.value(2).toString();
-		e.channel = q.value(3).toString();
-		e.action = q.value(4).toString();
-		e.objectType = q.value(5).toString();
-		e.objectId = q.value(6).toString();
-		bool canonical = canonicalParams(q.value(7).toString(),
-						&e.params);
-		e.result = q.value(8).toString();
-		e.errorCode = q.value(9).toString();
-		e.prevHash = q.value(10).toString().toLatin1();
-		e.hash = q.value(11).toString().toLatin1();
-		if (!each(e, canonical))
+	while (left) {
+		qint64 part = left > 0 ? qMin(left, partMax) : partMax;
+		QList<QPair<AuditEntry, bool> > entries;
+		{
+			XSqlQuery q;
+			SQL_PREPARE(q, QString("SELECT seq, created, actor, "
+				"channel, action, object_type, object_id, "
+				"params, result, error_code, prev_hash, hash "
+				"FROM audit_log WHERE seq >= ? ORDER BY seq "
+				"LIMIT %1").arg(part));
+			q.bindValue(0, fromSeq);
+			q.exec();
+			throwOnError(q);
+			while (q.next()) {
+				AuditEntry e;
+				e.seq = q.value(0).toLongLong();
+				e.time = q.value(1).toString();
+				e.actor = q.value(2).toString();
+				e.channel = q.value(3).toString();
+				e.action = q.value(4).toString();
+				e.objectType = q.value(5).toString();
+				e.objectId = q.value(6).toString();
+				bool canonical = canonicalParams(
+					q.value(7).toString(), &e.params);
+				e.result = q.value(8).toString();
+				e.errorCode = q.value(9).toString();
+				e.prevHash = q.value(10).toString().toLatin1();
+				e.hash = q.value(11).toString().toLatin1();
+				entries << qMakePair(e, canonical);
+			}
+			throwOnError(q);
+		}
+		for (const auto &e : entries) {
+			if (!each(e.first, e.second))
+				return;
+		}
+		if (entries.size() < part ||
+		    entries.last().first.seq == std::numeric_limits<qint64>::max())
 			return;
+		fromSeq = entries.last().first.seq + 1;
+		if (left > 0)
+			left -= part;
 	}
-	throwOnError(q);
 }
 
 QList<AuditEntry> AuditLog::entries()
@@ -1553,7 +1573,6 @@ AuditVerifyResult AuditLog::verify(const AuditVerifyPins &pins)
 		}
 	};
 
-	/* one entry at a time: the log may be larger than the memory */
 	eachEntry(1, 0, [&](const AuditEntry &e, bool canonical) {
 		r.entries++;
 		if (!r.reason.isEmpty())
