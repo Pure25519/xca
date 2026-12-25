@@ -72,17 +72,39 @@ bool verifyWith(X509_STORE_CTX *x, const ClientCrls *crls)
 	return ok > 0;
 }
 
-/* The verification of a client certificate. OpenSSL checks no CRL for a
- * self-signed certificate, so one that is itself in tls.client_ca could
- * never be revoked: refused */
+/* What OpenSSL lets pass in a verified chain. It checks no CRL for a
+ * self-signed certificate, so a client certificate that is itself in
+ * tls.client_ca could never be revoked. And for a certificate it also takes
+ * the CRL of another CA in the chain with the name of the issuer, and prefers
+ * it to an expired one of the issuer itself: each CA needs the CRL of its
+ * own key, in force now */
+int chainError(X509_STORE_CTX *x, const ClientCrls *crls)
+{
+	X509 *leaf = X509_STORE_CTX_get0_cert(x);
+	if (!leaf || (X509_get_extension_flags(leaf) & EXFLAG_SS))
+		return X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT;
+	STACK_OF(X509) *chain = X509_STORE_CTX_get0_chain(x);
+	const time_t now = std::time(nullptr);
+	for (int i = 1; i < sk_X509_num(chain); i++) {
+		const ClientCrls::Issuer *issuer = crls ?
+			crls->issuer(sk_X509_value(chain, i)) : nullptr;
+		if (!issuer)
+			return X509_V_ERR_UNABLE_TO_GET_CRL;
+		if (now >= issuer->expires)
+			return X509_V_ERR_CRL_HAS_EXPIRED;
+	}
+	return X509_V_OK;
+}
+
+/* The verification of a client certificate */
 bool verifyClient(X509_STORE_CTX *x, const ClientCrls *crls)
 {
 	if (!verifyWith(x, crls))
 		return false;
-	X509 *leaf = X509_STORE_CTX_get0_cert(x);
-	if (leaf && !(X509_get_extension_flags(leaf) & EXFLAG_SS))
+	int code = chainError(x, crls);
+	if (code == X509_V_OK)
 		return true;
-	X509_STORE_CTX_set_error(x, X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT);
+	X509_STORE_CTX_set_error(x, code);
 	/* the callback keeps the reason for auth.denied */
 	X509_STORE_CTX_verify_cb cb = X509_STORE_CTX_get_verify_cb(x);
 	if (cb)
@@ -168,14 +190,15 @@ bool strictTime(const ASN1_TIME *t)
 }
 
 /* Keeps the first CRL error of a verification and goes on: a revoked
- * client CA is a valid statement of a CRL, and what else is wrong with a CA
- * certificate is no matter of the CRLs */
+ * client CA is a valid statement of a CRL, what else is wrong with a CA
+ * certificate is no matter of the CRLs, and loadClientCrls() has decided
+ * about an expired CRL */
 int crlErrorCallback(int ok, X509_STORE_CTX *x)
 {
 	int *first = static_cast<int *>(X509_STORE_CTX_get_app_data(x));
 	int code = X509_STORE_CTX_get_error(x);
 	if (!ok && *first == X509_V_OK && code != X509_V_ERR_CERT_REVOKED &&
-	    !revocationReason(code).isEmpty())
+	    code != X509_V_ERR_CRL_HAS_EXPIRED && !revocationReason(code).isEmpty())
 		*first = code;
 	return 1;
 }
@@ -427,10 +450,24 @@ std::shared_ptr<const ClientCas> loadClientCas(const QString &file,
 ClientCrls::~ClientCrls()
 {
 	sk_X509_CRL_pop_free(crls, X509_CRL_free);
+	for (const Issuer &i : issuers)
+		X509_free(i.ca);
+}
+
+const ClientCrls::Issuer *ClientCrls::issuer(const X509 *ca) const
+{
+	for (const Issuer &i : issuers)
+		if (!X509_NAME_cmp(X509_get_subject_name(i.ca),
+					X509_get_subject_name(ca)) &&
+		    EVP_PKEY_eq(X509_get0_pubkey(i.ca),
+					X509_get0_pubkey(ca)) == 1)
+			return &i;
+	return nullptr;
 }
 
 std::shared_ptr<const ClientCrls> loadClientCrls(const QString &crlFile,
-		const ClientCas &cas, QString *message)
+		const ClientCas &cas, const ClientCrls *inUse,
+		QString *message)
 {
 	auto set = std::make_shared<ClientCrls>();
 	set->crls = sk_X509_CRL_new_null();
@@ -445,7 +482,6 @@ std::shared_ptr<const ClientCrls> loadClientCrls(const QString &crlFile,
 		return refuse(QObject::tr("'%1' cannot be read").arg(crlFile));
 	std::vector<bool> covered(cas.certs.size(), false);
 	QStringList distPoints;
-	const ASN1_TIME *earliest = nullptr;
 	const time_t now = std::time(nullptr);
 	ERR_clear_error();
 	while (X509_CRL *crl = PEM_read_bio_X509_CRL(bio, nullptr, nullptr,
@@ -457,7 +493,8 @@ std::shared_ptr<const ClientCrls> loadClientCrls(const QString &crlFile,
 		QString issuer = rfc4514(X509_CRL_get_issuer(crl));
 		/* the issuer is a name and a key: all certificates of a CA
 		 * renewed with the same key */
-		bool known = false, news = false, maySign = true;
+		X509 *known = nullptr;
+		bool news = false, maySign = true;
 		/* OpenSSL finds the CRL of a certificate by the name and the
 		 * authority key identifier, not by the signature: both have
 		 * to say the same for every client CA of this name */
@@ -475,7 +512,7 @@ std::shared_ptr<const ClientCrls> loadClientCrls(const QString &crlFile,
 				others = others || match;
 				continue;
 			}
-			known = true;
+			known = ca;
 			named = named && match;
 			news = news || !covered[i];
 			covered[i] = true;
@@ -511,10 +548,17 @@ std::shared_ptr<const ClientCrls> loadClientCrls(const QString &crlFile,
 			return refuse(QObject::tr("the CRL of '%1' has a time "
 				"that is not in the form of RFC 5280")
 				.arg(issuer));
-		/* ASN1_TIME_cmp_time_t: -1 before, 0 equal, 1 after, -2 error */
-		if (ASN1_TIME_cmp_time_t(next, now) != 1)
+		struct tm tm {};
+		if (ASN1_TIME_to_tm(next, &tm) != 1)
+			return refuse(QObject::tr("the CRL of '%1' has a time "
+				"that cannot be read").arg(issuer));
+		const time_t expires = timegm(&tm);
+		const ClientCrls::Issuer *old = inUse ?
+					inUse->issuer(known) : nullptr;
+		if (now >= expires && (!old || now < old->expires))
 			return refuse(QObject::tr("the CRL of '%1' expired at "
 				"%2").arg(issuer, isoTime(next)));
+		/* ASN1_TIME_cmp_time_t: -1 before, 0 equal, 1 after, -2 error */
 		int lastCmp = last ? ASN1_TIME_cmp_time_t(last, now) : -2;
 		if (lastCmp == 1 || lastCmp == -2)
 			return refuse(QObject::tr("the CRL of '%1' is not valid "
@@ -526,8 +570,13 @@ std::shared_ptr<const ClientCrls> loadClientCrls(const QString &crlFile,
 				.arg(issuer, why));
 		if (distPoint)
 			distPoints << issuer;
-		if (!earliest || ASN1_TIME_compare(next, earliest) < 0)
-			earliest = next;
+		X509_up_ref(known);
+		set->issuers.push_back({ known, issuer, isoTime(next),
+					expires });
+		if (set->nextUpdate.isEmpty() || expires < set->expires) {
+			set->expires = expires;
+			set->nextUpdate = isoTime(next);
+		}
 	}
 	if (!endOfPem())
 		return refuse(QObject::tr("'%1' holds data that is no PEM "
@@ -545,10 +594,6 @@ std::shared_ptr<const ClientCrls> loadClientCrls(const QString &crlFile,
 			rfc4514(X509_get_subject_name(ca)),
 			X509_verify_cert_error_string(code)));
 	BIO_free(bio);
-	struct tm tm {};
-	ASN1_TIME_to_tm(earliest, &tm);
-	set->expires = timegm(&tm);
-	set->nextUpdate = isoTime(earliest);
 	for (const QString &issuer : distPoints)
 		JsonReport::write(stderr, JsonReport::error(
 			"client_crl_distribution_point", QObject::tr(

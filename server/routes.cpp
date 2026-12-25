@@ -424,7 +424,8 @@ JobResult reloadConfiguration(DbWorker &worker, const Config &config,
 			std::shared_ptr<const RoleTable> t =
 				RoleTable::build(c);
 			std::shared_ptr<const ClientCrls> crls =
-				loadClientCrls(c.tlsClientCrl, *cas, &error);
+				loadClientCrls(c.tlsClientCrl, *cas,
+					clientCrls().get(), &error);
 			if (!crls)
 				throw ConfigError("/tls/client_crl", error);
 			int code = caller ? verifyPeer(*caller, crls.get()) :

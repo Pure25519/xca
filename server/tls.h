@@ -21,7 +21,10 @@
  * client sends) and a CRL past its nextUpdate (or before its thisUpdate, or
  * with a bad signature) all refuse the handshake; the refusal carries a
  * short reason (revoked, crl_missing, crl_expired, crl_not_yet_valid,
- * crl_invalid) for auth.denied.
+ * crl_invalid) for auth.denied. Each CA certificate of the chain needs the
+ * CRL of its own key: OpenSSL alone would take one of another CA with the
+ * same name in the chain (a CA renewed with a new key and certified with the
+ * old one), also when the right one has expired.
  * A self-signed client certificate is refused even if it is in
  * tls.client_ca, because OpenSSL checks no CRL for it.
  * A handshake is not the only check: an open connection has its certificate
@@ -93,6 +96,19 @@ class ClientCrls
 	ClientCrls &operator=(const ClientCrls &) = delete;
 	~ClientCrls();
 	STACK_OF(X509_CRL) *crls{};
+	/* What a CRL covers: the client CA (all its certificates with this
+	 * name and key) and how long */
+	class Issuer
+	{
+	  public:
+		X509 *ca{};
+		QString name{};
+		QString nextUpdate{};
+		time_t expires{};
+	};
+	std::vector<Issuer> issuers{};
+	/* nullptr if no CRL covers ca */
+	const Issuer *issuer(const X509 *ca) const;
 	/* the earliest nextUpdate, ISO 8601 UTC (crl_next_update) */
 	QString nextUpdate{};
 	time_t expires{};
@@ -107,9 +123,14 @@ class ClientCrls
  * critical extension, a CA whose key usage does not allow it, an authority
  * key identifier that does not fit the CA certificates, or one that
  * OpenSSL refuses for the certificates of the CAs themselves. nullptr with
- * the message otherwise (the pointer is /tls/client_crl). */
+ * the message otherwise (the pointer is /tls/client_crl).
+ * inUse: the CRLs a reload replaces, nullptr at the start. An expired CRL is
+ * then taken if the one in use for its CA has expired too: the clients of
+ * this CA stay refused, and the new CRLs of the other CAs, the roles and the
+ * API keys still apply. */
 std::shared_ptr<const ClientCrls> loadClientCrls(const QString &crlFile,
-		const ClientCas &cas, QString *message);
+		const ClientCas &cas, const ClientCrls *inUse,
+		QString *message);
 /* The snapshot the handshakes use; set before the server listens and by
  * a reload */
 void setClientCrls(std::shared_ptr<const ClientCrls> crls);

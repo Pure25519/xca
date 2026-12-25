@@ -21,7 +21,8 @@
  *
  * SIGHUP is the reload of POST /v1/reload without a client: the way back in
  * after a client CRL has expired, when no client gets a handshake any more
- * (BTD-313). The expiry and the result of the SIGHUP go to stderr.
+ * (BTD-313). The expiry and the result of the SIGHUP go to stderr. One that
+ * comes while the server starts is done after the start.
  *
  * Exit codes: 0 ok, 1 an error at run time, 2 a refused configuration or
  * command line and database_in_use. Errors are one JSON error object on
@@ -146,6 +147,9 @@ int serve(const Config &config, const OperationTable &operations)
 	std::shared_ptr<const RoleTable> roles;
 	std::shared_ptr<const ClientCas> clientCas;
 	Passwd keyPassword;
+	/* first: its default would end the process, and a CRL put in place
+	 * during the start would not be loaded */
+	std::signal(SIGHUP, onReloadSignal);
 	try {
 		config.checkFiles();
 		/* the API keys: each one read, at least 32 bytes, kept as
@@ -156,7 +160,7 @@ int serve(const Config &config, const OperationTable &operations)
 		if (!clientCas)
 			throw ConfigError("/tls/client_ca", error);
 		std::shared_ptr<const ClientCrls> crls = loadClientCrls(
-			config.tlsClientCrl, *clientCas, &error);
+			config.tlsClientCrl, *clientCas, nullptr, &error);
 		if (!crls)
 			throw ConfigError("/tls/client_crl", error);
 		setClientCrls(crls);
@@ -212,7 +216,6 @@ int serve(const Config &config, const OperationTable &operations)
 	/* a stop signal during the open stops right after it */
 	std::signal(SIGTERM, onStopSignal);
 	std::signal(SIGINT, onStopSignal);
-	std::signal(SIGHUP, onReloadSignal);
 	worker.start();
 	JobResult opened = worker.call([&config]() {
 		return openSession(config, httpLibrary());
@@ -245,9 +248,10 @@ int serve(const Config &config, const OperationTable &operations)
 	std::atomic<bool> listening{ true };
 	/* stop() is not async-signal-safe: a thread watches the flag; it
 	 * also ends the minutes of the auth.denied rate limit, runs the
-	 * reload of SIGHUP and says once when the CRLs in use have expired */
+	 * reload of SIGHUP and says once for each CRL in use that it has expired */
 	std::thread watcher([&]() {
-		std::shared_ptr<const ClientCrls> expired;
+		std::shared_ptr<const ClientCrls> crls;
+		time_t checked = 0;
 		auto tick = std::chrono::steady_clock::now();
 		while (listening && !stopSignal) {
 			std::this_thread::sleep_for(
@@ -256,19 +260,26 @@ int serve(const Config &config, const OperationTable &operations)
 			if (now - tick >= std::chrono::seconds(1)) {
 				tick = now;
 				audit.tick();
-				std::shared_ptr<const ClientCrls> crls =
-								clientCrls();
-				if (crls != expired &&
-				    std::time(nullptr) >= crls->expires) {
-					expired = crls;
-					fail("client_crl_expired", QObject::tr(
-						"a CRL of tls.client_crl expired "
-						"at %1: the client certificates "
-						"of its CA are refused until a "
-						"new one is loaded (put it in place, then "
-						"send this process SIGHUP)")
-						.arg(crls->nextUpdate));
+				if (crls != clientCrls()) {
+					crls = clientCrls();
+					checked = 0;
 				}
+				time_t t = std::time(nullptr);
+				for (const auto &i : crls->issuers) {
+					if (i.expires <= checked ||
+					    i.expires > t)
+						continue;
+					fail("client_crl_expired", QObject::tr(
+						"the CRL of '%1' in "
+						"tls.client_crl expired at %2: "
+						"the client certificates of "
+						"this CA are refused until a "
+						"new one is loaded (put it in "
+						"place, then send this process "
+						"SIGHUP)").arg(i.name,
+						i.nextUpdate));
+				}
+				checked = t;
 			}
 			if (reloadSignal.exchange(false))
 				reloadOnSignal(worker, config, clientCas,
