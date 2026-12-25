@@ -242,9 +242,9 @@ class AuthAudit
 	std::mutex mutex{};
 	DeniedLimit limit;
 	/* entries that nobody waits for: at most queuedMax of them are in
-	 * the job queue, so that refused handshakes, which need no
-	 * authentication, leave it to the requests (a quarter of
-	 * queue_max, at least one) */
+	 * the job queue, so that those of clients that have proved nothing
+	 * leave it to the requests (a quarter of queue_max, at least one).
+	 * What finds no place is only counted, without its peer */
 	const int queuedMax;
 	std::shared_ptr<std::atomic<int>> queued{
 				std::make_shared<std::atomic<int>>(0) };
@@ -279,9 +279,10 @@ class AuthAudit
 	/* auth.login; done once it is written */
 	JobResult login(const Identity &identity, const QString &peer);
 	/* auth.denied, or counted for the summary of its peer and minute;
-	 * wait false for a refused handshake, which has no answer that
-	 * would have to wait for the entry: too many of them at once are
-	 * counted for the summary, too */
+	 * wait false where nothing may wait for the entry: a refused
+	 * handshake, /v1/health, a client without any identity, a read
+	 * hidden by the CA scope. Too many of them at once are counted for
+	 * the summary, too */
 	void denied(const DeniedEvent &e, bool wait = true);
 	/* Queues the summaries of the minutes that ended before now, unless
 	 * those of an earlier call are still in the queue; never waits */

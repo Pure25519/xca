@@ -4,6 +4,7 @@
  */
 
 #include "audit.h"
+#include "test_seams.h"
 #include "audit_key.h"
 #include "database_model.h"
 #include "asn1time.h"
@@ -1607,6 +1608,10 @@ AuditVerifyResult AuditLog::verify(const AuditVerifyPins &pins)
 	QStringList keys;
 	QList<QList<QVariant> > revocations;
 	eachEntry(1, 0, check);
+#ifdef BXC_PKI_TEST_SEAMS
+	if (TestSeams::duringAuditVerify)
+		TestSeams::duringAuditVerify();
+#endif
 	for (;;) {
 		XSqlQuery q;
 		keys.clear();

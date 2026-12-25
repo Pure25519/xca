@@ -24,6 +24,8 @@ bool TestSeams::nestedCommitRollsBack()
 	return nestedRollback > 0 && --nestedRollback == 0;
 }
 
+std::function<void()> TestSeams::duringAuditVerify;
+
 static bool openFailure;
 
 void TestSeams::failNextOpenAfterUnlock()

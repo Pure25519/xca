@@ -16,6 +16,8 @@
 
 #ifdef BXC_PKI_TEST_SEAMS
 
+#include <functional>
+
 #include <QByteArray>
 
 namespace TestSeams
@@ -40,6 +42,9 @@ namespace TestSeams
 	 * of the constructor, after the models are created and loaded */
 	void failNextOpenAfterModels();
 	bool openFailsAfterModels();
+	/* AuditLog::verify() (BTD-156): called after the entries are read,
+	 * before the audit keys and the revocations */
+	extern std::function<void()> duringAuditVerify;
 	/* pki_scard (BTD-316): the next read of CKA_EC_PARAMS of a token
 	 * key fails with the PKCS#11 return value rv */
 	void failNextEcParamsRead(unsigned long rv);

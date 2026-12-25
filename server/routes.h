@@ -22,7 +22,9 @@
  * is 401 with the reason in auth.denied, and the connection is closed.
  * Every error is application/problem+json with the members type, title,
  * status, detail and code; a full job queue or a job timeout is 503 with
- * Retry-After.
+ * Retry-After. So is a request that has waited longer than the job timeout
+ * for the share of its client (connections.h): right after the limit of the
+ * header, without authentication and without an audit entry.
  */
 
 #ifndef __XCA_SERVER_ROUTES_H
