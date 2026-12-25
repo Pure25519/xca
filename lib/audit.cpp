@@ -1568,7 +1568,8 @@ AuditVerifyResult AuditLog::verify(const AuditVerifyPins &pins)
 					q.value(1), q.value(2), q.value(3),
 					q.value(4), q.value(5) };
 			now = end();
-			if (now == last)
+			/* less: entries are gone, found as missing below */
+			if (now <= last)
 				break;
 		}
 		q.finish();

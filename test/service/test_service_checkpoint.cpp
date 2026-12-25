@@ -136,6 +136,7 @@ class test_service_checkpoint : public ServiceTestCase
 	void logReadInParts();
 	void writeDuringVerify();
 	void writeBetweenReads();
+	void tailGoneDuringVerify_data();
 	void tailGoneDuringVerify();
 	void exportWithWrongPassword();
 	void noPasswordKeepsEntry();
@@ -1681,18 +1682,29 @@ void test_service_checkpoint::writeBetweenReads()
 	QCOMPARE(r.entries, qint64(AuditLog::entries().size()));
 }
 
+void test_service_checkpoint::tailGoneDuringVerify_data()
+{
+	QTest::addColumn<bool>("betweenReads");
+	/* on PostgreSQL, see writeBetweenReads() */
+	QTest::newRow("between the reads") << true;
+	QTest::newRow("before the entries") << false;
+}
+
 void test_service_checkpoint::tailGoneDuringVerify()
 {
 	/* Entries that were there when the check began are deleted before it
 	 * reads them. The next check cannot know of them any more */
+	QFETCH(bool, betweenReads);
 	appendSample(5);
 	qint64 last = AuditLog::entries().last().seq;
-	TestSeams::duringAuditCompute = [&]() {
+	auto &seam = betweenReads ? TestSeams::duringAuditVerify :
+				TestSeams::duringAuditCompute;
+	seam = [&]() {
 		sql(QString("DELETE FROM audit_log WHERE seq > %1").arg(last - 2));
 	};
 	AuditVerifyResult r;
 	QString code = errorCode([&]() { r = AuditLog::verify(); });
-	TestSeams::duringAuditCompute = nullptr;
+	seam = nullptr;
 	QCOMPARE(code, QString());
 	QCOMPARE(r.reason, QString("missing"));
 	QCOMPARE(r.firstBrokenSeq, last - 1);

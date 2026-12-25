@@ -244,7 +244,8 @@ B_LEAF=$(sql "SELECT id FROM items WHERE name = 'b-leaf' AND type = 3")
 [ "$(for id in $DMG_CERTS; do echo " $A_CERTS " | grep -o " $id "; done | wc -l)" = 2 ] ||
     die "not two damaged certificates of ca-a: [$DMG_CERTS] in [$A_CERTS]"
 DMG_LEAF=$(id_of dmg-leaf 3)
-DMG_KEY=$(id_of dmg-key 3)
+# imported last; it has the name of dmg-null
+DMG_KEY=$(echo $DMG_CERTS | sed 's/.* //')
 DMG_OID=$(id_of dmg-oid 3)
 [ -n "$DMG_LEAF" ] && [ -n "$DMG_KEY" ] && [ -n "$DMG_OID" ] || die "damaged certificates not found by name"
 
