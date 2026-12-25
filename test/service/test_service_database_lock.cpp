@@ -573,9 +573,9 @@ void test_service_database_lock::auditVerifyWritesNothing()
 	QVERIFY(q.exec("DELETE FROM items WHERE id=4711"));
 }
 
-/* The lock is held for the reads only: other processes can commit before
- * the entries are read, and while the hashes and signatures of a long log
- * are computed */
+/* The lock is held for the last reads only: other processes can commit while
+ * the hashes and signatures of a long log are computed, and before those
+ * reads */
 void test_service_database_lock::auditVerifyGivesTheLockBack()
 {
 	int rc = -1;
