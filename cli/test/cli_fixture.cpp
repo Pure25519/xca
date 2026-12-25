@@ -31,6 +31,9 @@
  *     retires the profile or policy (ProfileStore::retire); bootstrap
  *     never retires (BTD-232)
  *
+ * cli_fixture <database> <password source> password <new password source>
+ *     changes the database password, as another session does it (BTD-349)
+ *
  * Exit code 1 and the message on stderr on any error.
  */
 
@@ -40,6 +43,7 @@
 #include "lib/audit.h"
 #include "lib/database_model.h"
 #include "lib/db_crl.h"
+#include "lib/db_key.h"
 #include "lib/db_temp.h"
 #include "lib/db_x509.h"
 #include "lib/entropy.h"
@@ -59,7 +63,7 @@ static int usage(QTextStream &err)
 	err << "usage: cli_fixture <db> <password source> template <name> "
 		"<eku,...> [<ku,...>] | transform <name> <PEM file> | ownpass <key> [<key password source>] "
 		"| revocations <ca> <count> | guicrl <ca> "
-		"| retire <profile|policy> <id>\n";
+		"| retire <profile|policy> <id> | password <new password source>\n";
 	return 1;
 }
 
@@ -77,9 +81,10 @@ int main(int argc, char *argv[])
 	    (cmd == "ownpass" && (args.size() < 4 || args.size() > 5)) ||
 	    (cmd == "revocations" && args.size() != 5) ||
 	    (cmd == "guicrl" && args.size() != 4) ||
+	    (cmd == "password" && args.size() != 4) ||
 	    (cmd == "retire" && args.size() != 5) ||
 	    !QStringList({ "template", "transform", "ownpass", "revocations", "guicrl",
-			"retire" })
+			"retire", "password" })
 			.contains(cmd))
 		return usage(err);
 	xcaWarning::setGui(new xcaWarningCore());
@@ -129,6 +134,9 @@ int main(int argc, char *argv[])
 			QTextStream(stdout) << t.toString(Qt::ISODate) << " "
 				<< n.toString(Qt::ISODate) << " "
 				<< t.secsTo(n) << "\n";
+		} else if (cmd == "password") {
+			Database.model<db_key>()->changeDatabasePassword(
+				PwDialogHeadless::readSource(args[3]));
 		} else if (cmd == "retire") {
 			ProfileStore::retire(ctx, args[3], args[4]);
 		} else if (cmd == "revocations") {

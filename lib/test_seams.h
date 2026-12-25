@@ -51,6 +51,9 @@ namespace TestSeams
 	/* AuditLog::verify() (BTD-346): called when everything is read,
 	 * before the hashes and signatures are computed */
 	extern std::function<void()> duringAuditCompute;
+	/* AuditKey::generate() (BTD-349): called when a new audit key is
+	 * generated and encrypted, before it is stored */
+	extern std::function<void()> afterAuditKeyGenerated;
 	/* pki_scard (BTD-316): the next read of CKA_EC_PARAMS of a token
 	 * key fails with the PKCS#11 return value rv */
 	void failNextEcParamsRead(unsigned long rv);

@@ -795,15 +795,77 @@ void database_model::dump_database(const QString &dirname) const
 	if (dirname.isEmpty())
 		return;
 
+	QList<pki_evp *> privates;
+	for (pki_evp *key : Store.getAll<pki_evp>())
+		if (key->isPrivKey())
+			privates << key;
+
+	/* The verified password encrypts the private keys of the dump. Asked
+	 * for once and before anything is written, it unlocks the session
+	 * for the dump only (BTD-349) */
+	class Unlock
+	{
+		KeyContext *keys{ KeyContext::session() };
+		Passwd before{};
+	  public:
+		explicit Unlock(const Passwd &pass)
+		{
+			before = keys->password;
+			keys->password = pass;
+		}
+		Unlock(const Unlock &) = delete;
+		Unlock &operator=(const Unlock &) = delete;
+		~Unlock()
+		{
+			keys->password = before;
+		}
+	};
+	std::unique_ptr<Unlock> unlock;
+	if (!privates.isEmpty())
+		unlock.reset(new Unlock(pki_evp::dumpPassword()));
+
 	QDir d(dirname);
-	if (!d.exists() && !d.mkdir(dirname)) {
-		throw errorEx(tr("Unable to create '%1': %2").arg(dirname));
-		return;
+	if (!d.exists() && !d.mkdir(dirname))
+		throw errorEx(tr("Could not create directory %1")
+				.arg(nativeSeparator(dirname)));
+
+	/* No private key leaves the database without its audit entry: the
+	 * entries come first, a failure is a further one */
+	ServiceContext ctx = ServiceContext::localUser(
+				ServiceContext::processChannel);
+	AuditParams params;
+	params.set("file", dirname);
+	params.set("count", (qint64)Store.getAll<pki_base>().size());
+	{
+		Transaction;
+		TransThrow();
+		AuditLog::append(ctx, "database.dump", "database", QString(),
+				params);
+		for (pki_evp *key : privates) {
+			AuditParams p;
+			p.set("file", dirname);
+			p.set("name", key->getIntName());
+			p.set("fingerprint", key->fingerprint("der sha256"));
+			p.set("encrypted", true);
+			AuditLog::append(ctx, "key.export_private", "key",
+				key->getSqlItemId().toString(), p);
+		}
+		TransCommitThrow();
 	}
 
 	qDebug() << "Dumping to" << dirname;
-	foreach(db_base *model, models)
-		model->dump(dirname);
+	bool complete = true;
+	try {
+		foreach(db_base *model, models)
+			complete &= model->dump(dirname);
+	} catch (...) {
+		AuditLog::appendFailure(ctx, "database.dump", "database",
+				QString(), params, "incomplete_dump");
+		throw;
+	}
+	if (!complete)
+		AuditLog::appendFailure(ctx, "database.dump", "database",
+				QString(), params, "incomplete_dump");
 }
 
 QString database_model::get_default_db() const

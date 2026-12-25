@@ -1827,6 +1827,7 @@ void test_service_checkpoint::emptyPasswordSigns()
 	KeyContext::session()->passHash = pki_evp::sha512passwT(QByteArray(),
 						KeyContext::session()->passHash);
 	KeyContext::session()->password.cleanse();
+	Settings["pwhash"] = KeyContext::session()->passHash;
 	QVERIFY(pki_evp::validateDatabasePassword(Passwd()));
 	appendSample(2);
 	AuditLog::checkpoint(ctx);

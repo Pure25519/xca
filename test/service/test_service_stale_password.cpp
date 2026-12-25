@@ -1,0 +1,465 @@
+/* vi: set sw=4 ts=4:
+ *
+ * The database password of a long session (BTD-349). Another process
+ * changes it while this session is open: a key made here was encrypted with
+ * the old password and nobody could open it. And the database dump took the
+ * password of the session as it was: empty after a cancelled prompt, and the
+ * private keys were written unencrypted, without an audit entry.
+ *
+ * The other process is a real one: cli_fixture <db> <old> password <new>.
+ */
+
+#include <QDir>
+#include <QDirIterator>
+#include <QFile>
+#include <QJsonObject>
+#include <QProcess>
+#include <QSqlQuery>
+#include <QTemporaryDir>
+
+#include <functional>
+
+#include <openssl/pem.h>
+#include <openssl/pkcs12.h>
+
+#include "lib/audit.h"
+#include "lib/audit_key.h"
+#include "lib/BioByteArray.h"
+#include "lib/database_model.h"
+#include "lib/db_key.h"
+#include "lib/exception.h"
+#include "lib/func_base.h"
+#include "lib/pki_evp.h"
+#include "lib/pki_export.h"
+#include "lib/PwDialogCore.h"
+#include "lib/settings.h"
+#include "lib/sql.h"
+#include "lib/test_seams.h"
+
+#include "ServiceTestCase.h"
+
+static const char newPass[] = "Changed-By-The-Other-349";
+static const char thirdPass[] = "Changed-Again-349";
+static const char keyPass[] = "Own-Key-Password-349";
+
+class test_service_stale_password : public ServiceTestCase
+{
+	Q_OBJECT
+
+	QTemporaryDir out{};
+	const ServiceContext ctx{ ServiceContext::cli, "os:service-test" };
+
+	int otherProcess(const char *from, const char *to);
+	pki_evp *newKey(const QString &name);
+	static bool fits(const QByteArray &p8, const QByteArray &pass);
+	static QByteArray stored(const QString &sql);
+	static int count(const QString &table);
+	void reopen(const QByteArray &pass, enum open_result r);
+	void checkDump(const QString &dir, int keys, const QByteArray &pass);
+	QString code(const std::function<void()> &call);
+
+  private slots:
+	void init();
+	void cleanup();
+	void newKeyAsksAgain();
+	void cancelledStoresNothing();
+	void changeBeforeStore();
+	void changeBeforeUpdate();
+	void noPromptInTransaction();
+	void passwordChangeRefused();
+	void newAuditKey();
+	void changeBeforeAuditKeyStored();
+	void automaticCheckpointTriesAgain();
+	void auditKeyStoredAlone();
+	void dumpAfterCancelledPrompt();
+	void dumpCancelled();
+	void dumpEmptyPassword();
+	void dumpKeyWithOwnPassword();
+	void dumpAfterPasswordChange();
+	void dumpFailureIsAudited();
+	void clipboardAfterCancelledPrompt();
+};
+
+void test_service_stale_password::init()
+{
+	ServiceTestCase::init();
+	newKey("first");
+}
+
+void test_service_stale_password::cleanup()
+{
+	TestSeams::afterAuditKeyGenerated = nullptr;
+	ServiceTestCase::cleanup();
+}
+
+int test_service_stale_password::otherProcess(const char *from, const char *to)
+{
+	return QProcess::execute(QCoreApplication::applicationDirPath() +
+		"/cli_fixture", { dbFile, QString("pass:") + from, "password",
+			QString("pass:") + to });
+}
+
+pki_evp *test_service_stale_password::newKey(const QString &name)
+{
+	return dynamic_cast<pki_evp *>(Database.model<db_key>()->newKey(ctx,
+			keyjob("EC:prime256v1"), name));
+}
+
+/* The encrypted PKCS#8 opens with the password */
+bool test_service_stale_password::fits(const QByteArray &p8der,
+				const QByteArray &pass)
+{
+	X509_SIG *p8 = d2i_PKCS8_bio(BioByteArray(p8der).ro(), nullptr);
+	PKCS8_PRIV_KEY_INFO *inf = !p8 ? nullptr :
+		PKCS8_decrypt(p8, pass.constData(), pass.size());
+	bool ok = inf != nullptr;
+	PKCS8_PRIV_KEY_INFO_free(inf);
+	X509_SIG_free(p8);
+	ign_openssl_error();
+	return ok;
+}
+
+QByteArray test_service_stale_password::stored(const QString &sql)
+{
+	QSqlQuery q(sql);
+	return q.first() ? QByteArray::fromBase64(q.value(0).toByteArray()) :
+			QByteArray();
+}
+
+int test_service_stale_password::count(const QString &table)
+{
+	QSqlQuery q("SELECT count(*) FROM " + table);
+	return q.first() ? q.value(0).toInt() : -1;
+}
+
+/* The code of the service error, empty without an error */
+QString test_service_stale_password::code(const std::function<void()> &call)
+{
+	try {
+		call();
+	} catch (serviceError &err) {
+		return err.code;
+	} catch (errorEx &err) {
+		return "untyped: " + err.getString();
+	}
+	return QString();
+}
+
+static const char lastKey[] =
+	"SELECT private FROM private_keys ORDER BY item DESC LIMIT 1";
+
+void test_service_stale_password::newKeyAsksAgain()
+{
+	QCOMPARE(otherProcess(dbPassword, newPass), 0);
+	pwdialog->expect(newPass);
+	QCOMPARE(code([&]() { newKey("second"); }), QString());
+	QCOMPARE(count("private_keys"), 2);
+	QVERIFY2(!fits(stored(lastKey), dbPassword),
+		"the new key is encrypted with the old password");
+	QVERIFY(fits(stored(lastKey), newPass));
+	/* it opens every key, the new one too */
+	QCOMPARE(otherProcess(newPass, thirdPass), 0);
+	QVERIFY(fits(stored(lastKey), thirdPass));
+}
+
+void test_service_stale_password::cancelledStoresNothing()
+{
+	QCOMPARE(otherProcess(dbPassword, newPass), 0);
+	pwdialog->expect("", pw_cancel);
+	QVERIFY(!code([&]() { newKey("second"); }).isEmpty());
+	QCOMPARE(count("private_keys"), 1);
+	QCOMPARE(otherProcess(newPass, thirdPass), 0);
+}
+
+/* The password changes after the key was encrypted, before it is stored */
+void test_service_stale_password::changeBeforeStore()
+{
+	pki_evp *key = new pki_evp("between");
+	key->generate(keyjob("EC:prime256v1"));
+	QCOMPARE(otherProcess(dbPassword, newPass), 0);
+	QCOMPARE(code([&]() { Database.model<db_key>()->insert(key); }),
+		QString("database_password_changed"));
+	delete key;
+	QCOMPARE(count("private_keys"), 1);
+	QCOMPARE(count("items"), 1);
+	QCOMPARE(otherProcess(newPass, thirdPass), 0);
+}
+
+void test_service_stale_password::changeBeforeUpdate()
+{
+	pki_evp *key = Store.getAll<pki_evp>().first();
+	EVP_PKEY *evp = key->decryptKey();
+	QVERIFY(evp);
+	key->set_evp_key(evp);
+	key->encryptKey();
+	QCOMPARE(otherProcess(dbPassword, newPass), 0);
+	QCOMPARE(code([&]() { key->sqlUpdatePrivateKey(); }),
+		QString("database_password_changed"));
+	QVERIFY(fits(stored(lastKey), newPass));
+	/* the object is not left with the old encryption */
+	pwdialog->expect(newPass);
+	evp = key->decryptKey();
+	QVERIFY(evp);
+	EVP_PKEY_free(evp);
+}
+
+/* No question while the write lock is held */
+void test_service_stale_password::noPromptInTransaction()
+{
+	QCOMPARE(otherProcess(dbPassword, newPass), 0);
+	Transaction;
+	QVERIFY(TransBegin());
+	QCOMPARE(code([&]() { newKey("second"); }),
+		QString("database_password_changed"));
+	TransRollback();
+}
+
+/* With the password of the open session, which another one has replaced */
+void test_service_stale_password::passwordChangeRefused()
+{
+	QCOMPARE(otherProcess(dbPassword, newPass), 0);
+	QCOMPARE(code([&]() {
+		Database.model<db_key>()->changeDatabasePassword(
+			Passwd(thirdPass)); }),
+		QString("database_password_changed"));
+	/* and in a database without a key to decrypt */
+	QSqlQuery q;
+	QVERIFY(q.exec("UPDATE private_keys SET ownPass=1"));
+	QCOMPARE(code([&]() {
+		Database.model<db_key>()->changeDatabasePassword(
+			Passwd(thirdPass)); }),
+		QString("database_password_changed"));
+	QVERIFY(q.exec("UPDATE private_keys SET ownPass=0"));
+	QCOMPARE(otherProcess(newPass, thirdPass), 0);
+}
+
+void test_service_stale_password::newAuditKey()
+{
+	QCOMPARE(otherProcess(dbPassword, newPass), 0);
+	QCOMPARE(count("audit_keys"), 0);
+	QCOMPARE(code([&]() { AuditKey::password(false); }),
+		QString("audit_key_unavailable"));
+	pwdialog->expect(newPass);
+	QCOMPARE(code([&]() { AuditLog::checkpoint(ctx); }), QString());
+	QCOMPARE(count("audit_keys"), 1);
+	const QString sql("SELECT private FROM audit_keys");
+	QVERIFY2(fits(stored(sql), newPass),
+		"the audit key is encrypted with the old password");
+	QCOMPARE(otherProcess(newPass, thirdPass), 0);
+	QVERIFY(fits(stored(sql), thirdPass));
+}
+
+/* The password changes after the audit key was encrypted, before it is
+ * stored: neither key, announcement nor checkpoint is written */
+void test_service_stale_password::changeBeforeAuditKeyStored()
+{
+	int rc = -1, entries = 0;
+	TestSeams::afterAuditKeyGenerated = [&]() {
+		rc = otherProcess(dbPassword, newPass);
+		entries = count("audit_log");
+	};
+	QCOMPARE(code([&]() { AuditLog::checkpoint(ctx); }),
+		QString("database_password_changed"));
+	QCOMPARE(rc, 0);
+	QCOMPARE(count("audit_keys"), 0);
+	QCOMPARE(count("audit_log"), entries);
+	QCOMPARE(otherProcess(newPass, thirdPass), 0);
+}
+
+/* The same with an automatic checkpoint: the entry stays, the failure is
+ * logged and the next entry tries again */
+void test_service_stale_password::automaticCheckpointTriesAgain()
+{
+	Settings["audit_checkpoint_interval"] = 5;
+	int rc = -1, tries = 0;
+	TestSeams::afterAuditKeyGenerated = [&]() {
+		if (!tries++)
+			rc = otherProcess(dbPassword, newPass);
+	};
+	AuditEntry e;
+	for (int i = 0; i < 10 && !tries; i++)
+		QCOMPARE(code([&]() {
+			e = AuditLog::append(ctx, "database.test", "database",
+				QString(), AuditParams()); }), QString());
+	QCOMPARE(rc, 0);
+	QCOMPARE(warning->takeNotices().filter("database_password_changed")
+		.size(), 1);
+	QCOMPARE(tries, 1);
+	QCOMPARE(count("audit_keys"), 0);
+	QSqlQuery q(QString("SELECT count(*) FROM audit_log WHERE seq=%1 "
+			"AND action='database.test'").arg(e.seq));
+	QVERIFY(q.first());
+	QCOMPARE(q.value(0).toInt(), 1);
+
+	/* tried again, now with the password at hand */
+	Database.close();
+	pwdialog->expect(newPass);
+	Database.open(dbFile);
+	AuditLog::append(ctx, "database.test", "database", QString(),
+			AuditParams());
+	QCOMPARE(tries, 2);
+	QCOMPARE(count("audit_keys"), 1);
+	QVERIFY(fits(stored("SELECT private FROM audit_keys"), newPass));
+}
+
+/* store() without a transaction of the caller */
+void test_service_stale_password::auditKeyStoredAlone()
+{
+	AuditKey::Generated key = AuditKey::generate(Passwd(dbPassword));
+	QCOMPARE(otherProcess(dbPassword, newPass), 0);
+	QVERIFY(!DbTransaction::active());
+	QCOMPARE(code([&]() { AuditKey::store(key); }),
+		QString("database_password_changed"));
+	QVERIFY(!DbTransaction::active());
+	QCOMPARE(count("audit_keys"), 0);
+}
+
+void test_service_stale_password::reopen(const QByteArray &pass,
+				enum open_result r)
+{
+	Database.close();
+	pwdialog->expect(pass, r);
+	Database.open(dbFile);
+	QVERIFY(Database.isOpen());
+}
+
+/* Every key file is encrypted with the password, and the audit log has the
+ * dump and each key */
+void test_service_stale_password::checkDump(const QString &dir, int keys,
+				const QByteArray &pass)
+{
+	QStringList files = QDir(dir + "/keys").entryList(QDir::Files);
+	QCOMPARE(files.size(), keys);
+	for (const QString &name : files) {
+		QFile f(dir + "/keys/" + name);
+		QVERIFY(f.open(QIODevice::ReadOnly));
+		QByteArray pem = f.readAll();
+		QVERIFY2(pem.contains("-----BEGIN ENCRYPTED PRIVATE KEY-----"),
+			"a private key was written unencrypted");
+		EVP_PKEY *pkey = PEM_read_bio_PrivateKey(BioByteArray(pem).ro(),
+			nullptr, nullptr, (void *)pass.constData());
+		QVERIFY2(pkey, CCHAR(name));
+		EVP_PKEY_free(pkey);
+	}
+	int dumps = 0, exported = 0;
+	for (const AuditEntry &e : AuditLog::entries()) {
+		if (e.action == "database.dump") {
+			dumps++;
+			QCOMPARE(e.result, QString("success"));
+			QCOMPARE(e.params["file"].toString(), dir);
+			QCOMPARE(e.params["count"].toInt(), keys);
+		}
+		if (e.action == "key.export_private") {
+			exported++;
+			QVERIFY(e.params["encrypted"].toBool());
+			QVERIFY(!e.params["fingerprint"].toString().isEmpty());
+		}
+	}
+	QCOMPARE(dumps, 1);
+	QCOMPARE(exported, keys);
+}
+
+static int filesIn(const QString &dir)
+{
+	int n = 0;
+	QDirIterator it(dir, QDir::Files | QDir::Hidden,
+			QDirIterator::Subdirectories);
+	for (; it.hasNext(); it.next())
+		n++;
+	return n;
+}
+
+/* One question for the dump, not one for every key */
+void test_service_stale_password::dumpAfterCancelledPrompt()
+{
+	newKey("second");
+	reopen("", pw_cancel);
+	pwdialog->expect(dbPassword);
+	QString dir = out.filePath("cancelled");
+	QCOMPARE(code([&]() { Database.dump(dir); }), QString());
+	checkDump(dir, 2, dbPassword);
+	/* the session is as locked as before */
+	QVERIFY(pki_evp::sessionPassword().isEmpty());
+}
+
+void test_service_stale_password::dumpCancelled()
+{
+	reopen("", pw_cancel);
+	pwdialog->expect("", pw_cancel);
+	QString dir = out.filePath("none");
+	QVERIFY(!code([&]() { Database.dump(dir); }).isEmpty());
+	QCOMPARE(filesIn(dir), 0);
+}
+
+void test_service_stale_password::dumpEmptyPassword()
+{
+	Database.model<db_key>()->changeDatabasePassword(Passwd(""));
+	QString dir = out.filePath("empty");
+	QCOMPARE(code([&]() { Database.dump(dir); }),
+		QString("missing_password"));
+	QCOMPARE(filesIn(dir), 0);
+	/* also not key by key */
+	QVERIFY(QDir().mkpath(dir));
+	QCOMPARE(code([&]() {
+		Store.getAll<pki_evp>().first()->writeDefault(dir); }),
+		QString("missing_password"));
+	QCOMPARE(filesIn(dir), 0);
+}
+
+void test_service_stale_password::dumpKeyWithOwnPassword()
+{
+	pki_evp *key = Store.getAll<pki_evp>().first();
+	pwdialog->expect(keyPass);
+	key->setOwnPass(pki_key::ptPrivate);
+	QVERIFY(key->sqlUpdatePrivateKey());
+	reopen("", pw_cancel);
+	pwdialog->expect(dbPassword);
+	pwdialog->expect(keyPass);
+	QString dir = out.filePath("own");
+	QCOMPARE(code([&]() { Database.dump(dir); }), QString());
+	checkDump(dir, 1, dbPassword);
+}
+
+void test_service_stale_password::dumpAfterPasswordChange()
+{
+	QCOMPARE(otherProcess(dbPassword, newPass), 0);
+	pwdialog->expect(newPass);
+	QString dir = out.filePath("changed");
+	QCOMPARE(code([&]() { Database.dump(dir); }), QString());
+	checkDump(dir, 1, newPass);
+}
+
+/* A key that cannot be written: reported, and a failure entry follows */
+void test_service_stale_password::dumpFailureIsAudited()
+{
+	QSqlQuery q;
+	QVERIFY(q.exec("UPDATE private_keys SET private='AAAA'"));
+	warning->expectMessage("");
+	Database.dump(out.filePath("broken"));
+	AuditEntry e = AuditLog::entries().last();
+	QCOMPARE(e.action, QString("database.dump"));
+	QCOMPARE(e.result, QString("failure"));
+	QCOMPARE(e.errorCode, QString("incomplete_dump"));
+}
+
+/* PKCS#8 encrypted as clipboard format is written with the database
+ * password, never with an empty one */
+void test_service_stale_password::clipboardAfterCancelledPrompt()
+{
+	reopen("", pw_cancel);
+	pki_evp *key = Store.getAll<pki_evp>().first();
+	const pki_export *format = pki_export::by_id(28);
+	QVERIFY(format && format->match_all(F_PKCS8 | F_PRIVATE | F_CRYPT));
+	pwdialog->expect(dbPassword);    /* to decrypt */
+	pwdialog->expect(dbPassword);    /* to encrypt */
+	BioByteArray b;
+	QCOMPARE(code([&]() { key->pem(b, format, ExportOptions()); }), QString());
+	EVP_PKEY *pkey = PEM_read_bio_PrivateKey(
+		BioByteArray(b.byteArray()).ro(), nullptr, nullptr,
+		(void *)dbPassword);
+	QVERIFY2(pkey, "not encrypted with the database password");
+	EVP_PKEY_free(pkey);
+}
+
+XCA_SERVICE_TEST_MAIN(test_service_stale_password)
+#include "test_service_stale_password.moc"

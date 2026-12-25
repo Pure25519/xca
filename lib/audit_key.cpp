@@ -13,6 +13,7 @@
 #include "pki_evp.h"
 #include "PwDialogCore.h"
 #include "sql.h"
+#include "test_seams.h"
 
 #include <QCryptographicHash>
 #include <QDateTime>
@@ -144,6 +145,11 @@ AuditKey::Generated AuditKey::generate(const Passwd &pass)
 
 	Generated key;
 	try {
+		/* the hash before the check: a later change is found by
+		 * store() */
+		key.passHash = pki_evp::sessionHash();
+		if (!pki_evp::validateDatabasePassword(pass))
+			pki_evp::throwPasswordChanged();
 		BioByteArray pem;
 		if (!PEM_write_bio_PUBKEY(pem, pkey))
 			throw serviceError("audit_key_failed",
@@ -158,11 +164,20 @@ AuditKey::Generated AuditKey::generate(const Passwd &pass)
 		throw;
 	}
 	EVP_PKEY_free(pkey);
+#ifdef BXC_PKI_TEST_SEAMS
+	if (TestSeams::afterAuditKeyGenerated)
+		TestSeams::afterAuditKeyGenerated();
+#endif
 	return key;
 }
 
 void AuditKey::store(const Generated &key)
 {
+	Transaction;
+	TransThrow();
+	/* read from the database now, with the write lock */
+	if (key.passHash.isEmpty() || pki_evp::sessionHash() != key.passHash)
+		pki_evp::throwPasswordChanged();
 	XSqlQuery q;
 	SQL_PREPARE(q, "INSERT INTO audit_keys (key_id, created, "
 		"key_type, public_key, private, retired) "
@@ -174,6 +189,7 @@ void AuditKey::store(const Generated &key)
 	q.bindValue(4, QString::fromLatin1(key.encryptedPrivate.toBase64()));
 	q.exec();
 	throwOnError(q);
+	TransCommitThrow();
 }
 
 QString AuditKey::current()

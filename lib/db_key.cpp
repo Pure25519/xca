@@ -489,6 +489,13 @@ void db_key::changeDatabasePassword(const Passwd &pass)
 {
 	QString salt = Entropy::makeSalt();
 	QString passhash = pki_evp::sha512passwT(pass, salt);
+
+    try {
+	/* The keys are read with the write lock: one that another process
+	 * adds after that waits, and is refused there (BTD-349) */
+	Transaction;
+	TransThrow();
+	pki_evp::checkSessionPassword();
 	QList<pki_evp*> key_list = Store.sqlSELECTpki<pki_evp>(
 		"SELECT item FROM private_keys WHERE ownPass=0");
 	/* a key whose row was left out on open (BTD-95) is not in the
@@ -500,30 +507,27 @@ void db_key::changeDatabasePassword(const Passwd &pass)
 			"password is not changed").arg(q.value(0).toInt() -
 				key_list.size()));
 
-	try {
-		Transaction;
-		TransThrow();
-		foreach(pki_evp *key, key_list) {
-			EVP_PKEY *evp = key->decryptKey();
-			key->set_evp_key(evp);
-			key->encryptKey(pass.constData());
-			/* not stored: the key would stay encrypted with the
-			 * old password under the new hash (BTD-95) */
-			if (!key->sqlUpdatePrivateKey())
-				throw errorEx(tr("The private key '%1' was not "
-					"stored with the new password")
-					.arg(key->getIntName()));
-		}
-		AuditKey::reencrypt(pass);
-		Settings["pwhash"] = passhash;
-		if (!TransCommit())
-			throw errorEx(tr("The new password was not stored"));
-	} catch (...) {
+	foreach(pki_evp *key, key_list) {
+		EVP_PKEY *evp = key->decryptKey();
+		key->set_evp_key(evp);
+		key->encryptKey(pass.constData());
+		/* not stored: the key would stay encrypted with the
+		 * old password under the new hash (BTD-95) */
+		if (!key->sqlUpdatePrivateKey())
+			throw errorEx(tr("The private key '%1' was not "
+				"stored with the new password")
+				.arg(key->getIntName()));
+	}
+	AuditKey::reencrypt(pass);
+	Settings["pwhash"] = passhash;
+	if (!TransCommit())
+		throw errorEx(tr("The new password was not stored"));
+    } catch (...) {
 		/* The nested settings::set() changed memory before the
 		 * outer commit failed: read the settings again (BTD-142) */
 		Settings.clear();
 		throw;
-	}
+    }
 	/* the session's key context from now on (BTD-72) */
 	if (KeyContext *keys = KeyContext::session()) {
 		keys->passHash = passhash;

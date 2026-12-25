@@ -61,10 +61,62 @@ Passwd pki_evp::sessionPassword()
 	return keys ? keys->password : Passwd();
 }
 
+/* The hash as it is stored now, not as it was when the session began:
+ * another process may have changed the password since (BTD-349). A hash in
+ * an older form than "T" was not written by a password change; for it the
+ * session has the new form (database_model::pwhashUpgrade()) */
 QString pki_evp::sessionHash()
 {
 	KeyContext *keys = KeyContext::session();
-	return keys ? keys->passHash : QString();
+	if (!keys || keys->passHash.isEmpty())
+		return QString();
+	XSqlQuery q;
+	SQL_PREPARE(q, "SELECT value FROM settings WHERE key_='pwhash'");
+	q.exec();
+	QString stored = q.first() ? q.value(0).toString() : QString();
+	return stored.startsWith("T") ? stored : keys->passHash;
+}
+
+void pki_evp::throwPasswordChanged()
+{
+	throw serviceError("database_password_changed", tr(
+		"Another program has changed the password of the database. "
+		"Nothing was stored; open the database again with the new "
+		"password"));
+}
+
+void pki_evp::checkSessionPassword()
+{
+	KeyContext *keys = KeyContext::session();
+	QString hash = sessionHash();
+	/* another salt of the same password is no change */
+	if (keys && hash != keys->passHash &&
+	    sha512passwT(keys->password, hash) != hash)
+		throwPasswordChanged();
+}
+
+Passwd pki_evp::databasePassword(const QString &description)
+{
+	Passwd pass = sessionPassword();
+	pass_info p(XCA_TITLE, description);
+	p.setPurpose(pass_info::DatabasePassword);
+	while (!validateDatabasePassword(pass)) {
+		if (DbTransaction::active())
+			checkSessionPassword();
+		if (PwDialogCore::execute(&p, &pass,
+				sessionHash().isEmpty()) != pw_ok)
+			throw errorEx(tr("Password input aborted"));
+	}
+	return pass;
+}
+
+/* In the transaction that stores encKey: the password must still be the one
+ * it was encrypted with, otherwise nobody could open the key (BTD-349) */
+void pki_evp::checkPasswordHash() const
+{
+	if (ownPass == ptCommon && !encHash.isEmpty() &&
+	    encHash != sessionHash())
+		throwPasswordChanged();
 }
 
 void pki_evp::init()
@@ -116,6 +168,14 @@ bool pki_evp::sqlUpdatePrivateKey()
 	q.bindValue(1, ownPass);
 	q.bindValue(2, sqlItemId);
 	AffectedItems(sqlItemId);
+	try {
+		checkPasswordHash();
+	} catch (...) {
+		/* the stored one counts */
+		encKey.fill(0);
+		encKey.clear();
+		throw;
+	}
 	bool ok = q.exec();
 
 	encKey.fill(0);
@@ -566,16 +626,7 @@ EVP_PKEY *pki_evp::tryDecryptKey() const
 	} else if (ownPass == ptBogus) { // BOGUS pass
 		ownPassBuf = "Bogus";
 	} else {
-		ownPassBuf = sessionPassword();
-		pass_info p(XCA_TITLE, tr("Please enter the database password for decrypting the key '%1'").arg(getIntName()));
-		p.setPurpose(pass_info::DatabasePassword);
-		while (!validateDatabasePassword(ownPassBuf)) {
-			ret = PwDialogCore::execute(&p, &ownPassBuf,
-							sessionHash().isEmpty());
-			if (ret != 1)
-				throw errorEx(tr("Password input aborted"),
-						getClassName());
-		}
+		ownPassBuf = databasePassword(tr("Please enter the database password for decrypting the key '%1'").arg(getIntName()));
 	}
 	QByteArray myencKey = getEncKey();
 	qDebug() << "myencKey.size()"<<myencKey.size();
@@ -901,6 +952,7 @@ void pki_evp::encryptKey(const char *password)
 	Passwd ownPassBuf;
 
 	pki_openssl_error();
+	encHash.clear();
 	/* This key has its own, private password */
 	if (ownPass == ptPrivate) {
 		int ret;
@@ -921,17 +973,11 @@ void pki_evp::encryptKey(const char *password)
 			ownPassBuf = password;
 			pki_openssl_error();
 		} else {
-			int ret = 0;
-			ownPassBuf = sessionPassword();
-			pass_info p(XCA_TITLE, tr("Please enter the database password for encrypting the key"));
-			p.setPurpose(pass_info::DatabasePassword);
-			while (!validateDatabasePassword(ownPassBuf)) {
-				ret = PwDialogCore::execute(&p, &ownPassBuf,
-							sessionHash().isEmpty());
-				if (ret != 1)
-					throw errorEx("Password input aborted",
-							getClassName());
-			}
+			/* A change after this hash is read is found when the
+			 * key is stored */
+			QString hash = sessionHash();
+			ownPassBuf = databasePassword(tr("Please enter the database password for encrypting the key"));
+			encHash = hash;
 		}
 	}
 
@@ -1007,6 +1053,7 @@ QSqlError pki_evp::insertSqlData()
 	if (isPubKey())
 		return QSqlError();
 
+	checkPasswordHash();
 	SQL_PREPARE(q, "INSERT INTO private_keys (item, ownPass, private) "
 		  "VALUES (?, ?, ?)");
 	q.bindValue(0, sqlItemId);
@@ -1070,6 +1117,20 @@ int PEM_write_bio_PrivateKey_traditional(BIO *bp, EVP_PKEY *x,
 			pem.toLatin1(), bp, (char*)x, enc, kstr, klen, cb, u);
 }
 
+/* The database password for a private key that leaves the database under
+ * it. An empty one protects nothing: refused (BTD-349) */
+Passwd pki_evp::dumpPassword()
+{
+	Passwd pass = databasePassword(tr("Please enter the database password. "
+			"It encrypts the private keys that are written"));
+	if (pass.isEmpty())
+		throw serviceError("missing_password", tr("The password of the "
+			"database is empty and cannot protect the private keys "
+			"that are written. Set a password for the database, or "
+			"export the keys with a password"));
+	return pass;
+}
+
 bool pki_evp::pem(BioByteArray &b, const pki_export *xport,
 			const ExportOptions &opts)
 {
@@ -1085,10 +1146,18 @@ bool pki_evp::pem(BioByteArray &b, const pki_export *xport,
 		const EVP_CIPHER *algo = xport->match_all(F_CRYPT) ?
 			EVP_aes_256_cbc() : NULL;
 		pkey = decryptKeyForExport(opts);
-		Passwd passwd = sessionPassword();
-		int ok = PEM_write_bio_PrivateKey(b, pkey, algo,
+		int ok;
+		try {
+			Passwd passwd;
+			if (algo)
+				passwd = dumpPassword();
+			ok = PEM_write_bio_PrivateKey(b, pkey, algo,
 					 passwd.constUchar(), passwd.size(),
 					 NULL, NULL);
+		} catch (...) {
+			EVP_PKEY_free(pkey);
+			throw;
+		}
 		EVP_PKEY_free(pkey);
 		export_check(ok, "PEM_write_bio_PrivateKey", what());
 	} else
@@ -1176,9 +1245,7 @@ void pki_evp::writeDefault(const QString &dirname) const
 		}
 		/* PKCS#8 PBES2, not the RFC 1423 encryption of writeKey()
 		 * (BTD-52) */
-		Passwd passwd = sessionPassword();
-		writePKCS8(file, passwd.isEmpty() ? NULL :
-			EVP_aes_256_cbc(), passwd, true);
+		writePKCS8(file, EVP_aes_256_cbc(), dumpPassword(), true);
 		});
 }
 
