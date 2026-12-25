@@ -711,6 +711,9 @@ ok "E the database worker is busy"
 
 
 # === F. threads that wait for the database, and a reload before a read ===================
+# the server closes a connection that is idle for 5 s: a write to it is a failed
+# check, not the end of the shell
+trap '' PIPE
 # open <n> <cert>: a kept connection that has its auth.login; say <n> <target>: a
 # request on it; hangup <n>
 open() {
@@ -780,7 +783,7 @@ open 5 auditor
 hold 6
 get "$R/verify-block" admin /v1/status &
 block=$!
-sleep 2
+sleep 1
 say 4 /v1/audit/verify
 sleep 0.5
 say 5 /v1/audit/verify
@@ -828,7 +831,7 @@ ok "F2 one verification at a time"
 # a read that waited behind a reload has the rights of the new configuration
 conf 20 auditor
 start reload
-# read at the SIGHUP; written now, since an idle connection is closed after 5 s
+# read at the SIGHUP; written now, for the idle time of the connection
 conf 20 ca-admin
 open 4 admin
 hold 6
