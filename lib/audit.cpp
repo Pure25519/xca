@@ -210,9 +210,9 @@ const QStringList &AuditParams::allowList()
 		"adopted_entries",
 		/* BTD-133: the interval a checkpoint was written with */
 		"checkpoint_interval",
-		/* BTD-351: the entries of one bulk writer it signs, if they
-		 * are more than the interval */
-		"bulk_entries",
+		/* BTD-351: of a tail longer than the interval, the entries
+		 * the signing process wrote itself */
+		"own_entries",
 	};
 	return withCheckpoints;
 }
@@ -653,6 +653,54 @@ static const char insertStatement[] =
 
 static void checkStored(const AuditEntry &e);
 
+/* The entries this process wrote itself, one after the other, since the
+ * last checkpoint (BTD-351): the hash of each covers everything before it,
+ * so an entry of the run still at its place proves that nothing before it
+ * was changed or removed since. Their number is signed when a checkpoint
+ * comes late: after a batch, a failed checkpoint or a time without the
+ * password. */
+namespace {
+class OwnRun
+{
+	static const int size = 32;	// SHA-256
+	qint64 start{};
+	QByteArray hashes{};
+	bool signedHead{};
+
+	bool holds(qint64 seq, const QByteArray &hash) const
+	{
+		return seq >= start && seq < start + hashes.size() / size &&
+			hashes.mid((seq - start) * size, size) ==
+				QByteArray::fromHex(hash);
+	}
+  public:
+	void add(const AuditEntry &e)
+	{
+		if (!hashes.isEmpty() && holds(e.seq - 1, e.prevHash)) {
+			qsizetype kept = (e.seq - start) * size;
+			/* what followed was rolled back, a checkpoint, too */
+			signedHead &= kept == hashes.size();
+			hashes.truncate(kept);
+			if (signedHead) {
+				start = e.seq - 1;
+				hashes = hashes.right(size);
+			}
+		} else {
+			start = e.seq;
+			hashes.clear();
+		}
+		hashes += QByteArray::fromHex(e.hash);
+		signedHead = e.action == AuditLog::actionCheckpoint;
+	}
+	/* how many up to head, the newest entry of the log */
+	qint64 count(const AuditEntry &head) const
+	{
+		return holds(head.seq, head.hash) ? head.seq - start + 1 : 0;
+	}
+};
+}
+static OwnRun ownRun;
+
 /* q: insertStatement, prepared */
 static void execEntry(XSqlQuery &q, const AuditEntry &e)
 {
@@ -671,6 +719,7 @@ static void execEntry(XSqlQuery &q, const AuditEntry &e)
 	q.exec();
 	throwOnError(q);
 	checkStored(e);
+	ownRun.add(e);
 }
 
 static serviceError notStored(const AuditEntry &e, const QString &why)
@@ -706,16 +755,17 @@ static void checkStored(const AuditEntry &e)
 /* What removes a stored entry later leaves no gap: the next entry takes its
  * number. A trigger on audit_log itself cannot do that unnoticed, since the
  * entry that fires it follows the removed one. No version of XCA creates
- * such objects. */
+ * such objects. By their text, not their type: SQLite takes a type in any
+ * case, and refuses a wrong one. */
 static void checkSchema(const AuditEntry &e)
 {
 	if (QSqlDatabase::database().driverName() != "QSQLITE")
 		return;
 	XSqlQuery q;
-	SQL_PREPARE(q, "SELECT type, name FROM sqlite_master WHERE "
-		"(type='trigger' AND lower(tbl_name)<>'audit_log' AND "
-			"sql LIKE '%audit_log%') OR "
-		"(type='view' AND lower(name)='audit_log')");
+	SQL_PREPARE(q, "SELECT lower(type), name FROM sqlite_master WHERE "
+		"(sql LIKE 'CREATE%TRIGGER%' AND sql LIKE '%audit_log%' AND "
+			"lower(tbl_name)<>'audit_log') OR "
+		"(sql LIKE 'CREATE%VIEW%' AND lower(name)='audit_log')");
 	q.exec();
 	throwOnError(q);
 	if (q.next())
@@ -760,14 +810,13 @@ static AuditEntry insertEntry(const ServiceContext &ctx,
 
 static AuditEntry writeCheckpoint(const ServiceContext &ctx, bool rotate,
 				bool ask, bool adopt = false,
-				bool *writing = nullptr, qint64 bulk = 0);
+				bool *writing = nullptr);
 
 /* seq of the newest checkpoint entry, 0 if there is none */
 /* The longest unsigned tail a writer with the database password leaves
  * after a checkpoint that signed interval (BTD-133): that interval, but
- * the setting is not signed. Without a signed one (no checkpoint yet, or
- * one written before BTD-133, signedInterval 0) the setting is believed
- * only up to the default, so that raising it cannot hide anything. */
+ * the setting is not signed. Without a checkpoint (signedInterval 0) the
+ * setting is believed only up to the default. */
 static int tailInterval(int signedInterval)
 {
 	if (signedInterval > 0)
@@ -776,31 +825,45 @@ static int tailInterval(int signedInterval)
 			AuditLog::defaultCheckpointInterval);
 }
 
+/* The interval a checkpoint signed, the default for one from before
+ * BTD-133, which signed none */
 static int signedInterval(const QVariantMap &checkpointParams)
 {
-	return checkpointParams.value("checkpoint_interval").toInt();
+	int n = checkpointParams.value("checkpoint_interval").toInt();
+	return n > 0 ? n : AuditLog::defaultCheckpointInterval;
 }
 
-/* The newest checkpoint: its seq, 0 for none, and the interval it
- * signed, 0 for none */
-static qint64 lastCheckpointSeq(int *interval = nullptr)
+/* The newest checkpoint: its seq, 0 for none, the interval it signed, 0
+ * for none, and its params. The database may compare without case: only
+ * the exact action is a checkpoint, as for verify() (BTD-351). */
+static qint64 lastCheckpointSeq(int *interval = nullptr,
+				QVariantMap *params = nullptr)
 {
 	XSqlQuery q;
+	qint64 seq = std::numeric_limits<qint64>::max();
 
-	SQL_PREPARE(q, "SELECT seq, params FROM audit_log WHERE action=? "
-			"ORDER BY seq DESC LIMIT 1");
-	q.bindValue(0, QString(AuditLog::actionCheckpoint));
-	q.exec();
-	throwOnError(q);
-	if (!q.next()) {
-		if (interval)
-			*interval = 0;
-		return 0;
-	}
 	if (interval)
-		*interval = signedInterval(QJsonDocument::fromJson(
-			q.value(1).toString().toUtf8()).toVariant().toMap());
-	return q.value(0).toLongLong();
+		*interval = 0;
+	SQL_PREPARE(q, "SELECT seq, action, params FROM audit_log "
+			"WHERE action=? AND seq<? ORDER BY seq DESC LIMIT 1");
+	while (true) {
+		q.bindValue(0, QString(AuditLog::actionCheckpoint));
+		q.bindValue(1, seq);
+		q.exec();
+		throwOnError(q);
+		if (!q.next())
+			return 0;
+		seq = q.value(0).toLongLong();
+		if (q.value(1).toString() == AuditLog::actionCheckpoint)
+			break;
+	}
+	QVariantMap p = QJsonDocument::fromJson(
+			q.value(2).toString().toUtf8()).toVariant().toMap();
+	if (interval)
+		*interval = signedInterval(p);
+	if (params)
+		*params = p;
+	return seq;
 }
 
 void AuditLog::setCheckpointInterval(const ServiceContext &ctx,
@@ -903,10 +966,8 @@ static void reserved(const QString &action)
 				.arg(action));
 }
 
-/* The automatic checkpoint after entry seq, if one is due; bulk: the
- * unsigned entries of a bulk writer up to seq */
-static void checkpointIfDue(const ServiceContext &ctx, qint64 seq,
-				qint64 bulk = 0)
+/* The automatic checkpoint after entry seq, if one is due */
+static void checkpointIfDue(const ServiceContext &ctx, qint64 seq)
 {
 	/* A raised setting takes effect once a checkpoint signed it, a
 	 * lowered one at once (BTD-133); a head whose checkpoint failed is
@@ -920,7 +981,7 @@ static void checkpointIfDue(const ServiceContext &ctx, qint64 seq,
 	/* insertEntry() has committed or joined the caller's transaction */
 	bool callerTransaction = DbTransaction::active();
 	try {
-		writeCheckpoint(ctx, false, false, false, &writing, bulk);
+		writeCheckpoint(ctx, false, false, false, &writing);
 	} catch (errorEx &err) {
 		/* Failed before its first write: the entry and the caller's
 		 * transaction stay, the next append() tries again. A failure
@@ -979,14 +1040,10 @@ void AuditBatch::append(const QString &action, const QString &objectType,
 	head = makeEntry(ctx, head, action, objectType, objectId,
 			contextParams(ctx, params).getValues());
 	execEntry(insert, head);
-	unsignedEntries++;
 	if (unsigned_log && head.seq >= AuditLog::checkpointInterval()) {
 		unsigned_log = false;
-		qint64 before = head.seq;
-		checkpointIfDue(ctx, before, unsignedEntries);
+		checkpointIfDue(ctx, head.seq);
 		head = headEntry();
-		if (head.seq != before)
-			unsignedEntries = 0;
 	}
 }
 
@@ -994,10 +1051,9 @@ void AuditBatch::finish()
 {
 	if (started) {
 		checkSchema(head);
-		checkpointIfDue(ctx, head.seq, unsignedEntries);
+		checkpointIfDue(ctx, head.seq);
 	}
 	started = false;
-	unsignedEntries = 0;
 }
 
 static QStringList lostEntries;
@@ -1281,15 +1337,37 @@ static bool keyAnnounced()
 	return q.next();
 }
 
+/* The seq of the newest announcement of a key, 0 for none, and the id of
+ * the first one */
+static qint64 lastAnnouncement(QString *firstKey)
+{
+	qint64 seq = 0;
+	XSqlQuery q;
+
+	SQL_PREPARE(q, "SELECT seq, action, params FROM audit_log "
+			"WHERE action=? ORDER BY seq");
+	q.bindValue(0, QString(AuditLog::actionKeyCreate));
+	q.exec();
+	throwOnError(q);
+	while (q.next()) {
+		if (q.value(1).toString() != AuditLog::actionKeyCreate)
+			continue;
+		if (!seq)
+			*firstKey = QJsonDocument::fromJson(q.value(2).toString()
+				.toUtf8()).object().value("key_id").toString();
+		seq = q.value(0).toLongLong();
+	}
+	return seq;
+}
+
 /* Everything that can fail short of a database error happens before the
  * first write: the password, the key generation, the signature. Only
  * then *writing is set and the entries are written; a failure from there
  * on rolls back the caller's transaction too (BTD-111). ask: the password
  * may be asked for (explicit checkpoints, not automatic ones). adopt: a
- * log with too long an unsigned tail may be signed (BTD-110). bulk: of the
- * tail, the entries the caller has just written in this transaction. */
+ * log with too long an unsigned tail may be signed (BTD-110). */
 static AuditEntry writeCheckpoint(const ServiceContext &ctx, bool rotate,
-			bool ask, bool adopt, bool *writing, qint64 bulk)
+				bool ask, bool adopt, bool *writing)
 {
 	AuditEntry prev = headEntry();
 	if (!prev.seq)
@@ -1298,17 +1376,33 @@ static AuditEntry writeCheckpoint(const ServiceContext &ctx, bool rotate,
 	/* the password first: without it the export reads only */
 	Passwd pass = AuditKey::password(ask);
 	int signedN = 0;
-	qint64 last = lastCheckpointSeq(&signedN);
+	QVariantMap lastParams;
+	qint64 last = lastCheckpointSeq(&signedN, &lastParams);
 	checkUnsignedTail(last ? last : 1);
 	QString key = AuditKey::current();
 	if (key.isEmpty() && keyAnnounced())
 		throw serviceError("audit_key_missing", QObject::tr(
 			"The audit key that signs the checkpoints is missing "
 			"or retired; run --audit-verify"));
+	/* Another key than the one the chain leads to: its checkpoint would
+	 * make verify() fail for good, adopted or not (BTD-351) */
+	QString signer;
+	qint64 announced = lastAnnouncement(&signer);
+	if (last) {
+		signer = lastParams.value("next_key_id").toString();
+		if (signer.isEmpty())
+			signer = lastParams.value("key_id").toString();
+	}
+	if (!key.isEmpty() && key != signer)
+		throw serviceError("audit_key_missing", QObject::tr(
+			"The audit log does not lead to the current audit key; "
+			"entries that announced it may have been deleted. Run "
+			"--audit-verify"));
 	/* A log longer than any writer with the password leaves unsigned:
 	 * checkpoints may have been deleted, with the keys or without
 	 * (BTD-351). Only an explicit adoption signs it, and records that it
-	 * did. A bulk writer signs how many of the entries are its own. */
+	 * did. An announcement and its checkpoint are written together, so
+	 * one without the other proves the deletion. */
 	qint64 anchored = 0;
 	BaselineEnd baseline;
 	if (last)
@@ -1319,9 +1413,12 @@ static AuditEntry writeCheckpoint(const ServiceContext &ctx, bool rotate,
 			return baseline.add(e);
 		});
 	qint64 tail = unanchoredTail(prev.seq, anchored, baseline.seq);
-	bool tooLong = tailTooLong(tail, signedN);
-	bool bulky = tooLong && !tailTooLong(tail - bulk, signedN);
-	bool adopts = tooLong && !bulky;
+	bool orphan = announced > last;
+	/* What this process wrote itself is no gap; a first key is stricter,
+	 * AuditBatch announces it in time */
+	qint64 own = key.isEmpty() ? 0 : qMin(ownRun.count(prev), tail);
+	bool late = tailTooLong(tail, signedN);
+	bool adopts = orphan || (late && tailTooLong(tail - own, signedN));
 	if (adopts && !adopt)
 		throw serviceError("audit_checkpoint_missing",
 			QObject::tr("%1 audit entries were never signed by a "
@@ -1343,8 +1440,8 @@ static AuditEntry writeCheckpoint(const ServiceContext &ctx, bool rotate,
 	AuditParams extra;
 	if (adopts && !first)
 		extra.set("adopted_entries", tail);
-	if (bulky)
-		extra.set("bulk_entries", bulk);
+	if (late && !adopts)
+		extra.set("own_entries", own);
 	AuditEntry e = first ?
 		makeCheckpoint(ctx, prev, fresh.id, &fresh, QString(), pass,
 				extra) :
@@ -1557,8 +1654,9 @@ class CheckpointCheck
 	QString signer{}, reason{};
 	qint64 anchored{}, lastValid{}, entries{};
 	int interval{};		// signed by the last valid checkpoint
-	int announcements{};	// after the last valid checkpoint
-	bool adopted{};		// by the one of them for the first key
+	qint64 announcedSeq{};	// the newest since the last valid checkpoint
+	bool adopted{};		// by that one, for the first key
+	bool orphan{};		// one without the checkpoint after it
 	BaselineEnd baseline{};
 
 	void gap(qint64 last, bool adopts)
@@ -1571,18 +1669,14 @@ class CheckpointCheck
 		if (adopts)
 			r.adoptedEntries += last - g.firstSeq + 1;
 	}
-	/* The interval the writer of checkpoint p had to keep; without a
-	 * signed one before p the one p signs, up to the default, not the
-	 * setting of today */
+	/* The interval the writer of checkpoint p had to keep; for the
+	 * first one that p signs, up to the default, not the setting of
+	 * today */
 	bool tooLong(qint64 tail, const QVariantMap &p) const
 	{
-		int own = signedInterval(p);
-		int n = AuditLog::defaultCheckpointInterval;
-		if (interval > 0)
-			n = qMin(interval, AuditLog::maxCheckpointInterval);
-		else if (own > 0)
-			n = qMin(own, n);
-		return tail > n + 1;
+		return tailTooLong(tail, interval > 0 ? interval :
+			qMin(signedInterval(p),
+				AuditLog::defaultCheckpointInterval));
 	}
 
 	void keyCreate(const AuditEntry &e)
@@ -1600,11 +1694,8 @@ class CheckpointCheck
 			reason = "checkpoint_key";
 			return;
 		}
-		announcements++;
-		if (adopts) {
-			gap(e.seq - 1, true);
-			adopted = true;
-		}
+		announcedSeq = e.seq;
+		adopted = adopts;
 		announced[id] = pem;
 		/* the first key is trusted on first use */
 		if (signer.isEmpty()) {
@@ -1632,20 +1723,21 @@ class CheckpointCheck
 			reason = "checkpoint_hash";
 		else if (!next.isEmpty() && !announced.contains(next))
 			reason = "checkpoint_key";
-		/* the announcements the checkpoint came with do not count */
-		qint64 tail = unanchoredTail(n, anchored, baseline.seq) -
-				announcements;
+		qint64 tail = unanchoredTail(n, anchored, baseline.seq);
 		bool adopts = p.contains("adopted_entries");
 		if (reason.isEmpty() && adopts &&
 		    p.value("adopted_entries").toLongLong() != tail)
 			reason = "checkpoint_key";
 		if (!reason.isEmpty())
 			return;
-		if (adopts || (!adopted && tooLong(tail -
-				p.value("bulk_entries").toLongLong(), p)))
-			gap(n - announcements, adopts);
-		announcements = 0;
-		adopted = false;
+		/* the announcement written with the checkpoint does not count */
+		int with = !adopts && announcedSeq == n;
+		adopts |= with && adopted;
+		if (adopts || orphan || tooLong(tail - with -
+				p.value("own_entries").toLongLong(), p))
+			gap(n - with, adopts);
+		announcedSeq = 0;
+		adopted = orphan = false;
 		anchored = n;
 		lastValid = e.seq;
 		r.lastCheckpointHash = e.hash;
@@ -1670,6 +1762,8 @@ class CheckpointCheck
 		baseline.add(e);
 		if (!reason.isEmpty())
 			return;
+		if (announcedSeq && e.action != AuditLog::actionCheckpoint)
+			orphan = true;
 		if (e.action == AuditLog::actionKeyCreate)
 			keyCreate(e);
 		else if (e.action == AuditLog::actionCheckpoint)
@@ -1692,7 +1786,8 @@ class CheckpointCheck
 		bool unannounced = false;
 		for (const QString &key : keys)
 			unannounced |= !announced.contains(key);
-		if (unannounced || tailTooLong(unanchoredTail(entries,
+		/* a checkpoint would have cleared announcedSeq */
+		if (unannounced || announcedSeq || tailTooLong(unanchoredTail(entries,
 					anchored, baseline.seq), interval)) {
 			r.firstBrokenSeq = anchored + 1;
 			r.reason = "checkpoint_missing";

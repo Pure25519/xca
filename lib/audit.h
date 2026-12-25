@@ -77,8 +77,10 @@
  * older copy and has grown again. Without the database password
  * append() writes no checkpoint (the next append() tries again) and the
  * export exports without a new checkpoint; a log written that way for
- * more than interval + 1 entries fails verify() with checkpoint_missing
- * and needs adoptUnanchored().
+ * more than interval + 1 entries fails verify() with checkpoint_missing.
+ * The process that wrote the entries, one after the other, still signs them
+ * once it has the password (own_entries in the checkpoint), if the log has
+ * a key; any other needs adoptUnanchored().
  *
  * The writer reads every entry back before its transaction ends and, on
  * SQLite, refuses a schema that can remove entries later: a trigger on
@@ -325,7 +327,8 @@ class AuditVerifyPins
 
 /* A stretch longer than the checkpoint interval allows that no checkpoint
  * signed in time (BTD-351): written without the database password, or its
- * checkpoints were deleted */
+ * checkpoints were deleted. A version before BTD-351 also left one for a
+ * bulk writer and, before BTD-133, for an interval above the default. */
 class AuditCheckpointGap
 {
   public:
@@ -575,8 +578,7 @@ class AuditLog
  * insert prepared once; whether a checkpoint is due is decided by
  * finish(). Only a log without any checkpoint is signed on the way, so
  * that its first key never meets a tail longer than the interval
- * (BTD-110); the checkpoint of finish() signs the number of entries of the
- * batch as bulk_entries if they are more than the interval (BTD-351).
+ * (BTD-110); with a key the checkpoint of finish() signs own_entries.
  * Nothing else may write an entry between append() calls. */
 class AuditBatch
 {
@@ -591,7 +593,6 @@ class AuditBatch
 	XSqlQuery insert{};
 	AuditEntry head{};
 	bool started{}, unsigned_log{};
-	qint64 unsignedEntries{};	// of this batch
 };
 
 /* Failure entries of service calls inside a caller-owned transaction

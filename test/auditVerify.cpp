@@ -112,6 +112,11 @@ void test_main::auditVerifyIntactAndBroken()
 		cp->setText(seq + ":" + hash);
 		press(dlg, "btn_verify");
 		QCOMPARE(value(dlg, "ok"), QString("OK"));
+		QCOMPARE(value(dlg, "pinWarning"), QString("number and hash"));
+		cp->setText(seq);
+		press(dlg, "btn_verify");
+		QCOMPARE(value(dlg, "ok"), QString("OK"));
+		QVERIFY(value(dlg, "pinWarning").startsWith("number only"));
 		cp->setText(seq + ":" + QString(64, '0'));
 		press(dlg, "btn_verify");
 		QCOMPARE(value(dlg, "reason"), QString("checkpoint_replaced"));

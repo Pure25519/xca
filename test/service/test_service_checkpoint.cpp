@@ -171,6 +171,14 @@ class test_service_checkpoint : public ServiceTestCase
 	void deletedCheckpointsNotSignedOver_data();
 	void deletedCheckpointsNotSignedOver();
 	void gapOfEarlierVersion();
+	void lateCheckpoint_data();
+	void lateCheckpoint();
+	void ownEntriesHideNoGap();
+	void adoptionBeforeRotation();
+	void orphanAnnouncement();
+	void adoptionNeedsKeyOfChain_data();
+	void adoptionNeedsKeyOfChain();
+	void checkpointInOtherCase();
 	void droppedEntryFails_data();
 	void droppedEntryFails();
 	void droppedCheckpointFails();
@@ -618,11 +626,8 @@ void test_service_checkpoint::unusableKeyKeepsChange()
 			.toInt(), 1);
 	QCOMPARE(byAction(AuditLog::actionCheckpoint).size(), 1);
 	QCOMPARE(AuditLog::entries().size(), 9);
-	/* An explicit checkpoint reports the stretch that grew meanwhile
-	 * (BTD-351), the adoption the key */
-	QCOMPARE(errorCode([&]() { AuditLog::checkpoint(ctx); }),
-		QString("audit_checkpoint_missing"));
-	QVERIFY(errorCode([&]() { AuditLog::adoptUnanchored(ctx); })
+	/* An explicit checkpoint reports it */
+	QVERIFY(errorCode([&]() { AuditLog::checkpoint(ctx); })
 			.contains("decrypt"));
 }
 
@@ -1816,10 +1821,10 @@ void test_service_checkpoint::failedCheckpointNotRetried()
 	QCOMPARE(byAction(AuditLog::actionCheckpoint).size(), 1);
 
 	if (state == "key") {
-		/* Repaired: the adoption signs (BTD-351), and the automatic
+		/* Repaired: an explicit checkpoint signs, and the automatic
 		 * ones resume from the new head */
 		sql(QString("UPDATE audit_keys SET private='%1'").arg(stored));
-		AuditLog::adoptUnanchored(ctx);
+		AuditLog::checkpoint(ctx);
 		appendSample(2);
 		QCOMPARE(byAction(AuditLog::actionCheckpoint).size(), 3);
 		AuditVerifyResult r = AuditLog::verify();
@@ -2177,8 +2182,11 @@ void test_service_checkpoint::pinCheckpointText()
 void test_service_checkpoint::deletedCheckpointsNotSignedOver_data()
 {
 	QTest::addColumn<bool>("all");
-	QTest::newRow("all but the first") << false;
-	QTest::newRow("all") << true;
+	QTest::addColumn<int>("setting");
+	QTest::newRow("all but the first") << false << 5;
+	QTest::newRow("all") << true << 5;
+	/* the setting is not signed */
+	QTest::newRow("all, interval raised") << true << 100;
 }
 
 /* BTD-351: the checkpoints are deleted, an entry is changed and the chain
@@ -2189,6 +2197,7 @@ void test_service_checkpoint::deletedCheckpointsNotSignedOver_data()
 void test_service_checkpoint::deletedCheckpointsNotSignedOver()
 {
 	QFETCH(bool, all);
+	QFETCH(int, setting);
 
 	Settings["audit_checkpoint_interval"] = 5;
 	appendSample(25);
@@ -2200,6 +2209,7 @@ void test_service_checkpoint::deletedCheckpointsNotSignedOver()
 		"seq=(SELECT MAX(seq) - 3 FROM audit_log)");
 	renumber();
 	recomputeFrom(1);
+	Settings["audit_checkpoint_interval"] = setting;
 	int left = all ? 0 : 1;
 	QCOMPARE(AuditLog::verify().reason, QString("checkpoint_missing"));
 
@@ -2290,6 +2300,173 @@ void test_service_checkpoint::gapOfEarlierVersion()
 	QCOMPARE(r.adoptedEntries, qint64(0));
 }
 
+void test_service_checkpoint::lateCheckpoint_data()
+{
+	QTest::addColumn<QString>("cause");
+	QTest::newRow("database error") << "error";
+	QTest::newRow("no password") << "password";
+	QTest::newRow("entry of another process") << "other";
+}
+
+/* BTD-351: the checkpoint is due when the tail has reached its limit. One
+ * that is missed there for an honest reason must not leave a log that only
+ * an adoption signs. The older tests (failureEntryKeepsErrorCode(),
+ * noPasswordKeepsEntry()) miss the first checkpoint of a log, which has one
+ * entry to spare. */
+void test_service_checkpoint::lateCheckpoint()
+{
+	QFETCH(QString, cause);
+
+	Settings["audit_checkpoint_interval"] = 2;
+	appendSample(2);
+	QCOMPARE(byAction(AuditLog::actionCheckpoint).size(), 1);
+	appendSample(1);
+	if (cause == "error") {
+		sql(QString("CREATE TRIGGER fault BEFORE INSERT ON audit_log "
+			"WHEN NEW.action='%1' BEGIN "
+			"SELECT RAISE(ABORT, 'BTD-351'); END")
+			.arg(AuditLog::actionCheckpoint));
+		appendSample(4);
+		sql("DROP TRIGGER fault");
+	} else if (cause == "password") {
+		KeyContext::session()->password.cleanse();
+		appendSample(8);
+		KeyContext::session()->password = dbPassword;
+	} else {
+		forgeEntry("key.generate", "1", QVariantMap());
+	}
+	QCOMPARE(byAction(AuditLog::actionCheckpoint).size(), 1);
+	appendSample(1);
+	QList<AuditEntry> cps = byAction(AuditLog::actionCheckpoint);
+	QCOMPARE(cps.size(), 2);
+	QVERIFY(cps[1].params.value("own_entries").toLongLong() > 0);
+	appendSample(5);
+	AuditVerifyResult r = AuditLog::verify();
+	QVERIFY2(r.ok(), r.toJson().constData());
+	QVERIFY2(r.gaps.isEmpty(), r.toJson().constData());
+}
+
+/* Own entries do not carry along a stretch from before them, and a change
+ * before them ends the run of a process that goes on */
+void test_service_checkpoint::ownEntriesHideNoGap()
+{
+	Settings["audit_checkpoint_interval"] = 3;
+	appendSample(3);
+	KeyContext::session()->password.cleanse();
+	appendSample(10);
+	sql("UPDATE audit_log SET actor='os:mallory' WHERE seq=8");
+	recomputeFrom(1);
+	KeyContext::session()->password = dbPassword;
+	appendSample(8);
+	QCOMPARE(byAction(AuditLog::actionCheckpoint).size(), 1);
+	QCOMPARE(errorCode([&]() { AuditLog::checkpoint(ctx); }),
+		QString("audit_checkpoint_missing"));
+}
+
+/* Two gaps, then a rotation: the numbers add up */
+void test_service_checkpoint::adoptionBeforeRotation()
+{
+	Settings["audit_checkpoint_interval"] = 3;
+	appendSample(3);
+	qint64 adopted = 0;
+	for (int i = 1; i <= 2; i++) {
+		for (int n = 0; n < 6 + i; n++)
+			forgeEntry("key.generate", "1", QVariantMap());
+		AuditEntry cp = AuditLog::adoptUnanchored(ctx);
+		adopted += cp.params.value("adopted_entries").toLongLong();
+		AuditLog::rotateKey(ctx);
+		appendSample(7);
+		AuditVerifyResult r = AuditLog::verify();
+		QVERIFY2(r.ok(), r.toJson().constData());
+		QCOMPARE(r.gaps.size(), i);
+		QVERIFY(r.gaps[i - 1].adopted);
+		QCOMPARE(r.gaps[i - 1].lastSeq, cp.seq - 1);
+		QCOMPARE(r.adoptedEntries, adopted);
+		QCOMPARE(r.auditKeys.size(), i + 1);
+	}
+}
+
+/* The log ends with the announcement of the first key: its checkpoint and
+ * everything after it is gone */
+void test_service_checkpoint::orphanAnnouncement()
+{
+	appendSample(2);
+	AuditLog::checkpoint(ctx);
+	appendSample(2);
+	sql("DELETE FROM audit_log WHERE seq > 3");
+	AuditVerifyResult r = AuditLog::verify();
+	QCOMPARE(r.reason, QString("checkpoint_missing"));
+	QCOMPARE(errorCode([&]() { AuditLog::checkpoint(ctx); }),
+		QString("audit_checkpoint_missing"));
+	AuditLog::adoptUnanchored(ctx);
+	r = AuditLog::verify();
+	QVERIFY2(r.ok(), r.toJson().constData());
+	QCOMPARE(r.adoptedEntries, qint64(3));
+}
+
+void test_service_checkpoint::adoptionNeedsKeyOfChain_data()
+{
+	QTest::addColumn<bool>("rotated");
+	QTest::newRow("announcement deleted") << false;
+	QTest::newRow("rotation deleted") << true;
+}
+
+/* A signature of a key the chain does not lead to would make the log
+ * invalid for good */
+void test_service_checkpoint::adoptionNeedsKeyOfChain()
+{
+	QFETCH(bool, rotated);
+
+	appendSample(2);
+	AuditEntry cp = AuditLog::checkpoint(ctx);
+	if (rotated) {
+		AuditLog::rotateKey(ctx);
+		sql(QString("DELETE FROM audit_log WHERE seq > %1")
+			.arg(cp.seq));
+	} else {
+		removeCheckpoints(false);
+	}
+	int entries = AuditLog::entries().size();
+	QCOMPARE(AuditLog::verify().reason, QString("checkpoint_missing"));
+	QCOMPARE(errorCode([&]() { AuditLog::adoptUnanchored(ctx); }),
+		QString("audit_key_missing"));
+	QCOMPARE(errorCode([&]() { AuditLog::checkpoint(ctx); }),
+		QString("audit_key_missing"));
+	QCOMPARE(AuditLog::entries().size(), entries);
+}
+
+/* A column that compares without case makes "Audit.checkpoint" a
+ * checkpoint for a query, but not for verify() */
+void test_service_checkpoint::checkpointInOtherCase()
+{
+	Settings["audit_checkpoint_interval"] = 5;
+	appendSample(25);
+	QList<AuditEntry> cps = byAction(AuditLog::actionCheckpoint);
+	sql(QString("DELETE FROM audit_log WHERE action='%1' AND seq > %2")
+		.arg(AuditLog::actionCheckpoint).arg(cps[0].seq));
+	QString ddl = sqlValue("SELECT sql FROM sqlite_master WHERE "
+				"name='audit_log' AND type='table'").toString();
+	QString nocase = ddl;
+	nocase.replace(QRegularExpression("(\\baction\\b[^,]*)"),
+			"\\1 COLLATE NOCASE");
+	QVERIFY(nocase != ddl);
+	sql("CREATE TEMP TABLE copy AS SELECT * FROM audit_log");
+	sql("DROP TABLE audit_log");
+	sql(nocase);
+	sql("INSERT INTO audit_log SELECT * FROM copy");
+	sql("DROP TABLE copy");
+	renumber();
+	QString fake = QString(AuditLog::actionCheckpoint).replace(0, 1, "A");
+	sql(QString("UPDATE audit_log SET action='%1' WHERE "
+		"seq=(SELECT MAX(seq) - 1 FROM audit_log)").arg(fake));
+	recomputeFrom(1);
+	QCOMPARE(sqlValue(QString("SELECT COUNT(*) FROM audit_log WHERE "
+		"action='%1'").arg(AuditLog::actionCheckpoint)).toInt(), 2);
+	appendSample(8);
+	QCOMPARE(byAction(AuditLog::actionCheckpoint).size(), 1);
+	QCOMPARE(AuditLog::verify().reason, QString("checkpoint_missing"));
+}
+
 void test_service_checkpoint::droppedEntryFails_data()
 {
 	QTest::addColumn<QString>("trigger");
@@ -2371,6 +2548,13 @@ void test_service_checkpoint::removingSchemaFails_data()
 		"CREATE TRIGGER btd351 AFTER INSERT ON items BEGIN DELETE FROM "
 		"Audit_Log WHERE action='key.export_private' AND "
 		"seq=(SELECT MAX(seq) FROM \"audit_log\"); END" };
+	/* SQLite takes the type in any case */
+	QTest::newRow("trigger of type TRIGGER") << QStringList {
+		"CREATE TRIGGER btd351 AFTER INSERT ON items BEGIN DELETE FROM "
+		"audit_log WHERE seq=(SELECT MAX(seq) FROM audit_log); END",
+		"PRAGMA writable_schema=ON",
+		"UPDATE sqlite_master SET type='TRIGGER' WHERE name='btd351'",
+		"PRAGMA writable_schema=OFF" };
 	QTest::newRow("view") << QStringList {
 		"ALTER TABLE audit_log RENAME TO a_log",
 		"CREATE VIEW audit_log AS SELECT * FROM a_log",

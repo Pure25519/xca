@@ -30,6 +30,8 @@ static const QList<QPair<QString, const char *> > fields {
 		"Last valid checkpoint") },
 	{ "lastCheckpointHash", QT_TRANSLATE_NOOP("AuditVerify",
 		"Hash of the last valid checkpoint") },
+	{ "pinWarning", QT_TRANSLATE_NOOP("AuditVerify",
+		"Pinned checkpoint") },
 	{ "checkpointGaps", QT_TRANSLATE_NOOP("AuditVerify",
 		"Entries not signed in time") },
 	{ "unanchoredEntries", QT_TRANSLATE_NOOP("AuditVerify",
@@ -123,6 +125,10 @@ void AuditVerify::display(const AuditVerifyResult &r)
 	values["lastCheckpointSeq"]->setText(seqText(r.lastCheckpointSeq));
 	values["lastCheckpointHash"]->setText(r.lastCheckpointHash.isEmpty() ?
 		tr("none") : QString::fromLatin1(r.lastCheckpointHash));
+	values["pinWarning"]->setText(r.pins.minCheckpoint <= 0 ? tr("none") :
+		r.pins.checkpointHash.isEmpty() ? tr("number only: a log that "
+			"was cut off and has grown again passes") :
+			tr("number and hash"));
 	QStringList gaps;
 	for (const AuditCheckpointGap &g : r.gaps)
 		gaps << QString("%1-%2%3").arg(g.firstSeq).arg(g.lastSeq)
