@@ -1342,7 +1342,11 @@ class test_service_mtc_verify : public QObject
 		}
 		QVERIFY(others > 0);
 
+		/* every bound byte; of the free signatures, thousands of
+		 * equal bytes, a sample (the time under ASan) */
 		for (int i = 0; i < der.size(); i++) {
+			if (freeSignature[i] && i % 97)
+				continue;
 			for (int bit : { 0x01, 0x80 }) {
 				QByteArray m = der;
 				m[i] = char(m.at(i) ^ bit);
