@@ -296,3 +296,63 @@ void test_main::fewLibraryQuestions()
 	QCOMPARE(driver.texts.size(), 3);
 	QVERIFY(!marker.loaded());
 }
+
+/* The length of a name in the database does not widen the main window,
+ * and the tooltip stays readable */
+void test_main::longLibraryNameKeepsWindow()
+{
+	openDB();
+	QLabel *l = mainwin->findChild<QLabel *>("dlg_main_auditNotice");
+	QVERIFY(l);
+	QVERIFY(reopenWith(pwdialog, QString(20000, 'x')));
+	QVERIFY(!l->isHidden());
+	QVERIFY2(l->minimumSizeHint().width() < 700,
+		CCHAR(QString::number(l->minimumSizeHint().width())));
+	QCoreApplication::processEvents();
+	QVERIFY2(mainwin->minimumSizeHint().width() < 1500,
+		CCHAR(QString::number(mainwin->minimumSizeHint().width())));
+	QVERIFY2(l->toolTip().size() < 2000,
+		CCHAR(QString::number(l->toolTip().size())));
+	/* the start of the message and its end */
+	QVERIFY(l->toolTip().contains("xxx"));
+	QVERIFY(l->toolTip().contains("token_library_refused"));
+}
+
+/* A notice does not replace an earlier one of the same open database */
+void test_main::noticesAreCollected()
+{
+	openDB();
+	QLabel *l = mainwin->findChild<QLabel *>("dlg_main_auditNotice");
+	QVERIFY(l);
+	QVERIFY(reopenWith(pwdialog, "one.so\ntwo.so"));
+	QVERIFY(l->toolTip().contains("one.so"));
+	QVERIFY(l->toolTip().contains("two.so"));
+	QVERIFY2(l->text().contains("one.so") && l->text().endsWith("(+1)"),
+		CCHAR(l->text()));
+
+	/* the same one again is no new one */
+	mainwin->showAuditNotice("Audit checkpoint skipped");
+	mainwin->showAuditNotice("Audit checkpoint skipped");
+	QVERIFY2(l->text().endsWith("(+2)"), CCHAR(l->text()));
+	QVERIFY(l->toolTip().contains("one.so"));
+	QVERIFY(l->toolTip().contains("Audit checkpoint skipped"));
+
+	/* a long list: the tooltip names the first ones and the number */
+	for (int i = 0; i < 1000; i++)
+		mainwin->showAuditNotice(QString("notice %1").arg(i));
+	QVERIFY(l->text().endsWith("(+1002)"));
+	QVERIFY(l->toolTip().contains("one.so"));
+	QVERIFY(l->toolTip().size() < 20000);
+
+	mainwin->close_database();
+	QVERIFY(l->isHidden() && l->text().isEmpty());
+	QVERIFY(l->toolTip().isEmpty());
+
+	/* nothing of the last database is left */
+	pwdialog->setExpectations(QList<pw_expect*>{
+		new pw_expect("testdbpass", pw_ok),
+	});
+	Database.open("testdb.xdb");
+	mainwin->showAuditNotice("later");
+	QCOMPARE(l->text(), QString("later"));
+}

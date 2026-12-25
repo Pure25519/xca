@@ -129,6 +129,8 @@ class test_main: public QObject
 	void optionsAcceptLibrary();
 	void libraryNamesAreNoMarkup();
 	void fewLibraryQuestions();
+	void longLibraryNameKeepsWindow();
+	void noticesAreCollected();
 
 	/* policy.cpp */
 	void issueRefusedByPolicy();
