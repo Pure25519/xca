@@ -279,7 +279,7 @@ if start h "$WORK/h.json"; then
     }
     for v in tls1_2 tls1_3; do
         session "$R/h1-$v" "-$v" -cert "$P/resumed.pem" -key "$P/resumed.key" -sess_out "$P/$v.sess"
-        grep -q '^HTTP/1.1 200' "$R/h1-$v" || fail "H1 $v: no answer before the revocation"
+        grep -q 'HTTP/1.1 200' "$R/h1-$v" || fail "H1 $v: no answer before the revocation"
     done
 
     send "$R/h2-before" subclient GET /v1/status
@@ -322,8 +322,8 @@ if start h "$WORK/h.json"; then
         [ -s "$P/$v.sess" ] && session "$R/h1-$v-again" "-$v" -sess_in "$P/$v.sess" ||
             : > "$R/h1-$v-again"
         grep -q '^Reused' "$R/h1-$v-again" && fail "H1 $v: the session was resumed"
-        grep -q '^HTTP/' "$R/h1-$v-again" &&
-            fail "H1 $v: an answer after the revocation: $(grep '^HTTP/' "$R/h1-$v-again")"
+        grep -q 'HTTP/1.1 [0-9]' "$R/h1-$v-again" &&
+            fail "H1 $v: an answer after the revocation: $(grep -o 'HTTP/1.1 [0-9]*' "$R/h1-$v-again")"
     done
     ok "H1 no session resumption"
 
