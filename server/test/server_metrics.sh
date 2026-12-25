@@ -1,12 +1,16 @@
 #!/bin/sh
 # GET /v1/metrics of xca-server (BTD-163), against a database with two
 # bootstrap CAs (ca-a, ca-b):
-#  1. before the start the command line issues a certificate of ca-a,
-#     revokes it and fails one issuance (unknown CA): the counters of the
-#     audit log show the issuances (the two CA certificates of the bootstrap
-#     and the one of ca-a), 1 revocation and 1 error of the channel cli
-#  2. the remaining lifetime of both CA certificates and of the issued
-#     certificate; labels hold ids, serials and fingerprints, no subject
+#  1. before the start the command line issues certificates of ca-a,
+#     revokes one, renews ca-a and fails one issuance (unknown CA): the
+#     counters of the audit log show every issuance and renewal, 1
+#     revocation and 1 error of the channel cli
+#  2. the remaining lifetime of all CA certificates (a renewed CA keeps its
+#     ca_id) and of the certificates, also of two with the same serial;
+#     none for a certificate without expiry; revoked and expired ones count
+#     neither as expiring nor for the minimum; the nextUpdate of the client
+#     CRL; no series twice; labels hold ids, serials and fingerprints, no
+#     subject
 #  3. ca_admin and auditor read the metrics (text/plain); reader and a
 #     ca_admin limited to ca-a get 403
 #  4. the audit counters are cached for metrics.audit_cache_s: a second
@@ -14,9 +18,9 @@
 #     new ones; latency, queue length and job counters are there
 #  5. with metrics.certificates_max 1 the per-certificate values give way to
 #     the per-CA aggregates; the counters survive the restart
-# The last scrape is kept as $WORK/metrics.txt (promtool check metrics, in
+# The first scrape is kept as $WORK/metrics.txt (promtool check metrics, in
 # the pull request).
-# Environment: SERVER, BXC_PKI, SQL_EXEC, OPENSSL, WORK, CMAKE,
+# Environment: SERVER, BXC_PKI, XCA, SQL_EXEC, OPENSSL, WORK, CMAKE,
 # SERVER_TEST_DIR.
 
 set -u
