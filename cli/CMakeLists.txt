@@ -64,6 +64,8 @@ if(BUILD_TESTING)
   endmacro()
 
   CliTest(cli_flow)
+  # several processes open an old database at once (BTD-346)
+  CliTest(cli_parallel_migration)
   CliTest(cli_options)
   CliTest(cli_secrets)
   CliTest(cli_input)

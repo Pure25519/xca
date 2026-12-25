@@ -23,6 +23,7 @@
 #include "lib/database_lock.h"
 #include "importexport.h"
 
+class QFile;
 class ServiceContext;
 
 typedef QMap<QString, QString> DbMap;
@@ -49,7 +50,8 @@ class database_model: public QObject
 		void openSqlDB();
 
 		QSqlError initSqlDB();
-		void backupBeforeMigration();
+		QString backupBeforeMigration(QFile &source);
+		void storeNewPass();
 		const QString &detect_provider();
 		bool checkForOldDbFormat(const QString &dbfile) const;
 		enum open_result verifyOldDbPass(const QString &dbname) const;
@@ -75,6 +77,12 @@ class database_model: public QObject
 		 * migrate an older database: schema_upgrade_required, nothing
 		 * written (BTD-70) */
 		static bool refuse_schema_upgrade;
+		/* Whether this program may make the tables of an empty remote
+		 * database (BTD-346): init, bootstrap without --plan and the
+		 * GUI. Any other open of one ends with no_database before the
+		 * first statement that writes; a mistyped name or prefix is
+		 * no new database. */
+		static bool create_remote_tables;
 		/* The open database cannot be written: the write probe after
 		 * the unlock failed with "read-only" (BTD-214). Reading works,
 		 * the CLI refuses writing commands and the GUI disables the

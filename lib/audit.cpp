@@ -4,6 +4,7 @@
  */
 
 #include "audit.h"
+#include "test_seams.h"
 #include "audit_key.h"
 #include "database_model.h"
 #include "asn1time.h"
@@ -1305,11 +1306,12 @@ static QString auditDate(const QVariant &rfc)
  * last valid checkpoint; the checkpoint row itself only by the next one.
  * Sets the checkpoint fields of r and, at the first invalid checkpoint,
  * firstBrokenSeq to the first entry that is not anchored. A chain that
- * passes still fails with checkpoint_missing when audit_keys holds a key
- * the chain never announced, or when more entries are unanchored than a
- * writer with the database password leaves (interval + 1). */
+ * passes still fails with checkpoint_missing when keys, the content of
+ * audit_keys, holds a key the chain never announced, or when more entries
+ * are unanchored than a writer with the database password leaves
+ * (interval + 1). */
 static void verifyCheckpoints(const QList<AuditEntry> &list,
-				AuditVerifyResult &r)
+				const QStringList &keys, AuditVerifyResult &r)
 {
 	QMap<QString, QByteArray> announced;	// key id -> public PEM
 	QString signer;
@@ -1383,13 +1385,9 @@ static void verifyCheckpoints(const QList<AuditEntry> &list,
 	if (!r.reason.isEmpty())
 		return;
 
-	XSqlQuery q;
 	bool unannounced = false;
-	SQL_PREPARE(q, "SELECT key_id FROM audit_keys");
-	q.exec();
-	throwOnError(q);
-	while (q.next())
-		unannounced |= !announced.contains(q.value(0).toString());
+	for (const QString &key : keys)
+		unannounced |= !announced.contains(key);
 	if (unannounced ||
 	    tailTooLong(unanchoredTail(list, anchored), interval)) {
 		r.firstBrokenSeq = anchored + 1;
@@ -1413,7 +1411,40 @@ AuditVerifyResult AuditLog::verify(const AuditVerifyPins &pins)
 	typedef QPair<qint64, QString> revKey;
 	AuditVerifyResult r;
 	QSet<qint64> badParams;
+	/* The log, its keys and the revocations of one moment: a revocation
+	 * between two reads was reported as unaudited (BTD-346). SQLite
+	 * only: PostgreSQL reads each statement afresh (READ COMMITTED). The
+	 * transaction covers the reads and not the computing: no other
+	 * process can commit while it is open. */
+	ReadTransaction;
+	TransThrow();
 	QList<AuditEntry> list = readEntries(&badParams);
+#ifdef BXC_PKI_TEST_SEAMS
+	if (TestSeams::duringAuditVerify)
+		TestSeams::duringAuditVerify();
+#endif
+	XSqlQuery q;
+	QStringList keys;
+	SQL_PREPARE(q, "SELECT key_id FROM audit_keys");
+	q.exec();
+	throwOnError(q);
+	while (q.next())
+		keys << q.value(0).toString();
+	/* caId, serial, date, invaldate, crlNo, reasonBit */
+	QList<QList<QVariant> > revocations;
+	SQL_PREPARE(q, "SELECT caId, serial, date, invaldate, crlNo, reasonBit "
+			"FROM revocations");
+	q.exec();
+	throwOnError(q);
+	while (q.next())
+		revocations << QList<QVariant> { q.value(0), q.value(1),
+			q.value(2), q.value(3), q.value(4), q.value(5) };
+	q.finish();
+	TransCommitThrow();
+#ifdef BXC_PKI_TEST_SEAMS
+	if (TestSeams::duringAuditCompute)
+		TestSeams::duringAuditCompute();
+#endif
 	QList<AuditEntry> verified;
 	QByteArray prev = genesisHash;
 	qint64 expected = 1;
@@ -1451,7 +1482,7 @@ AuditVerifyResult AuditLog::verify(const AuditVerifyPins &pins)
 		verified << e;
 	}
 	r.verifiedEntries = verified.size();
-	verifyCheckpoints(verified, r);
+	verifyCheckpoints(verified, keys, r);
 
 	/* Replay what the intact part of the chain says about revocations */
 	QMap<revKey, revocationState> state;
@@ -1499,15 +1530,9 @@ AuditVerifyResult AuditLog::verify(const AuditVerifyPins &pins)
 		}
 	}
 
-	XSqlQuery q;
 	QSet<revKey> seen;
-	SQL_PREPARE(q, "SELECT caId, serial, date, invaldate, crlNo, reasonBit "
-			"FROM revocations");
-	q.exec();
-	throwOnError(q);
-	while (q.next()) {
-		revKey key(q.value(0).toLongLong(),
-			q.value(1).toString().toUpper());
+	for (const QList<QVariant> &row : revocations) {
+		revKey key(row[0].toLongLong(), row[1].toString().toUpper());
 		seen << key;
 		AuditStateMismatch m;
 		m.caId = key.first;
@@ -1533,12 +1558,12 @@ AuditVerifyResult AuditLog::verify(const AuditVerifyPins &pins)
 			continue;
 		}
 		QList<QPair<QString, QPair<QString, QString> > > fields {
-			{ "date", { s.date, revocationDate(q.value(2)) } },
-			{ "invaldate", { s.invaldate, revocationDate(q.value(3)) } },
+			{ "date", { s.date, revocationDate(row[2]) } },
+			{ "invaldate", { s.invaldate, revocationDate(row[3]) } },
 			{ "crlNo", { QString::number(s.crlNo),
-				QString::number(q.value(4).toLongLong()) } },
+				QString::number(row[4].toLongLong()) } },
 			{ "reasonBit", { QString::number(s.reasonBit),
-				QString::number(q.value(5).toLongLong()) } },
+				QString::number(row[5].toLongLong()) } },
 		};
 		for (const auto &f : fields) {
 			if (f.second.first == f.second.second)
