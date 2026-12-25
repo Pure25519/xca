@@ -72,6 +72,7 @@
 namespace xcaserver {
 
 class DbWorker;
+class JobResult;
 
 /* server/roles.json, compiled in (server/CMakeLists.txt) */
 extern const char rolesJson[];
