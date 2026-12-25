@@ -79,17 +79,31 @@ for good, whatever its PID or host name was (a recreated container). The PID, ap
 into the file are only a hint for the `database_in_use` message.
 
 The lock file for operators (BTD-315): its name comes from the canonical path of the database, so a symlink to the
-database shares the lock. The first user creates it, and its owner, group and mode follow the database (BTD-346): read
-and write for whoever may write the database, nothing for the others, because a mere read access is enough to hold
-the lock and keep the server out. A server running as uid 1000 locks a file that a GUI run as root made, as long as
-it may write the database. A lock file of an older version (0644) is adapted by the next open of its owner or root;
-any other mode that is wide enough stays. After a `chown` of the database, `chown` the lock file too. If it is missing and cannot be created (the directory is not writable for that user), the open is refused
-with the error code `database_lock_unavailable`, the directory and the fix named (make the directory writable, or
-create the lock file once with group read and write, chmod 660); only a user who cannot write the database goes on
-without a lock and reads it, also while the server runs. A symlink, a hard link or anything else than a regular file
-at its path is refused and not touched. A database opened under two hard-linked names has two locks: do not do
-that, SQLite does not support it either. **Do not delete the
-lock file while a server, a GUI or a command line has the database open**: the next user would create a new file
+database shares the lock. The first user creates it with the owner and group of the database and read and write for
+whoever may write the database, nothing for the others, because a mere read access is enough to hold the lock and keep
+the server out (BTD-346). If owner and group cannot be set, or the database has a POSIX ACL, it is 0644 as before. So a
+server running as uid 1000 locks a file that a GUI run as root made for its database.
+
+An existing lock file is never changed, not even by root:
+
+- **After an upgrade** a lock file of an older version stays 0644 (or 0664, which older messages advised). Any local
+  user who can reach it can keep the server out. xca-server and the command line warn at every open and print the
+  command that repairs it, e.g. `chown 1000:1000 '/data/ca.xdb.lock' && chmod 600 '/data/ca.xdb.lock'`; run it once as
+  the owner of the file or root. Nothing else is to do, and it may run while the database is open.
+- **After `chown`, `chgrp` or `chmod` of the database**, also of one that root has just created for a service user, do
+  the same with the lock file. Until then a user who cannot read it is refused with `database_lock_unavailable`, and
+  the message names the command.
+- With an ACL on the database, copy it to the lock file; the warning prints the `getfacl | setfacl` command.
+
+The lock file does not protect against users who may **read** the database: an open read transaction on it blocks every
+COMMIT, so the server cannot start or write. Give read access (0640, 0644) only to users you trust.
+
+If the lock file is missing and cannot be created (the directory is not writable for that user), the open is refused
+with the error code `database_lock_unavailable`, the directory and the fix named (make the directory writable, or let
+its owner open the database once); only a user who cannot write the database goes on without a lock and reads it, also
+while the server runs. A symlink, a hard link, anything else than a regular file or a file with other content at its
+path is refused and not touched. A database opened under two hard-linked names has two locks: do not do that, SQLite
+does not support it either. **Do not delete the lock file while a server, a GUI or a command line has the database open**: the next user would create a new file
 and lock that one, and two holders would write the database. Delete it only when nothing has the database open.
 
 Network file systems: on NFS, Linux maps `flock()` to NFS byte-range locks that the NFS server coordinates

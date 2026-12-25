@@ -18,8 +18,9 @@
 #  9. uid 1000 can neither find nor make the lock file but may write the
 #     database: the open is refused, not done without a lock
 # 10. uid 1000 may read the database but not write it: it cannot open the
-#     lock file, so it cannot keep the server from starting, and it still
-#     reads the database (BTD-346)
+#     lock file, so it cannot hold it, and it still reads the database
+#     (BTD-346). An open read transaction on the database itself would
+#     still block the server's writes; the lock file does not prevent that.
 #  (7 to 9: BTD-315; 8 to 10 need root and setpriv, else they are skipped
 #  with a message)
 # Environment: SERVER, BXC_PKI, DB_HOLD, OPENSSL, WORK, CMAKE, SERVER_TEST_DIR,
@@ -309,7 +310,7 @@ if [ "$(id -u)" = 0 ] && [ -n "${SETPRIV:-}" ] && [ -x "$SETPRIV" ]; then
     wait "$h" 2> /dev/null
 
     # 10. a user without write access to the database cannot hold its lock
-    #     and is no reason to refuse the server; reading works
+    #     file, and an idle one does not stop the server; reading works
     before=$fails
     chmod 644 "$DB"
     rm -f "$LOCK"
@@ -330,12 +331,12 @@ if [ "$(id -u)" = 0 ] && [ -n "${SETPRIV:-}" ] && [ -x "$SETPRIV" ]; then
     if start_server reader; then
         stop_server
     else
-        fail "a reader keeps the server from starting: $(cat "$WORK/server-reader.err")"
+        fail "an idle reader keeps the server from starting: $(cat "$WORK/server-reader.err")"
     fi
     kill -KILL "$h" 2> /dev/null
     wait "$h" 2> /dev/null
     [ "$fails" -eq "$before" ] &&
-        ok "a user who cannot write the database cannot lock it"
+        ok "a user who cannot write the database cannot hold its lock file"
 else
     log "skipped: the uid cases 8 to 10 need root and setpriv"
 fi

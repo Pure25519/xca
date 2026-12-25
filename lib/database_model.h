@@ -50,7 +50,8 @@ class database_model: public QObject
 		void openSqlDB();
 
 		QSqlError initSqlDB();
-		void backupBeforeMigration(QFile &source);
+		QString backupBeforeMigration(QFile &source);
+		void storeNewPass();
 		const QString &detect_provider();
 		bool checkForOldDbFormat(const QString &dbfile) const;
 		enum open_result verifyOldDbPass(const QString &dbname) const;

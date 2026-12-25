@@ -140,6 +140,11 @@ class XSqlQuery: public QSqlQuery
 		XSqlQuery();
 		XSqlQuery(QString q);
 
+		/* Whether the database has its settings table. Throws if the
+		 * database cannot be read: QSqlDatabase::tables() returns an
+		 * empty list then, and a locked database looked like a new
+		 * one (BTD-346). */
+		static bool hasSettings();
 		static int schemaVersion();
 		static void setTablePrefix(QString p)
 		{

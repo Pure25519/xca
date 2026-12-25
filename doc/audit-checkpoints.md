@@ -150,7 +150,9 @@ upstream schema or `bxc_schema` is behind, the open stops after the unlock and b
 stdout gets `{"error":"...","ok":false,"schema_upgrade_required":true}` and the exit code is 1,
 and the file stays byte-identical. Any other open (the GUI, a writing or a reading command)
 migrates as before, but first copies the SQLite file to `<file>.bak-<UTC yyyyMMddTHHmmss>`; if the
-copy cannot be written, the database is not upgraded. Remote databases are migrated without a
+copy cannot be written and synced to the disk, the database is not upgraded. The copy has the owner,
+group and mode of the database, or is readable for its owner only where the group cannot be set or
+the database has an ACL; it is removed when the upgrade fails (BTD-346). Remote databases are migrated without a
 copy. On a current database the audit check works as before, including the checkpoint that
 `--audit-export` with the password writes when one is due.
 

@@ -309,12 +309,27 @@ void execOrThrow(XSqlQuery &q, const QString &what)
 
 QString XSqlQuery::table_prefix;
 
+bool XSqlQuery::hasSettings()
+{
+	QSqlDatabase db = QSqlDatabase::database();
+	if (db.driverName() != "QSQLITE")
+		return db.tables().contains(table_prefix + "settings");
+	QSqlQuery q(db);
+	if (!q.prepare("SELECT 1 FROM sqlite_master WHERE type='table' "
+			"AND name=?"))
+		throwSqlError(q.lastError(),
+			QObject::tr("The database cannot be read"));
+	q.addBindValue(table_prefix + "settings");
+	if (!q.exec())
+		throwSqlError(q.lastError(),
+			QObject::tr("The database cannot be read"));
+	return q.next();
+}
+
 int XSqlQuery::schemaVersion()
 {
 	qDebug() << "table_prefix:" << table_prefix;;
-	return QSqlDatabase::database().tables()
-			.contains(table_prefix + "settings") ?
-				Settings["schema"] : 0;
+	return hasSettings() ? Settings["schema"] : 0;
 }
 
 QString XSqlQuery::rewriteQuery(QString _q)

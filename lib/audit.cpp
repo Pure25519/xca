@@ -1414,6 +1414,11 @@ AuditVerifyResult AuditLog::verify(const AuditVerifyPins &pins)
 	typedef QPair<qint64, QString> revKey;
 	AuditVerifyResult r;
 	QSet<qint64> badParams;
+	/* The log, its keys and the revocations of one moment: a revocation
+	 * between two reads was reported as unaudited (BTD-346). SQLite
+	 * only: PostgreSQL reads each statement afresh (READ COMMITTED). */
+	ReadTransaction;
+	TransThrow();
 	QList<AuditEntry> list = readEntries(&badParams);
 #ifdef BXC_PKI_TEST_SEAMS
 	if (TestSeams::duringAuditVerify)
@@ -1566,6 +1571,7 @@ AuditVerifyResult AuditLog::verify(const AuditVerifyPins &pins)
 		m.actual = "absent";
 		r.mismatches << m;
 	}
+	TransCommitThrow();
 	/* The trust anchor from outside the database (BTD-101): the first
 	 * key of the log must be a pinned one (the chain check above makes
 	 * every later key lead from it), and the log must still have the
