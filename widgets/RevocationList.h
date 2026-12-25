@@ -20,7 +20,7 @@ class RevocationList: public QDialog, public Ui::RevocationList
 	Q_OBJECT
 
 	private:
-		x509revList revList{};
+		x509revList revList{}, opened{};
 		pki_x509 *issuer{};
 	public:
 		static void setupRevocationView(QTreeWidget *certList,
@@ -28,6 +28,11 @@ class RevocationList: public QDialog, public Ui::RevocationList
 		RevocationList(QWidget *w = nullptr);
 		void setRevList(const x509revList &rl, pki_x509 *issuer);
 		const x509revList &getRevList();
+		/* the list as the database had it when last read or stored */
+		const x509revList *openedList() const
+		{
+			return &opened;
+		}
 
 	public slots:
 		void on_addRev_clicked();

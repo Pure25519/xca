@@ -185,8 +185,9 @@ extList ExtensionSpec::advancedExts(X509V3_CTX *ctx) const
 	if (advanced.isEmpty())
 		return elist;
 
+	const QByteArray bytes = confBytes(advanced, true);
 	conf = NCONF_new(NULL);
-	ret = NCONF_load_bio(conf, BioByteArray(advanced.toLatin1()).ro(),
+	ret = NCONF_load_bio(conf, BioByteArray(bytes).ro(),
 				&err_line);
 	if (ret != 1) {
 		NCONF_free(conf);

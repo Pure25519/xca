@@ -254,7 +254,9 @@ class ResultCollector
 	/* --plan: an object that would be written; no document, because
 	 * nothing is signed (id and document null) */
 	void planned(const QString &type, const QString &name);
-	void plannedCertificate(const IssuanceSpec &spec);
+	/* extensions: those the certificate would get (BTD-369) */
+	void plannedCertificate(const IssuanceSpec &spec,
+				const extList *extensions = nullptr);
 	/* "type:name" of every object, for the cli.plan audit entry */
 	QStringList plannedObjects() const;
 	QJsonObject document() const;
@@ -479,6 +481,8 @@ CaCreated createCa(CommandContext &ctx, const CaExtras &x = CaExtras());
  * back and the failure audit entries of the service calls are written
  * again (AuditFailureCapture). Bootstrap (BTD-166) passes many steps:
  * one transaction, all or nothing; --plan evaluates them all. */
+/* The warning revocations_incomplete of a command that only reads */
+QString incompleteText();
 void runInTransaction(CommandContext &ctx,
 		const QList<std::function<void(CommandContext &)> > &steps);
 

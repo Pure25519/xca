@@ -383,3 +383,113 @@ QString toHexBlock(const QByteArray &ba)
 	hex.chop(1);
 	return QString::fromLatin1(hex);
 }
+
+bool confEscape(const QString &value, QString *escaped)
+{
+	static const QString special("\\\"'`#$");
+	QString ret;
+
+	for (int i = 0; i < value.size(); i++) {
+		const QChar c = value.at(i);
+		if (special.contains(c))
+			ret += QString("\\") + c;
+		else if (c == '\n')
+			ret += "\\n";
+		else if (c == '\r')
+			ret += "\\r";
+		else if (c == '\t')
+			ret += "\\t";
+		else if (c == '\b')
+			ret += "\\b";
+		else if (c.unicode() < 0x20)
+			return false;
+		/* the parser trims the ends of a value, escaped or not */
+		else if (c == ' ' && (i == 0 || i == value.size() - 1))
+			ret += "\" \"";
+		else
+			ret += c;
+	}
+	*escaped = ret;
+	return true;
+}
+
+/* One logical line as OpenSSL's conf_def.c reads it */
+static void checkConfLine(const QString &line, int number)
+{
+	static const QRegularExpression directive(
+		"^\\s*(?:(?:\\\\.|[^\\\\\\s=\\[])*::)?\\.(include|pragma)");
+	QRegularExpressionMatch m = directive.match(line);
+	if (m.hasMatch())
+		throw serviceError("invalid_extension", QObject::tr(
+			"Line %1: the directive .%2 is not allowed in the "
+			"advanced extensions").arg(number).arg(m.captured(1)));
+
+	QChar quote;
+	for (int i = 0; i < line.size(); i++) {
+		const QChar c = line.at(i);
+		if (c == '\\')
+			i++;
+		else if (!quote.isNull())
+			quote = c == quote ? QChar() : quote;
+		else if (c == '"' || c == '\'' || c == '`')
+			quote = c;
+		else if (c == '#')
+			return;
+		else if (c == '$')
+			throw serviceError("invalid_extension", QObject::tr(
+				"Line %1: variables such as $ENV::NAME are not "
+				"expanded in the advanced extensions; a literal "
+				"dollar sign is written \\$").arg(number));
+	}
+}
+
+QByteArray confBytes(const QString &text, bool latin1)
+{
+	for (const QChar &c : text) {
+		if (latin1 && c.unicode() > 0xff)
+			throw serviceError("invalid_extension", QObject::tr(
+				"The advanced extensions contain the character "
+				"U+%1, which is not in Latin-1")
+				.arg((uint)c.unicode(), 4, 16, QChar('0')));
+	}
+	QByteArray bytes = latin1 ? text.toLatin1() : text.toLocal8Bit();
+	/* OpenSSL reads lines in chunks: a CR LF that a chunk splits ends
+	 * the line differently. With LF only, what is checked here is what
+	 * is parsed. */
+	bytes.replace("\r\n", "\n");
+	for (const char b : bytes) {
+		const unsigned char c = b;
+		/* a NUL ends a line early, a lone CR may end one */
+		if (c < 0x20 && c != '\t' && c != '\n')
+			throw serviceError("invalid_extension", QObject::tr(
+				"The advanced extensions contain the control "
+				"character 0x%1").arg((uint)c, 2, 16, QChar('0')));
+	}
+	QList<QByteArray> physical = bytes.split('\n');
+	/* OpenSSL drops a UTF-8 byte order mark before the first line */
+	if (physical.first().startsWith("\xef\xbb\xbf"))
+		physical.first().remove(0, 3);
+	QString line;
+	int number = 0;
+	for (const QByteArray &p : physical) {
+		number++;
+		const bool continuation = !line.isEmpty();
+		line += QString::fromLatin1(p);
+		const int n = line.size();
+		/* a single backslash at the end joins the next line */
+		const bool joins = n && line.at(n - 1) == '\\' &&
+				(n == 1 || line.at(n - 2) != '\\');
+		if (joins)
+			line.chop(1);
+		/* a continued line is also checked on its own: nothing
+		 * hides behind a comment that ends in a backslash */
+		if (continuation)
+			checkConfLine(QString::fromLatin1(p), number);
+		if (joins)
+			continue;
+		checkConfLine(line, number);
+		line.clear();
+	}
+	checkConfLine(line, number);
+	return bytes;
+}

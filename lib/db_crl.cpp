@@ -7,6 +7,7 @@
 
 
 #include "db_crl.h"
+#include "issuer_state.h"
 #include "issuance_checks.h"
 #include "db_x509.h"
 #include "audit.h"
@@ -60,7 +61,8 @@ void db_crl::revokeCerts(pki_crl *crl)
 	if (!signer)
 		return;
 
-	revlist = crl->getRevList();
+	/* the entries of this issuer that revoke (RFC 5280 5.3) */
+	revlist = IssuerState::crlRevocations(crl, signer);
 	signer->mergeRevList(revlist);
 	foreach(x509rev revok, revlist) {
 		pki_x509 *crt = signer->getBySerial(revok.getSerial());
@@ -76,9 +78,21 @@ void db_crl::revokeCerts(pki_crl *crl)
 
 void db_crl::removeSigner(pki_base *signer)
 {
+	/* another generation of the issuer takes over its CRLs */
+	pki_x509 *next = nullptr;
+	pki_x509 *old = dynamic_cast<pki_x509 *>(signer);
+	if (old) {
+		foreach(pki_x509 *g, IssuerState::generations(old)) {
+			if (g != old && Store.find(g->getSqlItemId()
+					.toULongLong()) == g) {
+				next = g;
+				break;
+			}
+		}
+	}
 	foreach(pki_crl *crl, Store.getAll<pki_crl>()) {
 		if (crl->getIssuer() == signer) {
-			crl->setIssuer(NULL);
+			crl->setIssuer(next);
 		}
 	}
 }
@@ -138,51 +152,6 @@ void db_crl::writeItems(const QList<pki_base *> &items,
 		writeVcalendar(file, vcal);
 }
 
-namespace {
-/* RFC 5280 3.3: the entry of an expired certificate may leave the CRL
- * once it was listed in one CRL issued after the certificate's notAfter.
- * Keeps CRLs small for devices with tight limits (S7: 4096 bytes). A
- * serial without certificate in the database always stays. */
-class expiredEntries
-{
-	pki_x509 *ca;
-	/* lastUpdate and serials of the stored CRLs of ca */
-	QList<QPair<a1time, QSet<QString> > > crls{};
-	bool loaded{};
-
-  public:
-	expiredEntries(pki_x509 *c) : ca(c) { }
-	bool drop(const x509rev &rev);
-};
-}
-
-bool expiredEntries::drop(const x509rev &rev)
-{
-	pki_x509 *cert = ca->getBySerial(rev.getSerial());
-	if (!cert)
-		return false;
-	a1time notAfter = cert->getNotAfter();
-	if (notAfter.isUndefined())
-		return false;
-	if (!loaded) {
-		foreach(pki_crl *crl, Store.getAll<pki_crl>()) {
-			if (crl->getIssuer() != ca)
-				continue;
-			QSet<QString> serials;
-			foreach(x509rev r, crl->getRevList())
-				serials << r.getSerial().toHex();
-			crls << qMakePair(crl->getLastUpdate(), serials);
-		}
-		loaded = true;
-	}
-	QString serial = rev.getSerial().toHex();
-	for (const auto &c : crls) {
-		if (c.first > notAfter && c.second.contains(serial))
-			return true;
-	}
-	return false;
-}
-
 /* The authority key identifier of a CRL always holds a key identifier
  * (OPC UA): the CA's subject key identifier, or for a CA without one the
  * SHA-1 hash of its public key (RFC 5280 4.2.1.2, method 1, as OpenSSL
@@ -217,42 +186,6 @@ static x509v3ext authorityKeyId(pki_x509 *ca, X509V3_CTX *ctx)
 	return e;
 }
 
-/* The last CRL number of the CA as the database has it */
-static a1int storedCrlNumber(pki_x509 *ca)
-{
-	XSqlQuery q;
-	a1int num;
-
-	SQL_PREPARE(q, "SELECT crlNo FROM authority WHERE item=?");
-	q.bindValue(0, ca->getSqlItemId());
-	execOrThrow(q);
-	if (q.first())
-		num.setDec(QString::number(q.value(0).toLongLong()));
-	return num;
-}
-
-/* The CA's last CRL: the database and the CA object may differ until
- * a commit, the higher one counts */
-static a1int lastCrlNumber(pki_x509 *ca)
-{
-	a1int last = storedCrlNumber(ca);
-	if (ca->getCrlNumber() > last)
-		last = ca->getCrlNumber();
-	return last;
-}
-
-static void storeCrlNumber(pki_x509 *ca, qint64 number, const a1time &expire)
-{
-	XSqlQuery q;
-
-	SQL_PREPARE(q, "UPDATE authority set crlNo=?, crlExpire=? WHERE item=?");
-	q.bindValue(0, number);
-	q.bindValue(1, expire.toPlain());
-	q.bindValue(2, ca->getSqlItemId());
-	AffectedItems(ca->getSqlItemId());
-	execOrThrow(q);
-}
-
 bool db_crl::crlNumberValue(const a1int &num, qint64 *number)
 {
 	bool numeric;
@@ -273,7 +206,7 @@ bool db_crl::raiseCrlNumber(pki_crl *crl, bool *outOfRange)
 		*outOfRange = false;
 	if (!ca || !ca->getSqlItemId().isValid() || !crl->getCrlNumber(&num))
 		return false;
-	if (!(num > lastCrlNumber(ca)))
+	if (!(num > IssuerState::crlNumber(ca)))
 		return false;
 	qint64 number;
 	if (!crlNumberValue(num, &number)) {
@@ -281,7 +214,7 @@ bool db_crl::raiseCrlNumber(pki_crl *crl, bool *outOfRange)
 			*outOfRange = true;
 		return false;
 	}
-	storeCrlNumber(ca, number, crl->getNextUpdate());
+	IssuerState::storeCrlNumber(ca, number, crl->getNextUpdate());
 	return true;
 }
 
@@ -338,7 +271,9 @@ pki_crl *db_crl::newCrl(const ServiceContext &ctx, const crljob &task,
 			/* the issuer checks of certificates (BTD-188) */
 			IssuanceChecks::crlIssuer(cert, signkey, task.hashAlgo,
 						params);
-			a1int last = lastCrlNumber(cert);
+			/* what another program wrote to one generation */
+			IssuerState::sync(ctx, cert, false);
+			a1int last = IssuerState::crlNumber(cert);
 			if (!(task.crlNumber > last))
 				throw serviceError("crl_number_not_increasing",
 					tr("The CRL number %1 does not exceed the last CRL number %2 of '%3'")
@@ -359,11 +294,9 @@ pki_crl *db_crl::newCrl(const ServiceContext &ctx, const crljob &task,
 				crl->createCrl(name, cert);
 				crl->pkiSource = generated;
 
-				expiredEntries expired(cert);
 				QStringList listed;
-				foreach(x509rev rev, cert->getRevList()) {
-					if (expired.drop(rev))
-						continue;
+				foreach(x509rev rev, IssuerState::crlEntries(cert,
+							task.lastUpdate)) {
 					listed << rev.getSerial().toHex();
 					/* test hook: one entry left out */
 					if (crlBuild::fail("drop_entry")) {
@@ -388,7 +321,8 @@ pki_crl *db_crl::newCrl(const ServiceContext &ctx, const crljob &task,
 				params.set("signature_algorithm", OBJ_nid2ln(
 					X509_CRL_get_signature_nid(crl->getCrl())));
 
-				storeCrlNumber(cert, number, task.nextUpdate);
+				IssuerState::storeCrlNumber(cert, number,
+							task.nextUpdate);
 				SQL_PREPARE(q, "UPDATE revocations set crlNo=? "
 						"WHERE crlNo IS NULL AND caId=?");
 				q.bindValue(0, number);
@@ -417,7 +351,9 @@ pki_crl *db_crl::newCrl(const ServiceContext &ctx, const crljob &task,
 			delete stored;
 		throw;
 	}
-	cert->setCrlNumber(task.crlNumber);
-	cert->setCrlExpire(task.nextUpdate);
+	for (pki_x509 *g : IssuerState::generations(cert)) {
+		g->setCrlNumber(task.crlNumber);
+		g->setCrlExpire(task.nextUpdate);
+	}
 	return stored;
 }

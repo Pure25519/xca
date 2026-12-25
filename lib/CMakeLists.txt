@@ -50,6 +50,7 @@ profile.cpp	profile.h
 profile_store.cpp	profile_store.h
 request.cpp	request.h
 importexport.cpp	importexport.h
+issuer_state.cpp	issuer_state.h
 template.cpp	template.h
 XcaPresentation.cpp	XcaPresentation.h
 json_report.cpp	json_report.h

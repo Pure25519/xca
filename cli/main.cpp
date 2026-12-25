@@ -17,6 +17,7 @@
 #include "local.h"
 #include "lib/audit.h"
 #include "lib/database_model.h"
+#include "lib/issuer_state.h"
 #include "lib/debug_info.h"
 #include "lib/entropy.h"
 #include "lib/func.h"
@@ -356,6 +357,11 @@ static int run(const QStringList &argv)
 
 		if (!cmd->writes) {
 			cmd->handler(ctx);
+			/* a reader writes nothing, it only says so */
+			if (Database.isOpen() && IssuerState::incomplete())
+				console_write(stderr, QString("warning "
+					"revocations_incomplete: %1\n")
+					.arg(incompleteText()).toUtf8());
 			return lostEntries(ctx);
 		}
 		ResultCollector result(cmd->name, ctx.plan);
