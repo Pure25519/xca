@@ -97,8 +97,13 @@ loaded("accept loads nothing" OFF)
 file_mode("${list}" mode)
 file(READ "${list}" doc)
 jget(first "${doc}" libraries 0)
-# no secret: a file system with fixed modes must not refuse it (BTD-370)
-if(NOT mode STREQUAL 644 OR NOT first STREQUAL real)
+# no secret: it has the mode of a plain file, because a file system with
+# fixed modes refuses a secret one; the group never writes it
+file(WRITE "${WORK}/plain" "")
+file_mode("${WORK}/plain" plain)
+string(REPLACE 6 4 plain_read "${plain}")
+string(REGEX REPLACE "^." 6 plain_read "${plain_read}")
+if(NOT mode STREQUAL plain_read OR NOT first STREQUAL real)
   fail("the list: mode ${mode}, content ${doc}")
 endif()
 

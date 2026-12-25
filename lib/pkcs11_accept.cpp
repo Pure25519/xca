@@ -124,6 +124,7 @@ void AcceptedLibraries::add(const QString &path)
 			"The list of accepted PKCS#11 libraries '%1' is damaged, "
 			"or another user owns it or can write it. Correct or "
 			"remove it").arg(file));
+	bool isNew = !QFile::exists(file);
 	libs << path;
 	QDir().mkpath(QFileInfo(file).path());
 	/* no secret: a secret file is refused on a volume without access
@@ -133,6 +134,14 @@ void AcceptedLibraries::add(const QString &path)
 			{ "version", 1 },
 			{ "libraries", QJsonArray::fromStringList(libs) },
 		}).toJson(), false, true);
+	/* fixed modes that let others write: read() ignores the list */
+	if (!contains(path)) {
+		if (isNew)
+			QFile::remove(file);
+		throw serviceError("write_failed", QObject::tr(
+			"The PKCS#11 library is not accepted: other users can "
+			"write files in the directory of '%1'").arg(file));
+	}
 }
 
 QString AcceptedLibraries::printable(const QString &path)

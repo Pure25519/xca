@@ -304,12 +304,14 @@ void test_main::longLibraryNameKeepsWindow()
 	openDB();
 	QLabel *l = mainwin->findChild<QLabel *>("dlg_main_auditNotice");
 	QVERIFY(l);
+	int window = mainwin->minimumSizeHint().width();
+	int limit = 70 * l->fontMetrics().averageCharWidth() + 50;
 	QVERIFY(reopenWith(pwdialog, QString(20000, 'x')));
 	QVERIFY(!l->isHidden());
-	QVERIFY2(l->minimumSizeHint().width() < 700,
+	QVERIFY2(l->minimumSizeHint().width() < limit,
 		CCHAR(QString::number(l->minimumSizeHint().width())));
 	QCoreApplication::processEvents();
-	QVERIFY2(mainwin->minimumSizeHint().width() < 1500,
+	QVERIFY2(mainwin->minimumSizeHint().width() < window + limit + 50,
 		CCHAR(QString::number(mainwin->minimumSizeHint().width())));
 	QVERIFY2(l->toolTip().size() < 2000,
 		CCHAR(QString::number(l->toolTip().size())));
@@ -337,16 +339,24 @@ void test_main::noticesAreCollected()
 	QVERIFY(l->toolTip().contains("one.so"));
 	QVERIFY(l->toolTip().contains("Audit checkpoint skipped"));
 
-	/* a long list: the tooltip names the first ones and the number */
+	/* a long list: the tooltip names the first and the last ones and the
+	 * number of the others */
 	for (int i = 0; i < 1000; i++)
 		mainwin->showAuditNotice(QString("notice %1").arg(i));
 	QVERIFY(l->text().endsWith("(+1002)"));
 	QVERIFY(l->toolTip().contains("one.so"));
+	QVERIFY(l->toolTip().contains("notice 999"));
+	QVERIFY(l->toolTip().contains("(+993)"));
 	QVERIFY(l->toolTip().size() < 20000);
 
 	mainwin->close_database();
 	QVERIFY(l->isHidden() && l->text().isEmpty());
 	QVERIFY(l->toolTip().isEmpty());
+
+	/* nor of one that could not be opened */
+	mainwin->showAuditNotice("failed open");
+	mainwin->close_database();
+	QVERIFY(l->isHidden());
 
 	/* nothing of the last database is left */
 	pwdialog->setExpectations(QList<pw_expect*>{

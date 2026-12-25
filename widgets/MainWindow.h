@@ -95,9 +95,11 @@ class MainWindow: public QMainWindow, public Ui::MainWindow
 		int exitApp;
 		QLabel *dbindex;
 		/* A skipped automatic audit checkpoint (BTD-148) or PKCS#11
-		 * library (BTD-370): the notices of the open database */
+		 * library (BTD-370): the first and the last notices of the
+		 * open database and the number of all */
 		QLabel *auditNotice;
 		QStringList auditNotices{};
+		int auditNoticeCount{};
 		Help *helpdlg;
 		MainWindow();
 		virtual ~MainWindow();

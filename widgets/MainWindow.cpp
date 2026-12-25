@@ -620,25 +620,31 @@ enum open_result MainWindow::init_database(const QString &name,
  * (BTD-148). */
 void MainWindow::showAuditNotice(const QString &msg)
 {
-	const int maxTips = 10, maxChars = 1000;
+	const int keep = 5, maxChars = 1000;
 
-	if (!auditNotices.contains(msg))
+	if (!auditNotices.contains(msg)) {
+		/* the database can cause many: they must not hide the last */
+		if (auditNotices.size() == 2 * keep)
+			auditNotices.removeAt(keep);
 		auditNotices << msg;
-
+		auditNoticeCount++;
+	}
 	QFontMetrics fm = auditNotice->fontMetrics();
 	QString text = fm.elidedText(auditNotices[0].section('\n', 0, 0),
 			Qt::ElideRight, 60 * fm.averageCharWidth());
-	if (auditNotices.size() > 1)
-		text += QString(" (+%1)").arg(auditNotices.size() - 1);
+	if (auditNoticeCount > 1)
+		text += QString(" (+%1)").arg(auditNoticeCount - 1);
 
 	QString tip;
-	for (const QString &n : auditNotices.mid(0, maxTips)) {
-		QString t = n.size() > maxChars ?
-			n.left(maxChars) + QChar(0x2026) : n;
+	int hidden = auditNoticeCount - auditNotices.size();
+	for (int i = 0; i < auditNotices.size(); i++) {
+		if (i == keep && hidden > 0)
+			tip += QString("<p>(+%1)</p>").arg(hidden);
+		QString t = auditNotices[i];
+		if (t.size() > maxChars)
+			t = t.left(maxChars) + QChar(0x2026);
 		tip += "<p>" + t.toHtmlEscaped().replace("\n", "<br>") + "</p>";
 	}
-	if (auditNotices.size() > maxTips)
-		tip += QString("<p>(+%1)</p>").arg(auditNotices.size() - maxTips);
 
 	auditNotice->setText(text);
 	auditNotice->setToolTip(tip);
@@ -648,6 +654,7 @@ void MainWindow::showAuditNotice(const QString &msg)
 void MainWindow::clearAuditNotices()
 {
 	auditNotices.clear();
+	auditNoticeCount = 0;
 	auditNotice->clear();
 	auditNotice->setToolTip(QString());
 	auditNotice->hide();
