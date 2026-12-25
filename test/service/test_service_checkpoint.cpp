@@ -1777,10 +1777,13 @@ void test_service_checkpoint::seqDoesNotGrow()
 	QCOMPARE(sqlValue("SELECT COUNT(*) FROM audit_log").toLongLong(),
 		count + 1500);
 	/* 1000 rows from 1 on and 1001 from 5 on, both end with 5 */
-	QCOMPARE(errorCode([&]() { AuditLog::entries(); }),
-		QString("audit_chain_broken"));
 	QCOMPARE(errorCode([&]() { AuditLog::exportRange(0, 5000); }),
 		QString("audit_chain_broken"));
+	/* a page that names 5 as the place to go on */
+	QCOMPARE(errorCode([&]() { AuditLog::exportRange(count, 10); }),
+		QString("audit_chain_broken"));
+	/* the export for forensics has every row */
+	QCOMPARE(qint64(AuditLog::entries().size()), count + 1500);
 	AuditVerifyResult r = AuditLog::verify();
 	QCOMPARE(r.reason, QString("sequence"));
 	QCOMPARE(r.firstBrokenSeq, count + 1);
@@ -1790,8 +1793,11 @@ void test_service_checkpoint::seqDoesNotGrow()
 void test_service_checkpoint::rowsBetweenTheParts_data()
 {
 	QTest::addColumn<QString>("seq");
-	QTest::newRow("the number again") << "1000";
-	QTest::newRow("a number between two") << "1000.4";
+	QTest::addColumn<QString>("last");
+	QTest::newRow("the number again") << "1000" << "1000";
+	QTest::newRow("a number between two") << "1000.4" << "1000";
+	/* both read as 1000, but the next part asks for seq >= 1000 */
+	QTest::newRow("behind a smaller number") << "999.7" << "999.6";
 }
 
 /* Forged rows where two parts of the reading meet: behind the last entry of
@@ -1799,10 +1805,12 @@ void test_service_checkpoint::rowsBetweenTheParts_data()
 void test_service_checkpoint::rowsBetweenTheParts()
 {
 	QFETCH(QString, seq);
+	QFETCH(QString, last);
 
 	appendSample(1200);
 	qint64 count = AuditLog::entries().size();
-	changeFile(seqWithoutKey() << QString("WITH RECURSIVE n(i) AS (SELECT 1 "
+	changeFile(seqWithoutKey() << QString("UPDATE audit_log SET seq = %1 "
+		"WHERE seq = 1000").arg(last) << QString("WITH RECURSIVE n(i) AS (SELECT 1 "
 		"UNION ALL SELECT i + 1 FROM n WHERE i < 30) INSERT INTO "
 		"audit_log SELECT %1, created, 'os:mallory', channel, action, "
 		"object_type, object_id, params, result, error_code, "
@@ -1832,13 +1840,15 @@ void test_service_checkpoint::revocationInTheIndex()
 		"VALUES (1, '0345', '20260101000000Z', 0)");
 	QVERIFY(AuditLog::verify().ok());
 	changeFile(QStringList {
-		"UPDATE revocations SET serial='0999'" }
+		"UPDATE revocations SET serial='0999'",
+		/* makes the index the cheaper way to read all rows */
+		"ALTER TABLE revocations ADD COLUMN pad CHAR(2000)" }
 		<< lyingIndex("i_rev", "(" + QString(columns).replace("serial",
 			"CASE serial WHEN '0999' THEN '0345' ELSE serial END")
 			+ ")", "(" + columns + ")", "revocations"));
 	/* what a query answers that is free to use the index */
-	QCOMPARE(sqlValue("SELECT serial FROM revocations INDEXED BY i_rev")
-		.toString(), QString("0345"));
+	QCOMPARE(sqlValue("SELECT serial FROM (SELECT " + columns +
+		" FROM revocations)").toString(), QString("0345"));
 	AuditVerifyResult r = AuditLog::verify();
 	QVERIFY2(!r.ok(), r.toJson().constData());
 	QCOMPARE(int(r.mismatches.size()), 2);
