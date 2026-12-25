@@ -322,7 +322,7 @@ Access authorize(const Identity &identity, const Operation &op,
 JobResult AuthAudit::write(const QString &actor, const QString &action,
 		const QString &objectType, const QString &objectId,
 		const QVariantMap &params, const QString &result,
-		const QString &errorCode, bool wait)
+		const QString &errorCode, bool wait, bool beyondMax)
 {
 	/* the entry names no secret, nor do the reports */
 	QString entry = QString("%1 (%2)").arg(action,
@@ -350,7 +350,7 @@ JobResult AuthAudit::write(const QString &actor, const QString &action,
 		/* also when nobody waits any more */
 		lost(done);
 		promise->set_value(done);
-	});
+	}, beyondMax);
 	if (r.state != JobResult::done) {
 		if (!wait)
 			--*queued;
@@ -393,9 +393,11 @@ void AuthAudit::summaries(const QList<DeniedLimit::Summary> &ended)
 		p["window_start"] = w.startUtc;
 		p["denied_per_minute"] = w.total ? limit.totalPerMinute :
 							limit.perPeer;
+		/* the refusals of the summary are recorded nowhere else */
 		write(QString(), AuditLog::actionAuthDenied, "connection",
 			QString(), p, "denied", w.total ?
-			QString("rate_limited_total") : QString("rate_limited"));
+			QString("rate_limited_total") : QString("rate_limited"),
+			true, true);
 	}
 }
 
@@ -443,8 +445,8 @@ void AuthAudit::flush()
 	}
 	summaries(ended);
 	/* the queue is in order: after this job the queued entries are
-	 * written */
-	worker.call([]() { return QJsonObject(); }, timeoutS);
+	 * written, unless the database is slower than the timeout */
+	worker.call([]() { return QJsonObject(); }, timeoutS, true);
 }
 
 }

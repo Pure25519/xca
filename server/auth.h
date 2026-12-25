@@ -45,8 +45,8 @@
  * left out; at most auth.denied_peers_max peers have a window of their own,
  * the others share the window of the peer "*"; at most
  * auth.denied_total_per_minute single entries over all peers, then one
- * summary entry rate_limited_total of the peer "*" (AuthAudit,
- * DeniedLimit).
+ * summary entry rate_limited_total of the peer "*", which also counts the
+ * refused handshakes the job queue had no place for (AuthAudit, DeniedLimit).
  */
 
 #ifndef __XCA_SERVER_AUTH_H
@@ -243,7 +243,8 @@ class AuthAudit
 	DeniedLimit limit;
 	/* entries that nobody waits for: at most queuedMax of them are in
 	 * the job queue, so that refused handshakes, which need no
-	 * authentication, leave it to the requests */
+	 * authentication, leave it to the requests (a quarter of
+	 * queue_max, at least one) */
 	const int queuedMax;
 	std::shared_ptr<std::atomic<int>> queued{
 				std::make_shared<std::atomic<int>>(0) };
@@ -251,11 +252,13 @@ class AuthAudit
 	QList<DeniedLimit::Summary> due{};
 
 	/* wait false: only queues the entry (done), unless the queue is
-	 * full. A lost or late entry is reported on stderr. */
+	 * full; beyondMax: DbWorker::submit(). A lost or late entry is
+	 * reported on stderr. */
 	JobResult write(const QString &actor, const QString &action,
 		const QString &objectType, const QString &objectId,
 		const QVariantMap &params, const QString &result,
-		const QString &errorCode, bool wait = true);
+		const QString &errorCode, bool wait = true,
+		bool beyondMax = false);
 	void summaries(const QList<DeniedLimit::Summary> &ended);
 
   public:
@@ -276,8 +279,8 @@ class AuthAudit
 	void denied(const DeniedEvent &e, bool wait = true);
 	/* Writes the summaries of the minutes that ended */
 	void tick();
-	/* Writes the summaries of all minutes and waits for the queued
-	 * entries (at the stop) */
+	/* Writes the summaries of all minutes and waits at most the job
+	 * timeout for the queued entries (at the stop) */
 	void flush();
 };
 

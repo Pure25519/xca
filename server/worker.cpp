@@ -87,13 +87,13 @@ void DbWorker::run()
 	}
 }
 
-enum JobResult::state DbWorker::submit(Job job, Finish finish)
+enum JobResult::state DbWorker::submit(Job job, Finish finish, bool beyondMax)
 {
 	{
 		std::lock_guard<std::mutex> lock(mutex);
 		if (stopping)
 			return JobResult::stopping;
-		if (queue.size() >= queueMax)
+		if (!beyondMax && queue.size() >= queueMax)
 			return JobResult::queueFull;
 		queue.push_back(Task{ std::move(job), std::move(finish) });
 	}
@@ -101,14 +101,14 @@ enum JobResult::state DbWorker::submit(Job job, Finish finish)
 	return JobResult::done;
 }
 
-JobResult DbWorker::call(Job job, qint64 timeoutS)
+JobResult DbWorker::call(Job job, qint64 timeoutS, bool beyondMax)
 {
 	JobResult r;
 	auto promise = std::make_shared<std::promise<JobResult>>();
 	std::future<JobResult> result = promise->get_future();
 	r.state = submit(std::move(job), [promise](const JobResult &done) {
 		promise->set_value(done);
-	});
+	}, beyondMax);
 	if (r.state != JobResult::done)
 		return r;
 	if (timeoutS > 0 && result.wait_for(std::chrono::seconds(timeoutS)) !=

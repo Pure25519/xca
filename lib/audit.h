@@ -378,9 +378,9 @@ class AuditLog
 	 * rate_limited for the summary of the entries left out per peer and
 	 * minute (suppressed, window_start, denied_per_minute; peer_address
 	 * "*" for the peers beyond auth.denied_peers_max), or
-	 * rate_limited_total for those the cap over all peers left out
-	 * (peer_address "*", denied_per_minute the cap; BTD-314); never a
-	 * secret. config.reload: the result of POST /v1/reload (changed). */
+	 * rate_limited_total for those the cap over all peers left out, or
+	 * for which the job queue had no place (peer_address "*",
+	 * denied_per_minute the cap; BTD-314, BTD-156); never a secret. config.reload: the result of POST /v1/reload (changed). */
 	static const char actionAuthLogin[];
 	static const char actionAuthDenied[];
 	static const char actionConfigReload[];

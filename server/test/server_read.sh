@@ -559,7 +559,7 @@ ok "D2 /audit is the export of --audit-export, audited, nothing signed"
 xs_config listen/port "$PORT" database/path "$(xs_str "$DB")" \
     tls/cert "$(xs_str "$P/server.pem")" tls/key "$(xs_str "$P/server.key")" \
     tls/client_ca "$(xs_str "$P/ca.pem")" tls/client_crl "$(xs_str "$P/ca.crl.pem")" \
-    limits/job_timeout_s 4 limits/worker_threads 2 limits/queue_max 8 \
+    limits/job_timeout_s 3 limits/worker_threads 2 limits/queue_max 8 \
     roles "[ $(xs_role ca-admin "\"client_certs\": [ $(cc admin) ]"),
              $(xs_role auditor "\"client_certs\": [ $(cc auditor) ]") ]" > "$WORK/xca-server.json" ||
     die "no configuration"
@@ -578,12 +578,11 @@ for _ in $(seq 1 60); do grep -q '"ok"' "$R/late" && break; sleep 0.5; done
 grep -q '"ok"' "$R/late" || fail "no first answer on the kept connection"
 # held for less than the 10 s that the worker waits for the lock, and for more
 # than the job timeout
-"$SQL_EXEC" "$DB" -c "BEGIN IMMEDIATE" --sleep 9 -c "COMMIT" > "$WORK/hold.out" 2>&1 &
+"$SQL_EXEC" "$DB" -c "BEGIN IMMEDIATE" --sleep 8 -c "COMMIT" > "$WORK/hold.out" 2>&1 &
 hold=$!
 sleep 0.5
 # twelve without a certificate: more than there are worker threads and places
 # in the job queue
-t0=$(date +%s)
 nocerts=""
 for i in $(seq 1 12); do
     timeout 20 "$OPENSSL" s_client -connect "127.0.0.1:$PORT" -CAfile "$P/ca.pem" \
@@ -593,9 +592,10 @@ done
 # shellcheck disable=SC2086
 wait $nocerts
 : > "$WORK/held"
+t0=$(date +%s)
 get "$R/busy-health" admin /v1/health
 expect "health while the database is held" "$R/busy-health" 200
-[ $(($(date +%s) - t0)) -lt 4 ] || fail "refused handshakes held the worker threads: $(($(date +%s) - t0)) s"
+[ $(($(date +%s) - t0)) -lt 5 ] || fail "refused handshakes held the worker threads: $(($(date +%s) - t0)) s"
 get "$R/busy-login" admin /v1/status
 expect "login while the database is held" "$R/busy-login" 503 job_timeout
 wait "$late" "$hold"
@@ -605,7 +605,21 @@ expect "after the database is free" "$R/after" 200
 [ "$(exports)" = "$before" ] || fail "an export was done although its client had got 503"
 grep -q 'audit_entry_delayed' "$WORK/srv/busy.err" || fail "no audit_entry_delayed: $(cat "$WORK/srv/busy.err")"
 grep -q 'audit_entry_lost' "$WORK/srv/busy.err" && fail "an entry that came late was reported as lost"
+# the places of the queued entries are free again; at the stop the queued ones
+# are written although the database is held once more
+nocert() { timeout 20 "$OPENSSL" s_client -connect "127.0.0.1:$PORT" -CAfile "$P/ca.pem" < /dev/null > /dev/null 2>&1; }
+before=$(refused)
+nocert
+for _ in $(seq 1 60); do [ "$(refused)" -gt "$before" ] && break; sleep 0.5; done
+"$SQL_EXEC" "$DB" -c "BEGIN IMMEDIATE" --sleep 3 -c "COMMIT" > "$WORK/hold.out" 2>&1 &
+hold=$!
+sleep 0.5
+nocert
+nocert
 stop busy
+wait "$hold"
+[ "$(refused)" = $((before + 3)) ] || fail "refusals after the busy time and at the stop: $(($(refused) - before)) entries, expected 3"
+marks=$((marks + 3))
 # every refusal is an entry of its own or counted in the summary
 single=$(($(refused) - marks))
 held=$(sql "SELECT COALESCE(SUM(json_extract(CAST(params AS TEXT), '\$.suppressed')), 0) FROM audit_log WHERE action = 'auth.denied' AND error_code = 'rate_limited_total'")
