@@ -796,19 +796,16 @@ void test_service_names::uncheckableNames()
 		QString("policy_name_not_allowed"));
 
 	/* a DN value that does not decode (BMPString of three octets) gets
-	 * into no certificate */
-	X509 *bmp = X509_new();
+	 * into no name */
 	X509_NAME *n = X509_NAME_new();
 	X509_NAME_ENTRY *odd = X509_NAME_ENTRY_new();
 	X509_NAME_ENTRY_set_object(odd, OBJ_nid2obj(NID_commonName));
 	X509_NAME_ENTRY_set_data(odd, V_ASN1_BMPSTRING,
 			(const unsigned char *)"\0a\0", 3);
-	X509_NAME_add_entry(n, odd, -1, 0);
-	X509_NAME_ENTRY_free(odd);
-	QCOMPARE(X509_set_subject_name(bmp, n), 0);
+	QCOMPARE(X509_NAME_add_entry(n, odd, -1, 0), 0);
 	ERR_clear_error();
+	X509_NAME_ENTRY_free(odd);
 	X509_NAME_free(n);
-	X509_free(bmp);
 
 	/* a subjectAltName that does not decode */
 	X509 *x = withCn("plc1");
