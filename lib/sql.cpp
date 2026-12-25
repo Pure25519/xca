@@ -123,26 +123,34 @@ bool DbTransaction::begin(const char *file, int line)
 }
 
 /* The stamp tells other processes which items changed */
-void DbTransaction::setStamps()
+QSqlError DbTransaction::setStamps()
 {
 	mutex++;
 	XSqlQuery q;
 	SQL_PREPARE(q, "SELECT MAX(stamp) +1 from items");
 	q.exec();
-	if (q.first())
+	/* no row: a database without the table items yet */
+	QSqlError e;
+	if (q.first()) {
 		DatabaseStamp = q.value(0).toULongLong();
 
-	SQL_PREPARE(q, "UPDATE items SET stamp=? WHERE stamp=0");
-	q.bindValue(0, DatabaseStamp);
-	q.exec();
-
-	SQL_PREPARE(q, "UPDATE items SET stamp=? WHERE id=?");
-	q.bindValue(0, DatabaseStamp);
-	foreach(quint64 id, DbTransaction::items) {
-		q.bindValue(1, id);
+		SQL_PREPARE(q, "UPDATE items SET stamp=? WHERE stamp=0");
+		q.bindValue(0, DatabaseStamp);
 		q.exec();
+		e = q.lastError();
+
+		SQL_PREPARE(q, "UPDATE items SET stamp=? WHERE id=?");
+		q.bindValue(0, DatabaseStamp);
+		foreach(quint64 id, DbTransaction::items) {
+			if (e.isValid())
+				break;
+			q.bindValue(1, id);
+			q.exec();
+			e = q.lastError();
+		}
 	}
 	mutex--;
+	return e;
 }
 
 bool DbTransaction::finish(bool commit, const char *file, int line)
@@ -179,13 +187,21 @@ bool DbTransaction::finish(bool commit, const char *file, int line)
 	/* a read transaction changed nothing, and SQLite refuses it the write
 	 * lock at once, without the busy timeout, while another process has
 	 * it (BTD-346) */
+	QSqlError stampError;
 	if (kind != read)
-		setStamps();
+		stampError = setStamps();
 	items.clear();
 
-	bool ret = hasTransaction ? db.commit() : true;
+	/* nothing can have changed in a read-only database */
+	if (sqlErrorCode(db.driverName(), stampError.nativeErrorCode()) ==
+			"read_only_database")
+		stampError = QSqlError();
+	/* the stamp tells other processes about the change: without it the
+	 * transaction fails like a failed COMMIT (BTD-350) */
+	bool ret = !stampError.isValid() &&
+			(hasTransaction ? db.commit() : true);
 	if (!ret) {
-		failure = db.lastError();
+		failure = stampError.isValid() ? stampError : db.lastError();
 		/* TransCommitThrow() throws it typed */
 		qWarning() << "COMMIT failed:" << failure.databaseText();
 		/* SQLite keeps the transaction open after a failed COMMIT

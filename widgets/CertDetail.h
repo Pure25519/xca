@@ -22,7 +22,7 @@ class CertDetail: public XcaDetail, public Ui::CertDetail
 		bool showConf{ false };
 		QVariant keySqlId{}, issuerSqlId{}, thisSqlId{};
 		QString conf{}, exts{};
-		QLabel *labelFromAsn1String(ASN1_STRING *s);
+		QLabel *labelFromAsn1Type(const ASN1_TYPE *t);
 		pki_key *myPubKey{}, *tmpPubKey{};
 		void setCert(pki_x509 *cert);
 		void setReq(pki_x509req *req);

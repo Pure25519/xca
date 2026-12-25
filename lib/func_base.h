@@ -45,7 +45,11 @@ QByteArray Digest(const QByteArray &data, const EVP_MD *type);
 const char *OBJ_ln2sn(const char *ln);
 const char *OBJ_sn2ln(const char *sn);
 const char *OBJ_obj2sn(ASN1_OBJECT *a);
+/* empty if OpenSSL cannot write it (more than 586 bytes) */
 QString OBJ_obj2QString(const ASN1_OBJECT *a, int no_name = 0);
+/* the text of a string type, '#' and the hex DER of any other (RFC 4514
+ * 2.4), e.g. of a request attribute */
+QString asn1TypeToQString(const ASN1_TYPE *t);
 
 extern QMap<int, QString> dn_translations;
 void dn_translations_setup();

@@ -47,7 +47,7 @@ class DbTransaction
 		const char *beginFile{};
 		int beginLine{};
 		void debug(const char *func, const char *file, int line);
-		void setStamps();
+		QSqlError setStamps();
 		bool finish(bool commit, const char *file, int line);
 
 	public:

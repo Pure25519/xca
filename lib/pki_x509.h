@@ -46,7 +46,6 @@ class pki_x509 : public pki_x509super
 		QVariant caTemplateSqlId{};
 		X509 *cert{};
 		x509rev revocation{};
-		x509revList fromDataRevList{};
 		void init();
 		void resetX509ReqCount() const;
 
@@ -83,6 +82,12 @@ class pki_x509 : public pki_x509super
 		bool caAndPathLen(bool *ca, a1int *pathlen, bool *hasLen) const;
 
 		bool isCA() const;
+		/* A CA, or a certificate with a damaged extension that
+		 * basicConstraints calls a CA or that has unreadable
+		 * basicConstraints. OpenSSL calls it no CA, and it signs
+		 * nothing, but the revocations and assignments stored for it
+		 * count for its issuer (BTD-345) */
+		bool countsAsCA() const;
 		bool canSign() const;
 		void writeCert(QIODevice &file, bool PEM) const;
 		void fillJWK(QJsonObject &json, const pki_export *xport) const;

@@ -64,7 +64,8 @@ class IssuerState
 	};
 
 	/* The item ids of the generations of ca, as the database has them;
-	 * generations(): those that are in memory */
+	 * generations(): those that are in memory. A CA certificate with a
+	 * damaged extension is one, too (pki_x509::countsAsCA()) */
 	static QList<QVariant> ids(const pki_x509 *ca);
 	static QList<pki_x509 *> generations(const pki_x509 *ca);
 	static QList<revocationRow> rows(const QVariant &caId);
