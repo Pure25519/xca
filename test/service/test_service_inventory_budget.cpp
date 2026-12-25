@@ -10,7 +10,8 @@
  *
  * BXC_INVENTORY_BUDGET_N sets another count (100000 for the recorded
  * measurement of decision 8: printed, not asserted). Under ASan
- * (BXC_TEST_TIME_FACTOR) the budgets scale with the factor.
+ * (BXC_TEST_TIME_FACTOR) the budgets scale with the factor, over 1,000
+ * certificates.
  */
 
 #include <cstdio>
@@ -33,6 +34,16 @@
 #include "lib/pki_x509.h"
 
 #include "ServiceTestCase.h"
+
+/* 1000 in the AddressSanitizer run: with the slow unwinder of dev.py the
+ * backfill of 10,000 took 108 s alone and 438 s under parallel load, with
+ * the fast one 8 s (5 s without ASan). What it measures there is the
+ * unwinder; the memory checks need no more than two batches. */
+#if defined(__SANITIZE_ADDRESS__)
+static const int certCount = 1000;
+#else
+static const int certCount = 10000;
+#endif
 
 class test_service_inventory_budget : public ServiceTestCase
 {
@@ -93,7 +104,7 @@ pki_x509 *test_service_inventory_budget::issue(const QString &cn, pki_x509 *sign
 void test_service_inventory_budget::budget()
 {
 	int n = qEnvironmentVariableIsSet("BXC_INVENTORY_BUDGET_N") ?
-		qEnvironmentVariableIntValue("BXC_INVENTORY_BUDGET_N") : 10000;
+		qEnvironmentVariableIntValue("BXC_INVENTORY_BUDGET_N") : certCount;
 	int factor = qMax(1, qEnvironmentVariableIntValue("BXC_TEST_TIME_FACTOR"));
 	bool assertBudget = n <= 10000;
 	pki_x509 *ca = issue("Budget CA", nullptr);
