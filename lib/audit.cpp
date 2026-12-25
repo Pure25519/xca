@@ -939,9 +939,9 @@ static QString noIndex()
  * False if the reading could not go on, because a part did not end with a
  * higher seq than it began. each has seen two rows out of order then. */
 static bool eachEntry(qint64 fromSeq, qint64 limit,
-		const std::function<bool(const AuditEntry &, bool canonical)> &each)
+		const std::function<bool(const AuditEntry &, bool canonical)> &each,
+		qint64 partMax = 1000)
 {
-	static const qint64 partMax = 1000;
 	const QString table = noIndex();
 	qint64 left = limit > 0 ? limit : -1;
 	AuditEntry last;
@@ -1012,11 +1012,12 @@ static serviceError outOfOrder()
 QList<AuditEntry> AuditLog::entries()
 {
 	QList<AuditEntry> list;
-	if (!eachEntry(1, 0, [&list](const AuditEntry &e, bool) {
+	/* All are held anyway, so in one part: the export of a log that is out
+	 * of order has every row, too (BTD-112) */
+	eachEntry(1, 0, [&list](const AuditEntry &e, bool) {
 		list << e;
 		return true;
-	}))
-		throw outOfOrder();
+	}, qint64(1) << 62);
 	return list;
 }
 
@@ -1308,7 +1309,7 @@ AuditRange AuditLog::exportRange(qint64 after, qint64 limit)
 			r.first = e.seq;
 		r.last = e.seq;
 		return true;
-	}))
+	}) || (r.more && r.last <= after))
 		throw outOfOrder();
 	r.unanchored = entryCount() -
 		lastParams(actionCheckpoint).value("checkpoint_seq").toLongLong();
@@ -1679,6 +1680,30 @@ AuditVerifyResult AuditLog::verify(const AuditVerifyPins &pins)
 				r.reason = "missing";
 				r.firstBrokenSeq = expected - 1;
 			}
+		}
+		if (r.reason.isEmpty()) {
+			/* Every row of the table must be one of the entries
+			 * that were checked: where two parts meet, a changed
+			 * file can hide rows that the export shows. This can
+			 * only add a reason, and it computes nothing. */
+			XSqlQuery all;
+			qint64 rows = 0;
+			all.setForwardOnly(true);
+			SQL_PREPARE(all, "SELECT seq FROM audit_log" +
+				noIndex() + " ORDER BY seq");
+			all.exec();
+			throwOnError(all);
+			while (all.next()) {
+				if (all.value(0).toLongLong() != ++rows &&
+				    !r.firstBrokenSeq)
+					r.firstBrokenSeq = rows;
+			}
+			throwOnError(all);
+			if (rows != r.entries && !r.firstBrokenSeq)
+				r.firstBrokenSeq = qMin(rows, r.entries) + 1;
+			if (r.firstBrokenSeq)
+				r.reason = "sequence";
+			r.entries = rows;
 		}
 #ifdef BXC_PKI_TEST_SEAMS
 		if (TestSeams::duringAuditVerify)
