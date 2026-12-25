@@ -11,12 +11,15 @@
 #include "lib/exception.h"
 #include "opensc-pkcs11.h"
 #include <QAbstractListModel>
+#include <QCoreApplication>
 #include <QString>
 #include <QObject>
 #include <QList>
 
 class pkcs11_lib
 {
+	Q_DECLARE_TR_FUNCTIONS(pkcs11_lib)
+
 	/* Not QLibrary: it also tries other names than the given one, e.g.
 	 * glibc-hwcaps/x86-64-v3/<name> before it, or <name>.dll (BTD-370) */
 	void *handle{};
@@ -39,6 +42,9 @@ class pkcs11_lib
 
 	QList<CK_SLOT_ID> getSlotList();
 	QString driverInfo() const;
+	/* The same for a tooltip, never as HTML: it contains names from the
+	 * database */
+	QString toolTip() const;
 	QString filename() const
 	{
 		return file;

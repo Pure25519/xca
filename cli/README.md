@@ -106,7 +106,7 @@ accepted it on this computer; the content of a database never decides that.
 | Code | Where | Meaning |
 |---|---|---|
 | `token_library_not_accepted` | warning on stderr, `xca --no-gui` too | the database names a library that is not accepted; the command goes on without it |
-| `token_library_refused` | warning on stderr; error of `token-library-accept` (exit code 2) | the name is not an absolute path |
+| `token_library_refused` | warning on stderr; error of `token-library-accept` (exit code 2) | the name is not an absolute path, or contains a NUL character or (not on Windows) a `$` |
 | `token_library_missing` | error of `token-library-accept` (exit code 2) | there is no such file |
 
 xca-server loads no library that its database names, accepted or not.

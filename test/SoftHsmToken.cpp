@@ -12,7 +12,6 @@
 #include "lib/exception.h"
 #include "lib/pkcs11.h"
 #include "lib/pkcs11_accept.h"
-#include <QStandardPaths>
 #include "lib/pk11_attribute.h"
 
 #include "SoftHsmToken.h"
@@ -87,10 +86,6 @@ QString SoftHsmToken::setUp()
 
 bool SoftHsmToken::load() const
 {
-#if defined(Q_OS_MACOS)
-	/* not the list of the developer: HOME does not move it there */
-	QStandardPaths::setTestModeEnabled(true);
-#endif
 	/* what the user does once, in the options or on the command line */
 	AcceptedLibraries::add(AcceptedLibraries::canonical(module));
 	pkcs11::libraries.load(module);

@@ -31,14 +31,21 @@ void pkcs11_lib::open(const QString &path)
 	QString error;
 #if defined(Q_OS_WIN32)
 	/* LoadLibrary would append ".dll" */
-	if (QFileInfo(path).suffix().isEmpty())
-		error = QObject::tr("the file name has no extension");
-	else
+	if (QFileInfo(path).suffix().isEmpty()) {
+		error = tr("the file name has no extension");
+	} else {
+		/* no message box of the system for a damaged file */
+		DWORD mode = 0;
+		SetThreadErrorMode(SEM_FAILCRITICALERRORS |
+				SEM_NOOPENFILEERRORBOX, &mode);
 		handle = (void*)LoadLibraryExW((const wchar_t*)
 			QDir::toNativeSeparators(path).utf16(), NULL,
 			LOAD_WITH_ALTERED_SEARCH_PATH);
-	if (!handle && error.isEmpty())
-		error = qt_error_string();
+		DWORD code = GetLastError();
+		SetThreadErrorMode(mode, NULL);
+		if (!handle)
+			error = qt_error_string((int)code);
+	}
 #else
 	handle = dlopen(QFile::encodeName(path).constData(),
 			RTLD_LAZY | RTLD_LOCAL);
@@ -46,7 +53,7 @@ void pkcs11_lib::open(const QString &path)
 		error = QString::fromLocal8Bit(dlerror());
 #endif
 	if (!handle)
-		throw errorEx(QObject::tr("Failed to open PKCS11 library: %1: %2")
+		throw errorEx(tr("Failed to open PKCS11 library: %1: %2")
 				.arg(path, error));
 }
 
@@ -85,7 +92,7 @@ pkcs11_lib::pkcs11_lib(const QString &f)
 		 * was compared with the accepted ones (BTD-370) */
 		QString path = AcceptedLibraries::canonical(file);
 		if (!AcceptedLibraries::contains(path))
-			throw errorEx(QObject::tr("Not loaded: this library has not been "
+			throw errorEx(tr("Not loaded: this library has not been "
 				"accepted on this computer"));
 		open(path);
 
@@ -93,7 +100,7 @@ pkcs11_lib::pkcs11_lib(const QString &f)
 		c_get_function_list = (CK_RV (*)(CK_FUNCTION_LIST_PTR_PTR))
 				symbol("C_GetFunctionList");
 		if (!c_get_function_list)
-			throw errorEx(QObject::tr("This does not look like a PKCS#11 library. Symbol 'C_GetFunctionList' not found."));
+			throw errorEx(tr("This does not look like a PKCS#11 library. Symbol 'C_GetFunctionList' not found."));
 
 		qDebug() << "Trying to load PKCS#11 provider" << file;
 		rv = c_get_function_list(&p11);
@@ -162,6 +169,12 @@ QList<unsigned long> pkcs11_lib::getSlotList()
 	if (p11_slots)
 		free(p11_slots);
 	return sl;
+}
+
+QString pkcs11_lib::toolTip() const
+{
+	return "<p>" + driverInfo().trimmed().toHtmlEscaped()
+			.replace("\n", "<br>") + "</p>";
 }
 
 QString pkcs11_lib::driverInfo() const
@@ -400,9 +413,7 @@ QVariant pkcs11_lib_list::data(const QModelIndex &index, int role) const
 	case Qt::DecorationRole:
 		return XcaPresentation::icon(l->pixmap());
 	case Qt::ToolTipRole:
-		/* never as HTML: it contains names from the database */
-		return QVariant("<p>" + l->driverInfo().trimmed()
-			.toHtmlEscaped().replace("\n", "<br>") + "</p>");
+		return QVariant(l->toolTip());
 	case Qt::CheckStateRole:
 		return l->checked();
 	}

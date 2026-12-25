@@ -60,6 +60,13 @@ QString AcceptedLibraries::canonical(const QString &name)
 		throw serviceError("token_library_missing", QObject::tr(
 			"The PKCS#11 library '%1' does not exist")
 			.arg(printable(name)));
+#if !defined(Q_OS_WIN32)
+	/* dlopen() replaces $ORIGIN, $LIB and $PLATFORM in a path */
+	if (path.contains('$'))
+		throw serviceError("token_library_refused", QObject::tr(
+			"The PKCS#11 library '%1' is not loaded: its path "
+			"contains a '$'").arg(printable(path)));
+#endif
 	return path;
 }
 

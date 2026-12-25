@@ -139,6 +139,13 @@ file(COPY_FILE "${MARKER_LIB}" "${WORK}/a${esc}[2J.so")
 names("${WORK}/a${esc}[2J.so")
 both("control character" OFF "a.u001b.2J")
 
+# the loader would replace this directory name
+file(COPY_FILE "${MARKER_LIB}" "${WORK}/$LIB.so")
+names("${WORK}/$LIB.so")
+both("dollar sign" OFF "warning token_library_refused")
+bxc("accept a dollar sign" 2 token-library-accept "${WORK}/$LIB.so")
+expect_error("accept a dollar sign" token_library_refused)
+
 # --- a list that others can write, or that is damaged, accepts nothing ----
 names("1:${MARKER_LIB}")
 file(CHMOD "${list}" PERMISSIONS OWNER_READ OWNER_WRITE GROUP_WRITE)

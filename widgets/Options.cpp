@@ -220,7 +220,7 @@ void Options::addLib(QString fname)
 
 	if (searchP11 && l)
 		QToolTip::showText(searchP11->mapToGlobal(
-			QPoint(0,0)), l->driverInfo().trimmed());
+			QPoint(0,0)), l->toolTip());
 }
 
 void Options::on_removeButton_clicked(void)
