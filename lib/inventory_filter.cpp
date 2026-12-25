@@ -110,8 +110,9 @@ QString canonicalSubject(const QString &text)
 /* san in the form cert_san stores: an IP address by RFC 5952, a DNS name
  * in lower case; anything else as written, certificates of other PKIs
  * hold more than the checks for new names allow */
-QString canonicalSan(const QString &text)
+QString canonicalSan(const QString &san)
 {
+	const QString text = CertIndex::withoutNul(san);
 	auto ok = [&](QString (*check)(const QString &, const QString &)) {
 		try {
 			check(text, "san");
@@ -126,7 +127,8 @@ QString canonicalSan(const QString &text)
 }
 
 /* The names a key type can have (keyType of schemas/list.schema.json):
- * those of XCA and those OpenSSL gives the types XCA does not know */
+ * those of XCA, those OpenSSL gives the types XCA does not know, and
+ * unknown for a key OpenSSL cannot read */
 const QStringList &keyTypes()
 {
 	static const QStringList names = []() {
@@ -134,7 +136,8 @@ const QStringList &keyTypes()
 		for (const keytype &t : keytype::types())
 			l << t.name;
 		return l << "RSA-PSS" << "X25519" << "X448" << "ML-KEM-512"
-			<< "ML-KEM-768" << "ML-KEM-1024";
+			<< "ML-KEM-768" << "ML-KEM-1024" << "DH" << "DHX"
+			<< "SM2" << "unknown";
 	}();
 	return names;
 }
@@ -400,7 +403,7 @@ InventoryFilter InventoryFilter::fromJson(const QString &collection,
 			else if (field == "san")
 				f.fields[field] = canonicalSan(v.toString());
 			else
-				f.fields[field] = v;
+				f.fields[field] = CertIndex::withoutNul(v.toString());
 			break;
 		case Bits:
 			if (!v.isDouble() || v.toDouble() != double(v.toInt()) ||

@@ -78,13 +78,34 @@ QString x509name::rfc4514() const
 	return QString::fromUtf8(bba.byteArray());
 }
 
+/* The nids of OpenSSL's own objects are below; those of OBJ_create(), a name
+ * in oids.txt, start here. Read before main(), nothing is created yet. */
+static const int firstOwnNid = OBJ_new_nid(0);
+
 QString x509name::searchText() const
 {
-	BioByteArray bba;
-	X509_NAME_print_ex(bba, get0(), 0, XN_FLAG_RFC2253 &
-			~ASN1_STRFLGS_ESC_MSB & ~XN_FLAG_DUMP_UNKNOWN_FIELDS);
+	QStringList rdns, parts;
+	int count = X509_NAME_entry_count(get0());
+	for (int i = 0; i < count; i++) {
+		const X509_NAME_ENTRY *e = X509_NAME_get_entry(get0(), i);
+		const ASN1_OBJECT *obj = X509_NAME_ENTRY_get_object(e);
+		int nid = OBJ_obj2nid(obj);
+		QString type = nid != NID_undef && nid < firstOwnNid ?
+				QString(OBJ_nid2sn(nid)) : OBJ_obj2QString(obj, 1);
+		BioByteArray bba;
+		ASN1_STRING_print_ex(bba, X509_NAME_ENTRY_get_data(e),
+				ASN1_STRFLGS_RFC2253 & ~ASN1_STRFLGS_ESC_MSB);
+		parts << type + "=" + QString::fromUtf8(bba.byteArray());
+		if (i + 1 < count && X509_NAME_ENTRY_set(X509_NAME_get_entry(
+				get0(), i + 1)) == X509_NAME_ENTRY_set(e))
+			continue;
+		parts.sort();
+		/* RFC 4514 writes the last RDN first */
+		rdns.prepend(parts.join('+'));
+		parts.clear();
+	}
 	ign_openssl_error();
-	return QString::fromUtf8(bba.byteArray());
+	return rdns.join(',');
 }
 
 QString x509name::getEntryByNid(int nid) const

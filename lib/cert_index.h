@@ -24,6 +24,7 @@
 
 #include <optional>
 
+#include <QList>
 #include <QSqlError>
 #include <QString>
 
@@ -36,14 +37,17 @@ namespace CertIndex {
 
 /* 31-bit hash of a text a filter matches exactly (subject, SAN value) */
 qint64 hash(const QString &text);
+/* A NUL as \00, as the subject shows it: PostgreSQL stores none in a text */
+QString withoutNul(const QString &text);
 /* UTC seconds since the epoch, none for an absent or unreadable time */
 std::optional<qint64> seconds(const ASN1_TIME *t);
 /* The key type a filter names: keytype::name, else OpenSSL's type name */
 QString keyType(const EVP_PKEY *pkey);
 /* The rows of cert (its item id must be set); replaces existing ones */
 QSqlError store(const pki_x509 *cert);
-/* The number of certificates without a cert_index row */
+/* The number of certificates without a cert_index row, and their item ids */
 int missing();
+QList<qint64> missingItems();
 /* Writes the rows of the certificates without one, batchSize per
  * transaction; the number written, and in *batches the transactions. A
  * certificate whose row the database refuses is left out, the others get

@@ -42,6 +42,11 @@ qint64 hash(const QString &text)
 		(quint32(uchar(d[2])) << 8) | quint32(uchar(d[3]))) & 0x7fffffff;
 }
 
+QString withoutNul(const QString &text)
+{
+	return QString(text).replace(QChar(0), "\\00");
+}
+
 static QString ip(const ASN1_OCTET_STRING *o)
 {
 	return dntext::ipText(ASN1_STRING_get0_data(o), ASN1_STRING_get_length(o));
@@ -49,8 +54,8 @@ static QString ip(const ASN1_OCTET_STRING *o)
 
 static QString ia5(const ASN1_IA5STRING *s)
 {
-	return QString::fromLatin1(reinterpret_cast<const char *>(
-		ASN1_STRING_get0_data(s)), ASN1_STRING_get_length(s));
+	return withoutNul(QString::fromLatin1(reinterpret_cast<const char *>(
+		ASN1_STRING_get0_data(s)), ASN1_STRING_get_length(s)));
 }
 
 /* (type, value) of every dNSName, iPAddress, rfc822Name and URI */
@@ -179,6 +184,18 @@ int missing()
 	SQL_PREPARE(q, QString("SELECT count(*) %1").arg(missingRows));
 	q.exec();
 	return q.first() ? q.value(0).toInt() : -1;
+}
+
+QList<qint64> missingItems()
+{
+	QList<qint64> items;
+	XSqlQuery q;
+	SQL_PREPARE(q, QString("SELECT c.item %1 ORDER BY c.item")
+			.arg(missingRows));
+	q.exec();
+	while (q.next())
+		items << q.value(0).toLongLong();
+	return items;
 }
 
 namespace {

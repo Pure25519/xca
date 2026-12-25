@@ -804,13 +804,27 @@ static void cmdList(CommandContext &ctx)
 			if (pki)
 				items << pki;
 		}
-		int missing = f.collection == "certificates" &&
-			!f.fields.isEmpty() ? CertIndex::missing() : 0;
-		if (missing > 0)
-			readerWarning("filter_index_incomplete", QObject::tr(
-				"%1 certificates have no filter columns yet, the "
-				"list may lack them; a command with the database "
-				"password writes them").arg(missing));
+		QStringList missing;
+		if (f.collection == "certificates" && !f.fields.isEmpty())
+			for (qint64 id : CertIndex::missingItems())
+				/* one that did not load is in no list */
+				if (Store.find(id))
+					missing << QString::number(id);
+		if (!missing.isEmpty()) {
+			/* the open of a writing command has tried already */
+			bool tried = ServiceContext::processPasswordVerified &&
+				!database_model::read_only;
+			QString ids = missing.mid(0, 10).join(", ") +
+				(missing.size() > 10 ? ", ..." : "");
+			readerWarning("filter_index_incomplete", (tried ?
+				QObject::tr("%1 certificates (%2) have no filter "
+				"columns, the list may lack them; writing them "
+				"failed") :
+				QObject::tr("%1 certificates (%2) have no filter "
+				"columns yet, the list may lack them; a command "
+				"with the database password writes them"))
+				.arg(missing.size()).arg(ids));
+		}
 	}
 	if (!ctx.text) {
 		JsonReport::write(stdout, JsonReport::itemList(items));

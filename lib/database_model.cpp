@@ -86,6 +86,8 @@ const QString &database_model::detect_provider()
 		{ "SELECT version()", "postgresql", "POSTGRES" },
 		{ "SELECT @@version", "mysql", "MARIADB" },
 		{ "SELECT @@version", "mariadb", "MARIADB" },
+		/* over ODBC; the version of MySQL is a mere "8.4.7" */
+		{ "SELECT @@version_comment", "mysql", "MARIADB" },
 		{ "SELECT @@version", "microsoft", "MICROSOFT" },
 	};
 	if (db_provider.isEmpty()) {
@@ -93,6 +95,10 @@ const QString &database_model::detect_provider()
 		if (!db.isOpen())
 			return db_provider;
 
+		if (db.driverName() == "QMYSQL" || db.driverName() == "QMARIADB") {
+			db_provider = "MARIADB";
+			return db_provider;
+		}
 		db_provider = "UNKNOWN";
 		XSqlQuery q;
 		foreach(QStringList probe, db_probes) {
@@ -509,8 +515,9 @@ database_model::database_model(const QString &name, const Passwd &pass)
 		if (ServiceContext::processPasswordVerified && !read_only &&
 		    !refuse_schema_upgrade && CertIndex::missing() > 0) {
 			int n = CertIndex::backfill();
-			qInfo().noquote() << "Filter columns written for" << n
-				<< "certificates";
+			if (n > 0)
+				qInfo().noquote() << "Filter columns written for"
+					<< n << "certificates";
 		}
 		reportSkippedRows(ServiceContext::processPasswordVerified &&
 				  !read_only);

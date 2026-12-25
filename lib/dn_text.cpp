@@ -8,6 +8,8 @@
  * never a crash; test_dn_text runs it under ASan with hostile input.
  */
 
+#include <cstring>
+
 #include <QMap>
 #include <QRegularExpression>
 
@@ -31,6 +33,7 @@ struct Attr
 {
 	QString type;
 	QByteArray value;     // UTF-8
+	QByteArray der;       // of a value that is no string, instead
 };
 
 int hexValue(QChar c)
@@ -125,9 +128,10 @@ int stringType(const DnText &where, int nid, const QByteArray &value)
 	return V_ASN1_UTF8STRING;
 }
 
-/* The text of a hex encoded value, the DER of a string type (RFC 4514
- * 2.4), as UTF-8 */
-QByteArray hexString(const DnText &where, const QString &hex)
+/* A hex encoded value (RFC 4514 2.4): the text of a string type as UTF-8,
+ * the DER itself of the other types a name can hold (BIT STRING, ...), which
+ * OpenSSL prints this way */
+void hexValue(const DnText &where, const QString &hex, Attr &a)
 {
 	static const QRegularExpression form(
 		QRegularExpression::anchoredPattern("([0-9A-Fa-f]{2})+"));
@@ -138,15 +142,37 @@ QByteArray hexString(const DnText &where, const QString &hex)
 	const unsigned char *end = p + der.size();
 	ASN1_STRING *s = d2i_ASN1_PRINTABLE(nullptr, &p, der.size());
 	unsigned char *utf8 = nullptr;
-	int len = s && p == end ? ASN1_STRING_to_UTF8(&utf8, s) : -1;
+	bool ok = s && p == end;
+	int len = ok ? ASN1_STRING_to_UTF8(&utf8, s) : -1;
+	int type = ok ? ASN1_STRING_type(s) : V_ASN1_UNDEF;
 	ASN1_STRING_free(s);
 	ign_openssl_error();
-	if (len < 0)
-		badDn(where, QObject::tr("'#%1' is not the DER of a string")
+	if (len >= 0) {
+		a.value = QByteArray(reinterpret_cast<char *>(utf8), len);
+		OPENSSL_free(utf8);
+	} else if (type == V_ASN1_BIT_STRING || type == V_ASN1_SEQUENCE) {
+		a.der = der;
+	} else {
+		badDn(where, QObject::tr("'#%1' is not the DER of a value")
 			.arg(hex));
-	QByteArray text(reinterpret_cast<char *>(utf8), len);
-	OPENSSL_free(utf8);
-	return text;
+	}
+}
+
+/* AttributeTypeAndValue of a value given as DER */
+X509_NAME_ENTRY *entryOfDer(const ASN1_OBJECT *obj, const QByteArray &value)
+{
+	int oidLen = i2d_ASN1_OBJECT(obj, nullptr);
+	if (oidLen < 1)
+		return nullptr;
+	int content = oidLen + value.size();
+	QByteArray der(ASN1_object_size(1, content, V_ASN1_SEQUENCE), 0);
+	unsigned char *w = reinterpret_cast<unsigned char *>(der.data());
+	ASN1_put_object(&w, 1, content, V_ASN1_SEQUENCE, V_ASN1_UNIVERSAL);
+	i2d_ASN1_OBJECT(obj, &w);
+	memcpy(w, value.constData(), value.size());
+	const unsigned char *p = reinterpret_cast<const unsigned char *>(
+			der.constData());
+	return d2i_X509_NAME_ENTRY(nullptr, &p, der.size());
 }
 
 x509name parse(const QString &dn, const QString &source, bool search)
@@ -187,8 +213,10 @@ x509name parse(const QString &dn, const QString &source, bool search)
 				i++;
 			QString hex = dn.mid(start, i - start).trimmed();
 			/* OpenSSL prints the value "#" without an escape */
-			a.value = hex.isEmpty() ? QByteArray("#") :
-					hexString(where, hex);
+			if (hex.isEmpty())
+				a.value = "#";
+			else
+				hexValue(where, hex, a);
 		}
 		int trailingSpaces = 0;
 		while (i < n && dn[i] != ',' && dn[i] != '+') {
@@ -220,8 +248,14 @@ x509name parse(const QString &dn, const QString &source, bool search)
 				continue;
 			}
 			trailingSpaces = c == ' ' ? trailingSpaces + 1 : 0;
-			a.value += QString(c).toUtf8();
-			i++;
+			/* a character outside the BMP is two QChars */
+			int units = c.isHighSurrogate() && i + 1 < n &&
+					dn[i + 1].isLowSurrogate() ? 2 : 1;
+			if (c.isSurrogate() && units == 1)
+				badDn(where, QObject::tr("the value of %1 is no "
+					"valid Unicode text").arg(a.type));
+			a.value += dn.mid(i, units).toUtf8();
+			i += units;
 		}
 		a.value.chop(trailingSpaces);
 		if (a.value.isEmpty() && !search)
@@ -257,7 +291,9 @@ x509name parse(const QString &dn, const QString &source, bool search)
 				obj = attributeType(where, a.type);
 				int type = search ? V_ASN1_UTF8STRING :
 					stringType(where, OBJ_obj2nid(obj), a.value);
-				X509_NAME_ENTRY *ne = X509_NAME_ENTRY_create_by_OBJ(
+				X509_NAME_ENTRY *ne = !a.der.isEmpty() ?
+					entryOfDer(obj, a.der) :
+					X509_NAME_ENTRY_create_by_OBJ(
 					nullptr, obj, type,
 					(const unsigned char *)a.value.constData(),
 					a.value.size());

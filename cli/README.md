@@ -197,14 +197,16 @@ released certificateHold may come back. Commands that only read write nothing an
   never `expired`. One with a time that cannot be read matches no time filter and no status but
   `revoked`. A CRL without nextUpdate never matches `--next-update-before`.
 - `--key-type` takes the names `list` and `show` print (`RSA`, `EC`, `ED25519`, `ML-DSA-65`,
-  `RSA-PSS`, ...) in any case, not the size (`rsa-2048` is `invalid_filter`; use
-  `--key-bits-min`).
+  `RSA-PSS`, `DH`, ...) in any case, and `unknown` for a certificate whose key OpenSSL cannot
+  read; not the size (`rsa-2048` is `invalid_filter`; use `--key-bits-min`).
 - `--subject` and `--san` find certificates of other PKIs too, whose names `request-cert` would
   refuse; `--subject` also takes the form `show` prints, with `#<hex>` for an attribute without
-  a name. `--subject-contains` ignores the case of all letters, not only of ASCII.
+  a name. `--subject-contains` ignores the case of all letters, not only of ASCII. It compares
+  the OID of an attribute whose name comes from `oids.txt`, not that name. A NUL in a name is
+  written `\00`.
 - The filters of certificates read columns that are written with the certificate. For
   certificates of an older build or upstream XCA the next command with the database password
-  writes them; until then `list` warns `filter_index_incomplete` on stderr.
+  writes them; until then `list` warns `filter_index_incomplete` with their ids on stderr.
 - `--status` counts a revocation that stands under any generation of the issuer, also while the
   command warns `revocations_incomplete`.
 - A wrong value, or a filter that does not apply to the type, is `invalid_filter` (exit code 2);
