@@ -122,7 +122,8 @@ pki_x509 *test_service_inventory_filter::renew(pki_x509 *old)
 	try {
 		RenewalSpec r;
 		r.predecessor = old;
-		r.notBefore = a1time(QDateTime::currentDateTimeUtc());
+		/* before now, the time of init() the status compares with */
+		r.notBefore = a1time(QDateTime::currentDateTimeUtc().addDays(-1));
 		r.validity = IsoDuration::parse("P20Y");
 		r.hashAlgo = digest(NID_sha256);
 		return certs()->renew(ctx, { r }).value(0);
