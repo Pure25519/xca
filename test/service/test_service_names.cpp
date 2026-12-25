@@ -714,6 +714,9 @@ void test_service_names::spellings_data()
 	const char *re = R"({"type":"pattern","pattern":"evil.*"})";
 	row("dn", re, "CN:evil corp", denied, "");
 	row("dn", re, "CN:Evil corp", denied, no);
+	/* a compatibility character in the pattern, another case */
+	row("dn", "{\"type\":\"pattern\",\"pattern\":\"simatic\xe2\x84\xa2.*\"}",
+		QString::fromUtf8("CN:SIMATIC\u2122 PLC"), denied, no);
 	row("dn", re, QString::fromUtf8("CN:\uff45vil corp"), denied, no);
 	row("dn", R"({"type":"pattern","pattern":"[^A-Z]+"})", "CN:evil", denied, "");
 }

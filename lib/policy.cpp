@@ -320,7 +320,9 @@ struct Name {
  * character in front */
 QString decode(const char *utf8, int len)
 {
-	return QString::fromUtf8("x" + QByteArray(utf8, len)).mid(1);
+	QByteArray b = "x" + QByteArray(utf8, len);
+	/* with the size: Qt 5 ends a QByteArray at the first NUL */
+	return QString::fromUtf8(b.constData(), b.size()).mid(1);
 }
 
 QString ia5(const ASN1_IA5STRING *s)
@@ -416,7 +418,8 @@ bool same(const QString &a, const QString &b, bool deny)
 bool patternMatch(const QString &pattern, const QString &value, bool deny)
 {
 	return fullMatch(pattern, value, deny, false) ||
-		(deny && fullMatch(pattern, compatible(value), deny, true));
+		(deny && (fullMatch(pattern, value, deny, true) ||
+			  fullMatch(pattern, compatible(value), deny, true)));
 }
 
 /* The rule values of hosts are normal forms (Policy::fromJson()) */
