@@ -322,12 +322,20 @@ bool pki_evp::openssl_pw_error(bool decrypted) const
 	return false;
 }
 
+/* For the public key of a file: OpenSSL asks for the password of an encrypted
+ * block before it looks for one, without a callback on the terminal */
+static int noPassword(char *, int, int, void *)
+{
+	return -1;
+}
+
 bool pki_evp::readAgain(RecordedPass &rec, bool decrypted) const
 {
 	bool wrong = openssl_pw_error(decrypted);
-	/* the form given decides, another one hides its reason with a bad
-	 * decrypt; an empty queue has no reason (BTD-95) */
-	if (!decrypted || !rec.isLegacy)
+	/* the first form that has a reason counts, the bad decrypt of
+	 * another one must not hide it; an empty queue has no reason
+	 * (BTD-95) */
+	if (!decrypted || !rec.isLegacy || rec.reason.isEmpty())
 		rec.reason = !wrong && ERR_peek_error() ?
 				take_openssl_errors() : QString();
 	pki_ign_openssl_error();
@@ -364,7 +372,8 @@ void pki_evp::fromPEMbyteArray(const QByteArray &ba, const QString &name)
 			break;
 	}
 	if (!pkey)
-		pkey = PEM_read_bio_PUBKEY(BioByteArray(ba).ro(), NULL, NULL,0);
+		pkey = PEM_read_bio_PUBKEY(BioByteArray(ba).ro(), NULL,
+					noPassword, NULL);
 	/* pki_openssl_error() only prints: without this, a key OpenSSL
 	 * refuses (e.g. an ML-DSA seed that does not match its expanded
 	 * key, BTD-16) left an empty key object that crashed the import.
@@ -559,8 +568,8 @@ void pki_evp::fromBytes(const QByteArray &ba, const QString &fname)
 	}
 	if (!pkey) {
 		pki_ign_openssl_error();
-		pkey = PEM_read_bio_PUBKEY(BioByteArray(ba).ro(), NULL, cb, &p);
-		p.throwError();
+		pkey = PEM_read_bio_PUBKEY(BioByteArray(ba).ro(), NULL,
+					noPassword, NULL);
 	}
 	if (!pkey) {
 		pki_ign_openssl_error();

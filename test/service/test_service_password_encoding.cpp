@@ -269,33 +269,49 @@ void test_service_password_encoding::validPaddingByAccident()
 }
 
 /* The password is right and OpenSSL refuses the key: the reason is reported,
- * the password is not asked for again */
+ * the password is not asked for again. With the new and with the old
+ * form of the password */
 void test_service_password_encoding::refusedContent()
 {
-	const QByteArray password = umlaut.toUtf8();
-	PKCS8_PRIV_KEY_INFO *inf = PKCS8_PRIV_KEY_INFO_new();
-	unsigned char *key = (unsigned char *)OPENSSL_zalloc(16);
-	QCOMPARE(PKCS8_pkey_set0(inf, OBJ_txt2obj("1.2.3.4.5", 1), 0,
-			V_ASN1_NULL, nullptr, key, 16), 1);
-	X509_SIG *p8 = PKCS8_encrypt(-1, EVP_aes_256_cbc(),
-			password.constData(), password.size(), nullptr, 0,
-			2048, inf);
-	PKCS8_PRIV_KEY_INFO_free(inf);
-	QVERIFY(p8);
-	BioByteArray b;
-	QCOMPARE(PEM_write_bio_PKCS8(b, p8), 1);
-	X509_SIG_free(p8);
-	pwdialog->expect(password);
-	QString message;
-	try {
-		pki_evp read;
-		read.fromPEMbyteArray(b.byteArray(), "refused.key");
-	} catch (errorEx &err) {
-		message = err.getString();
-	} catch (enum open_result r) {
-		message = QString("asked again: %1").arg(r);
+	for (const QByteArray &password : { umlaut.toUtf8(),
+						umlaut.toLatin1() }) {
+		PKCS8_PRIV_KEY_INFO *inf = PKCS8_PRIV_KEY_INFO_new();
+		unsigned char *key = (unsigned char *)OPENSSL_zalloc(16);
+		QCOMPARE(PKCS8_pkey_set0(inf, OBJ_txt2obj("1.2.3.4.5", 1), 0,
+				V_ASN1_NULL, nullptr, key, 16), 1);
+		X509_SIG *p8 = PKCS8_encrypt(-1, EVP_aes_256_cbc(),
+				password.constData(), password.size(),
+				nullptr, 0, 2048, inf);
+		PKCS8_PRIV_KEY_INFO_free(inf);
+		QVERIFY(p8);
+		BioByteArray b;
+		QCOMPARE(PEM_write_bio_PKCS8(b, p8), 1);
+		X509_SIG_free(p8);
+		for (bool pem : { true, false }) {
+			/* a second question fails: nothing is expected */
+			pwdialog->expect(umlaut.toUtf8());
+			QString message;
+			try {
+				pki_evp read;
+				if (pem)
+					read.fromPEMbyteArray(b.byteArray(),
+							"refused.key");
+				else
+					read.fromBytes(b.byteArray(),
+							"refused.key");
+			} catch (errorEx &err) {
+				message = err.getString();
+			} catch (enum open_result r) {
+				message = QString("asked again: %1").arg(r);
+			}
+			QVERIFY2(!message.isEmpty() &&
+				!message.contains("asked again"),
+				CCHAR(message));
+			if (pem)
+				QVERIFY2(message.contains("cannot be read"),
+					CCHAR(message));
+		}
 	}
-	QVERIFY2(message.contains("cannot be read"), CCHAR(message));
 }
 
 /* 600 umlauts are 1200 bytes in UTF-8, more than OpenSSL reads: the file of
@@ -338,34 +354,36 @@ void test_service_password_encoding::longFilePassword()
 }
 
 /* The password fits the MAC and the content still cannot be decrypted: the
- * reason is reported, not a wrong password */
+ * reason is reported, not a wrong password. In the new and the old form */
 void test_service_password_encoding::undecryptablePkcs12()
 {
-	const QByteArray password = cyrillicFile.toUtf8();
-	EVP_PKEY *pkey = EVP_EC_gen("P-256");
-	QVERIFY(pkey);
-	PKCS12 *p12 = PKCS12_create("another", "x", pkey, nullptr, nullptr,
-			0, 0, 0, -1, 0);
-	EVP_PKEY_free(pkey);
-	QVERIFY(p12);
-	QCOMPARE(PKCS12_set_mac(p12, password.constData(), password.size(),
-			nullptr, 0, 2048, EVP_sha256()), 1);
-	QString name = dir.filePath("undecryptable.p12");
-	BIO *b = BIO_new_file(name.toLocal8Bit().constData(), "wb");
-	QVERIFY(b);
-	QCOMPARE(i2d_PKCS12_bio(b, p12), 1);
-	BIO_free(b);
-	PKCS12_free(p12);
+	for (const QByteArray &password : { cyrillicFile.toUtf8(),
+					cyrillicFile.toLatin1() }) {
+		EVP_PKEY *pkey = EVP_EC_gen("P-256");
+		QVERIFY(pkey);
+		PKCS12 *p12 = PKCS12_create("another", "x", pkey, nullptr, nullptr,
+				0, 0, 0, -1, 0);
+		EVP_PKEY_free(pkey);
+		QVERIFY(p12);
+		QCOMPARE(PKCS12_set_mac(p12, password.constData(), password.size(),
+				nullptr, 0, 2048, EVP_sha256()), 1);
+		QString name = dir.filePath("undecryptable.p12");
+		BIO *b = BIO_new_file(name.toLocal8Bit().constData(), "wb");
+		QVERIFY(b);
+		QCOMPARE(i2d_PKCS12_bio(b, p12), 1);
+		BIO_free(b);
+		PKCS12_free(p12);
 
-	pwdialog->expect(password);
-	QString message;
-	try {
-		pki_pkcs12 read(name);
-	} catch (errorEx &err) {
-		message = err.getString();
+		pwdialog->expect(cyrillicFile.toUtf8());
+		QString message;
+		try {
+			pki_pkcs12 read(name);
+		} catch (errorEx &err) {
+			message = err.getString();
+		}
+		QVERIFY2(message.contains("Unable to load the PKCS#12"),
+			CCHAR(message));
 	}
-	QVERIFY2(message.contains("Unable to load the PKCS#12"),
-		CCHAR(message));
 }
 
 /* The limit of pass: counts characters as before, not the longer UTF-8 */
