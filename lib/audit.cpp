@@ -1423,6 +1423,8 @@ AuditVerifyResult AuditLog::verify(const AuditVerifyPins &pins)
 #ifdef BXC_PKI_TEST_SEAMS
 	if (TestSeams::duringAuditVerify)
 		TestSeams::duringAuditVerify();
+	if (TestSeams::duringAuditCompute)
+		TestSeams::duringAuditCompute();
 #endif
 	QList<AuditEntry> verified;
 	QByteArray prev = genesisHash;

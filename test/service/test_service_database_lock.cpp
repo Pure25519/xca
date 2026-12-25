@@ -156,6 +156,10 @@ class test_service_database_lock : public ServiceTestCase
 	void copyKeepsItsMode();
 	void copyGoneAfterFailure();
 	void auditVerifyOneSnapshot();
+	void auditVerifyBesideAWriter();
+	void auditVerifyWritesNothing();
+	void auditVerifyGivesTheLockBack();
+	void settingsUpdateUnderTheLock();
 #ifndef Q_OS_WIN
 	void copyKeepsMode();
 	void foreignLockFileRefused_data();
@@ -186,6 +190,7 @@ void test_service_database_lock::cleanup()
 {
 	TestSeams::duringMigration = nullptr;
 	TestSeams::duringAuditVerify = nullptr;
+	TestSeams::duringAuditCompute = nullptr;
 	StagedFile::faultHook = nullptr;
 	database_model::create_remote_tables = false;
 	ServiceTestCase::cleanup();
@@ -531,6 +536,83 @@ void test_service_database_lock::auditVerifyOneSnapshot()
 	QCOMPARE(rc, 1);
 }
 
+/* Another process holds the write lock when the check ends: an intact log
+ * stays intact. The end of the read transaction asked for the write lock
+ * to set the stamp; SQLite refuses that at once, without the busy timeout,
+ * and with BTD-350 the check failed with "database is locked". */
+void test_service_database_lock::auditVerifyBesideAWriter()
+{
+	OtherWriter writer;
+	bool locked = false;
+	TestSeams::duringAuditVerify = [&]() {
+		locked = writer.start(dbFile, 30);
+	};
+	AuditVerifyResult r;
+	QString err;
+	try {
+		r = AuditLog::verify();
+	} catch (errorEx &e) {
+		err = e.getString();
+	}
+	QVERIFY(locked);
+	QVERIFY(writer.running());
+	QCOMPARE(err, QString());
+	QVERIFY2(r.ok(), r.toJson().constData());
+}
+
+/* A read transaction leaves the stamps to the one that writes */
+void test_service_database_lock::auditVerifyWritesNothing()
+{
+	QSqlQuery q;
+	QVERIFY(q.exec("INSERT INTO items (id, name, type, source, stamp) "
+			"VALUES (4711, 'x', 1, 0, 0)"));
+	QVERIFY(AuditLog::verify().ok());
+	QVERIFY(q.exec("SELECT stamp FROM items WHERE id=4711") && q.next());
+	QCOMPARE(q.value(0).toInt(), 0);
+	QVERIFY(q.exec("DELETE FROM items WHERE id=4711"));
+}
+
+/* The lock is held for the reads only: other processes can commit while
+ * the hashes and signatures of a long log are computed */
+void test_service_database_lock::auditVerifyGivesTheLockBack()
+{
+	int rc = -1;
+	TestSeams::duringAuditCompute = [&]() {
+		rc = otherProcess(dbFile, "INSERT INTO settings (key_, value) "
+			"VALUES ('second_writer', 'x')");
+	};
+	AuditVerifyResult r = AuditLog::verify();
+	QCOMPARE(rc, 0);
+	QVERIFY2(r.ok(), r.toJson().constData());
+}
+
+/* Another process has changed a setting since this one read it: the audit
+ * log names the value that was stored, and going back to the value in
+ * memory is a change */
+void test_service_database_lock::settingsUpdateUnderTheLock()
+{
+	ServiceContext ctx{ ServiceContext::gui, "os:service-test" };
+	auto change = [&](const char *other, const char *mine) {
+		if (otherProcess(dbFile, QString("UPDATE settings SET value='%1'"
+				" WHERE key_='serial_len'").arg(other)) != 0)
+			return QString("other process failed");
+		int first = AuditLog::entries().size();
+		Settings.update(ctx, { { "serial_len", mine } });
+		QStringList l;
+		QList<AuditEntry> all = AuditLog::entries();
+		for (int i = first; i < all.size(); i++)
+			l << all[i].params.value("old_value").toString() + ">" +
+				all[i].params.value("new_value").toString();
+		return l.join(",");
+	};
+	Settings.update(ctx, { { "serial_len", "96" } });
+	QCOMPARE(change("128", "72"), QString("128>72"));
+	QCOMPARE(change("128", "72"), QString("128>72"));
+	QSqlQuery q("SELECT value FROM settings WHERE key_='serial_len'");
+	QVERIFY(q.next());
+	QCOMPARE(q.value(0).toString(), QString("72"));
+}
+
 #ifndef Q_OS_WIN
 QString test_service_database_lock::mode(const QString &file)
 {
@@ -816,6 +898,32 @@ void test_service_database_lock::databaseWithAcl()
 	});
 	QCOMPARE(w.size(), 1);
 	QVERIFY2(w[0].contains("setfacl"), CCHAR(w[0]));
+
+	/* a lock file of root, the database of a service user: the command
+	 * keeps the service user in. getfacl and setfacl may be missing
+	 * here: stand-ins, and the ACL copied by hand (without o::). */
+	QByteArray l = QFile::encodeName(lock);
+	QCOMPARE(::chown(QFile::encodeName(db).constData(), 1000, 1000), 0);
+	w = lockWarnings([&]() {
+		QCOMPARE(codeOf(db, DatabaseLock::Shared), QString());
+	});
+	QCOMPARE(w.size(), 1);
+	QString cmd = w[0].mid(w[0].indexOf(": ") + 2);
+	QVERIFY2(cmd.contains("getfacl -cp '" + QFileInfo(db)
+		.canonicalFilePath() + "'"), CCHAR(cmd));
+	QCOMPARE(QProcess::execute("sh", { "-c", "getfacl() { :; }; "
+		"setfacl() { cat >/dev/null; }; " + cmd }), 0);
+	QCOMPARE(::setxattr(l.constData(), "system.posix_acl_access", acl,
+		sizeof acl, 0), 0);
+	{
+		AsUser owner(1000, 1000);
+		user = codeOf(db, DatabaseLock::Exclusive);
+	}
+	QCOMPARE(user, QString());
+	w = lockWarnings([&]() {
+		QCOMPARE(codeOf(db, DatabaseLock::Shared), QString());
+	});
+	QCOMPARE(w, QStringList());
 }
 
 /* The lock file of a database that is gone: no new database without a

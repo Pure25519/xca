@@ -119,6 +119,7 @@ class test_service_sql_errors : public ServiceTestCase
 	void issueFromRequestStops();
 	void privateKeyUpdate();
 	void taKeyNotStored();
+	void taKeyBesideAWriter();
 	void noStatementInText();
 	void lastErrorWithoutStatement();
 	void auditErrorWithoutEntry();
@@ -388,6 +389,28 @@ void test_service_sql_errors::taKeyNotStored()
 	QCOMPARE(r.first, QString("database_error"));
 	QVERIFY2(r.second.contains(INJECTED), CCHAR(r.second));
 	QCOMPARE(rows("takeys"), 0);
+}
+
+/* A new tls-auth key waits for the write lock of another process, a stored
+ * one is read beside it. Before, the INSERT came in a read transaction and
+ * failed at once, without the busy timeout (BTD-346). */
+void test_service_sql_errors::taKeyBesideAWriter()
+{
+	pki_x509 *ca = issue("BTD-346 VPN CA", nullptr);
+	QVERIFY(ca);
+	QString made, read;
+	{
+		OtherWriter writer;
+		QVERIFY(writer.start(dbFile, 1));
+		QCOMPARE(codeOf([&]() { made = ca->getTaKey(); }).second,
+			QString());
+	}
+	OtherWriter writer;
+	QVERIFY(writer.start(dbFile, 30));
+	QCOMPARE(codeOf([&]() { read = ca->getTaKey(); }).second, QString());
+	QVERIFY(writer.running());
+	QVERIFY(!made.isEmpty());
+	QCOMPARE(read, made);
 }
 
 /* The text of a typed SQL error never carries the statement or its bound
