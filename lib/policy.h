@@ -9,10 +9,13 @@
  * attribute): without allow rules every name passes the allow step, with
  * allow rules a name must match one (an empty list admits none); a name
  * matching a deny rule is refused in any case. A name is never rewritten
- * (EJBCA #803). DNS names are compared in lower case; a name without a dot
- * matches only a single-label rule (step-ca #2318). The syntax of the
- * names themselves (empty label, trailing dot, non-ASCII, invalid A-label)
- * is checked for every issuance, with or without a policy.
+ * (EJBCA #803): it is compared in the normal form of its type, one for deny
+ * and allow rules (lib/name_form.h, BTD-347), and refused when it has rules
+ * but no normal form. Where the case of letters may matter (values of the
+ * DN, mailboxes) a deny rule ignores it and an allow rule does not. A
+ * dNSName without a dot matches only a single-label rule (step-ca #2318).
+ * The syntax of a dNSName (empty label, trailing dot, non-ASCII, invalid
+ * A-label) is checked for every issuance, with or without a policy.
  *
  * Further rules: uniqueness with a status filter (EJBCA D#1084), a minimum
  * content (extensions present, DN attributes) and the strict issuer key
@@ -37,8 +40,8 @@ class Policy
   public:
 	QString id{};
 
-	/* Throws serviceError invalid_policy naming the field; the rest of
-	 * the schema is checked by the schema test of bxc-pki */
+	/* Throws serviceError invalid_policy naming the member: accepts the
+	 * members and values of schemas/policy.schema.json, no others */
 	static Policy fromJson(const QJsonObject &doc);
 	static Policy fromFile(const QString &path);
 	QJsonObject document() const

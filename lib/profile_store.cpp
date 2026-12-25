@@ -73,6 +73,21 @@ static ProfileStore::Document read(XSqlQuery &q, const QString &kind)
 	return d;
 }
 
+/* The stored policy as rules. One that an earlier build stored with a
+ * mistake is refused wherever it would decide (BTD-347); show(), update(),
+ * retire() and unassign() do not ask for it. */
+static Policy usablePolicy(const ProfileStore::Document &d)
+{
+	try {
+		return Policy::fromJson(d.document);
+	} catch (serviceError &err) {
+		serviceError e(err.code, tr("The stored policy '%1' (version %2) is faulty, replace or unassign it: %3")
+			.arg(d.name).arg(d.version).arg(err.getString()));
+		e.details = err.details;
+		throw e;
+	}
+}
+
 static int newestVersion(const QString &kind, const QString &name)
 {
 	XSqlQuery q;
@@ -405,6 +420,8 @@ void ProfileStore::assign(const ServiceContext &ctx, pki_x509 *ca,
 		[&]() {
 			if (kind == "profile")
 				signatureFits(show(kind, name).document, ca);
+			else
+				usablePolicy(show(kind, name));
 		}, ca);
 }
 
@@ -421,6 +438,7 @@ void ProfileStore::assignToProfile(const ServiceContext &ctx,
 {
 	setAssigned(ctx, "profile", profile, "policy", policy, true, [&]() {
 		show("profile", profile);
+		usablePolicy(show("policy", policy));
 	});
 }
 
@@ -503,7 +521,7 @@ QList<Policy> ProfileStore::policiesFor(const pki_x509 *ca,
 	for (const QString &name : names) {
 		Document p = show("policy", name);
 		if (!p.retired)
-			policies << Policy::fromJson(p.document);
+			policies << usablePolicy(p);
 	}
 	return policies;
 }

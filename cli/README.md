@@ -478,6 +478,17 @@ export password, PKCS#12 included; `--interactive` asks for a new password twice
   is allowed on all of them; `unassign` takes it from all. A re-key leaves a profile without a
   signature for the new key type behind (warning `profile_not_inherited`, a failed
   `profile.assign` in the audit log); policies are always copied.
+- A policy document has the members and values of `schemas/policy.schema.json` of bxc-pki, no others:
+  a misspelled member, a wrong type or a value without a normal form is refused with `invalid_policy`,
+  which names the member (BTD-347). A stored policy with such a mistake (an earlier build took it)
+  blocks every issuance it applies to, also when only the `description` is missing. The database
+  opens as before; `bootstrap` with the corrected document (same id) replaces the policy, without the
+  id in `policies` of the CA it takes back an assignment it made.
+- Name rules compare the normal form of a name, the same for `deny` and `allow` (`lib/name_form.h`):
+  hosts as lower-case A-labels, URIs without the default port, IPv4-mapped addresses as IPv4. A name
+  with rules but no normal form (line break, NUL, backslash, space in a host, encoded letters) is
+  refused with `policy_name_not_allowed`. Values of the DN and mailboxes: `deny` ignores the case,
+  `allow` does not. A `prefix` of `deny` matches every continuation, one of `allow` ends at a boundary.
 - The issuer of a renewal is the newest CA certificate with the issuer's name and key that is
   valid now, also when the certificate names an older or a deleted generation. A certificate
   that names itself and verifies with its own key is renewed as self-signed.

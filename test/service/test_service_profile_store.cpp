@@ -61,6 +61,7 @@ class test_service_profile_store : public ServiceTestCase
   private slots:
 	void importAndVersions();
 	void invalidImport();
+	void faultyStoredPolicy();
 	void versionInUseIsKept();
 	void assignmentChecksSignature();
 	void retiredIsNotAssigned();
@@ -163,6 +164,70 @@ void test_service_profile_store::importAndVersions()
 	QCOMPARE(update.params.value("version").toInt(), 2);
 	QCOMPARE(update.actor, QString("os:service-test"));
 	QVERIFY(AuditLog::verify().ok());
+}
+
+/* BTD-347: a policy an earlier build stored with a mistake. It decides
+ * nothing: assignment and issuance are refused naming policy and member,
+ * the audit log has no pass. It can be read, taken away and replaced. */
+void test_service_profile_store::faultyStoredPolicy()
+{
+	ProfileStore::importFile(ctx, "policy",
+		SERVICE_TEST_DATA "/policies/ot-lab-names.json");
+	QJsonObject good = ProfileStore::show("policy", "ot-lab-names").document;
+	pki_x509 *c = ca("EC:prime256v1");
+	pki_x509 *other = ca("EC:prime256v1");
+	ProfileStore::assign(ctx, c, "policy", "ot-lab-names");
+	QJsonObject bad = good;
+	bad.remove("names");
+	bad["name"] = good["names"];
+	bad["content"] = QJsonObject{ { "require_extensions", true } };
+	XSqlQuery q;
+	SQL_PREPARE(q, "UPDATE policies SET document=?");
+	q.bindValue(0, QString::fromUtf8(QJsonDocument(bad).toJson()));
+	QVERIFY(q.exec());
+
+	pki_x509req *req = csr("/CN=evil", "DNS:evil.com");
+	QVERIFY(req);
+	IssuanceSpec spec;
+	spec.name = "evil";
+	spec.extensions.sanMerge = ExtensionSpec::merge_request;
+	spec.subject = req->getSubject();
+	spec.request = req;
+	spec.signer = c;
+	spec.notBefore = a1time();
+	spec.notAfter = a1time(QDateTime::currentDateTimeUtc().addDays(30));
+	spec.hashAlgo = digest(NID_sha256);
+	auto refused = [&](std::function<void()> f) {
+		try {
+			f();
+		} catch (serviceError &err) {
+			return err.code == "invalid_policy" &&
+				err.details["rule"].toString() == "name" &&
+				err.getString().contains("ot-lab-names");
+		}
+		return false;
+	};
+	int before = AuditLog::entries().size();
+	auto issue = [&]() { Database.model<db_x509>()->newCert(ctx, spec); };
+	QVERIFY(refused(issue));
+	QList<AuditEntry> e = AuditLog::entries().mid(before);
+	QCOMPARE(e.size(), 1);
+	QCOMPARE(e.last().result, QString("failure"));
+	QCOMPARE(e.last().errorCode, QString("invalid_policy"));
+	QVERIFY(!e.last().params.contains("policy_result"));
+	QVERIFY(refused([&]() {
+		ProfileStore::assign(ctx, other, "policy", "ot-lab-names"); }));
+	ProfileStore::importFile(ctx, "profile",
+		SERVICE_TEST_DATA "/profiles/generic/xca-tls-client.json");
+	QVERIFY(refused([&]() { ProfileStore::assignToProfile(ctx,
+		"xca-tls-client", "ot-lab-names"); }));
+
+	QCOMPARE(ProfileStore::show("policy", "ot-lab-names").document, bad);
+	QCOMPARE(ProfileStore::list("policy").size(), 1);
+	ProfileStore::unassign(ctx, c, "policy", "ot-lab-names");
+	QCOMPARE(ProfileStore::update(ctx, "policy", good).version, 2);
+	ProfileStore::assign(ctx, c, "policy", "ot-lab-names");
+	QCOMPARE(code(issue), QString("policy_name_not_allowed"));
 }
 
 /* A document that fails its checks is not stored */

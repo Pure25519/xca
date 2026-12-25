@@ -78,6 +78,8 @@ class test_service_names : public ServiceTestCase
 	void otherNameForms();
 	void ruleBoundaries_data();
 	void ruleBoundaries();
+	void spellings_data();
+	void spellings();
 };
 
 IssuanceSpec test_service_names::caSpec(const QString &cn, pki_x509 *signer)
@@ -627,6 +629,105 @@ void test_service_names::ruleBoundaries()
 	IssuanceSpec spec = leafSpec(san, ca);
 	spec.policies << Policy::fromJson(doc);
 	QCOMPARE(attempt(spec), code);
+}
+
+/* BTD-347: a name under one deny and one allow rule. Both columns are the
+ * code of the refusal, "" if issued. */
+void test_service_names::spellings_data()
+{
+	QTest::addColumn<QString>("form");
+	QTest::addColumn<QString>("rule");
+	QTest::addColumn<QString>("name");
+	QTest::addColumn<QString>("deny");
+	QTest::addColumn<QString>("allow");
+	QString denied = "policy_name_denied", no = "policy_name_not_allowed";
+	int n = 0;
+	auto row = [&](const char *form, const char *rule, const QString &name,
+			const QString &deny, const QString &allow) {
+		QTest::addRow("%d %s", ++n, name.toUtf8().toPercentEncoding(
+			" :/@").constData())
+			<< form << rule << name << deny << allow;
+	};
+	QString u = QString::fromUtf8("m\u00fcnchen");
+
+	const char *single = R"({"type":"single-label","pattern":"PLC[0-9]+"})";
+	row("dns", single, "DNS:plc10", denied, "");
+	row("dns", single, "DNS:PLC10", denied, "");
+	row("dns", single, "DNS:plcx", "", no);
+	const char *exact = R"({"type":"exact","value":"a.evil.com"})";
+	row("dns", exact, "DNS:A.EVIL.com", denied, "");
+	row("dns", exact, "DNS:*.evil.com", denied, no);
+
+	row("ip", "\"10.0.0.0/8\"", "IP:::ffff:10.1.2.3", denied, "");
+	row("ip", "\"::ffff:a00:0/104\"", "IP:10.1.2.3", denied, "");
+	row("ip", "\"::ffff:a00:0/104\"", "IP:11.1.2.3", "", no);
+	row("ip", "\"::/0\"", "IP:::ffff:10.1.2.3", denied, no);
+	row("ip", "\"::/0\"", "IP:10.1.2.3", "", no);
+
+	const char *host = R"({"type":"prefix","value":"https://evil.com"})";
+	row("uri", host, "URI:https://evil.com", denied, "");
+	row("uri", host, "URI:https://evil.com:443/x", denied, "");
+	row("uri", host, "URI:https://evil.com?x", denied, "");
+	row("uri", host, "URI:https://evil.com:8443/x", denied, no);
+	row("uri", host, "URI:https://evil.com.b.org/", denied, no);
+	row("uri", host, "URI:http://evil.com/", "", no);
+	const char *urn = R"({"type":"prefix","value":"urn:bxc:lab"})";
+	row("uri", urn, "URI:URN:BXC:lab", denied, "");
+	row("uri", urn, "URI:urn:bxc:lab:1", denied, no);
+	row("uri", urn, "URI:urn:bxc:LAB", "", no);
+	const char *all = R"({"type":"prefix","value":"https://"})";
+	row("uri", all, "URI:HTTPS://a.org/", denied, "");
+
+	const char *box = R"({"type":"mailbox","value":"root@evil.com"})";
+	row("email", box, "email:root@EVIL.com", denied, "");
+	row("email", box, "email:Root@evil.com", denied, no);
+	/* the e-mail address of the subject can have a Unicode host */
+	const char *idn = R"({"type":"host","value":"xn--mnchen-3ya.org"})";
+	row("email", idn, "subject:bob@" + u + ".org", denied, "");
+	row("email", idn, "subject:bob@xn--mnchen-3ya.org", denied, "");
+
+	const char *cn = R"({"type":"exact","value":"Evil Corp"})";
+	row("dn", cn, "CN:Evil Corp", denied, "");
+	row("dn", cn, "CN:EVIL CORP", denied, no);
+	row("dn", cn, QString::fromUtf8("CN:Evil\u00a0Corp"), no, no);
+	const char *re = R"({"type":"pattern","pattern":"evil.*"})";
+	row("dn", re, "CN:evil corp", denied, "");
+	row("dn", re, "CN:Evil corp", denied, no);
+	row("dn", R"({"type":"pattern","pattern":"[^A-Z]+"})", "CN:evil", denied, "");
+}
+
+void test_service_names::spellings()
+{
+	QFETCH(QString, form);
+	QFETCH(QString, rule);
+	QFETCH(QString, name);
+	QFETCH(QString, deny);
+	QFETCH(QString, allow);
+	pki_x509 *ca = issue(caSpec("Policy CA", nullptr));
+	QVERIFY(ca);
+	QString kind = name.section(':', 0, 0), value = name.section(':', 1);
+	for (const char *list : { "deny", "allow" }) {
+		IssuanceSpec spec = leafSpec(kind == "CN" || kind == "subject" ?
+					QString() : name, ca);
+		if (kind == "CN" || kind == "subject") {
+			X509_NAME *raw = X509_NAME_new();
+			QByteArray utf8 = value.toUtf8();
+			X509_NAME_add_entry_by_NID(raw, kind == "CN" ?
+				NID_commonName : NID_pkcs9_emailAddress,
+				V_ASN1_UTF8STRING, (const unsigned char *)
+				utf8.constData(), utf8.size(), -1, 0);
+			spec.subject = x509name(raw);
+			X509_NAME_free(raw);
+		}
+		QJsonObject rules { { list, QJsonDocument::fromJson(
+			"[" + rule.toUtf8() + "]").array() } };
+		spec.policies << Policy::fromJson(QJsonObject{
+			{ "schema", "urn:bxc-pki:schema:policy:v1" },
+			{ "id", "spelling" }, { "description", "BTD-347" },
+			{ "names", QJsonObject{ { form, form == "dn" ?
+				QJsonObject{ { "CN", rules } } : rules } } } });
+		QCOMPARE(attempt(spec), QString(list) == "deny" ? deny : allow);
+	}
 }
 
 XCA_SERVICE_TEST_MAIN(test_service_names)
