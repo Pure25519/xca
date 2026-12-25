@@ -5,26 +5,33 @@
  * saved queries. Every field present must hold; absent fields do not
  * filter (AND of plain fields, no query language).
  *
- *   certificates  expires_before, expires_after (RFC 3339; not_after is
- *                 before / at or after the time), ca (item id of a CA
+ *   certificates  expires_before, expires_after (RFC 3339, canonical in UTC
+ *                 and whole seconds, a fraction rounds up; not_after is
+ *                 before / at or after the time; a certificate without
+ *                 expiry, 99991231235959Z, ends at the last second of
+ *                 9999, one with an unreadable time matches neither and
+ *                 has no status but revoked), ca (item id of a CA
  *                 certificate; means the issuer, subject name and key,
  *                 so every generation of a renewed CA, see
  *                 IssuerState::ids()), profile (issued under it),
  *                 status (array of valid, expired, revoked, not_yet_valid;
  *                 revoked wins, the others compare with now), key_type
- *                 (array of key type names), key_bits_min, subject (exact,
- *                 canonical RFC 4514), subject_contains (case-insensitive
- *                 part of the RFC 4514 subject), san (exact value of a
+ *                 (array of key type names, read in any case),
+ *                 key_bits_min, subject (exact, x509name::searchText()),
+ *                 subject_contains (case-insensitive
+ *                 part of that subject), san (exact value of a
  *                 dNSName, iPAddress, rfc822Name or URI)
  *   keys          key_type, key_bits_min, used (a certificate uses it)
  *   requests      key_type, key_bits_min, subject, subject_contains
- *   crls          ca, next_update_before
+ *   crls          ca, next_update_before (never a CRL without nextUpdate)
  *
  * A field that does not apply to the collection, an unknown field or a
- * value of the wrong form is invalid_filter. The caller normalizes subject
- * and san to their canonical text and resolves ca to an item id.
+ * value of the wrong form is invalid_filter; so is a text over 4096
+ * characters. The caller resolves ca to an item id.
  * Certificates are filtered in SQL over the indexed columns of bxc_schema 6
- * (cert_index.h); the few requests and CRLs also by their loaded objects.
+ * (cert_index.h); requests, CRLs and the key type of keys also by their
+ * loaded objects. While CertIndex::missing() is above 0, a filter on those
+ * columns lacks certificates and the caller has to say so.
  */
 
 #ifndef __INVENTORY_FILTER_H
@@ -59,7 +66,9 @@ class InventoryFilter
 	QJsonObject toJson() const;
 
 	/* The item ids of the collection that match, ascending, the first
-	 * limit after the id after. scope is an SQL condition on items.id
+	 * limit after the id after (none for a limit below 1). Every call is a
+	 * query over the whole collection: to list everything ask once with a
+	 * large limit. scope is an SQL condition on items.id
 	 * (the CA scope of xca-server), empty for none. now: UTC seconds
 	 * since the epoch the status compares with. */
 	QList<qint64> page(qint64 after, int limit, const QString &scope,

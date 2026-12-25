@@ -14,6 +14,7 @@
 
 #include <openssl/x509.h>
 
+#include "audit.h"
 #include "cert_index.h"
 #include "dn_text.h"
 #include "exception.h"
@@ -24,6 +25,7 @@
 #include "pki_x509.h"
 #include "pki_x509req.h"
 #include "sql.h"
+#include "x509name.h"
 
 namespace {
 
@@ -49,39 +51,65 @@ const QStringList statuses { "expired", "not_yet_valid", "revoked", "valid" };
 	throw serviceError("invalid_filter", why);
 }
 
-/* RFC 3339 date-time with a zone (Z or an offset) */
+/* The last second of 9999: RFC 3339 has no later time, and a certificate
+ * without an expiry ends there (99991231235959Z) */
+const qint64 lastSecond = Q_INT64_C(253402300799);
+/* The longest text of a filter */
+const int maxText = 4096;
+
+/* RFC 3339 date-time with a zone (Z or an offset) in UTC seconds. Validity
+ * has whole seconds: a fraction rounds up, so that "before" and "at or
+ * after" the time stay exact. */
 qint64 rfc3339(const QString &field, const QJsonValue &v)
 {
-	static const QRegularExpression form("^\\d{4}-\\d{2}-\\d{2}T\\d{2}:"
-		"\\d{2}:\\d{2}(\\.\\d+)?(Z|[+-]\\d{2}:\\d{2})$",
-		QRegularExpression::CaseInsensitiveOption);
-	QDateTime t = QDateTime::fromString(v.toString(), Qt::ISODateWithMs);
-	if (!v.isString() || !form.match(v.toString()).hasMatch() || !t.isValid())
+	static const QRegularExpression form(QRegularExpression::anchoredPattern(
+		"(\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2})(\\.\\d+)?"
+		"(Z|[+-]\\d{2}:\\d{2})"));
+	static const QRegularExpression nonZero("[1-9]");
+	QRegularExpressionMatch m = form.match(v.toString().toUpper());
+	QDateTime t = QDateTime::fromString(m.captured(1) + m.captured(3),
+					    Qt::ISODate);
+	qint64 s = t.toSecsSinceEpoch() +
+		(m.captured(2).contains(nonZero) ? 1 : 0);
+	if (!v.isString() || !m.hasMatch() || !t.isValid() ||
+	    t.toUTC().date().year() < 1)
 		bad(QObject::tr("%1 must be an RFC 3339 date-time with a zone, "
-			"not '%2'").arg(field, v.toVariant().toString()));
-	return t.toSecsSinceEpoch();
+			"not '%2'").arg(field, v.toVariant().toString().left(80)));
+	return qMin(s, lastSecond);
 }
 
+QString rfc3339(qint64 seconds)
+{
+	return AuditLog::rfc3339(QDateTime::fromSecsSinceEpoch(seconds));
+}
+
+/* The LIKE pattern of a literal text, ESCAPE '!': a backslash would
+ * escape the closing quote on MariaDB */
 QString enc(QString s)
 {
-	/* the LIKE pattern of a literal text, ESCAPE '\' */
-	s.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_");
-	return s;
+	return s.replace("!", "!!").replace("%", "!%").replace("_", "!_");
 }
 
-/* subject in the canonical RFC 4514 form of rfc4514(), so that any
- * spelling of the same DN matches (AC1) */
+/* subject in the canonical form of searchText(), so that any spelling of
+ * the same DN matches (AC1) */
 QString canonicalSubject(const QString &text)
 {
+	QString dn;
 	try {
-		return dntext::parseDn(text, "subject").rfc4514();
+		dn = dntext::parseSearchDn(text, "subject").searchText();
 	} catch (serviceError &e) {
 		bad(e.getString());
 	}
+	/* escapes make it longer; a saved query has to read it again */
+	if (dn.size() > maxText)
+		bad(QObject::tr("subject is longer than %1 characters")
+			.arg(maxText));
+	return dn;
 }
 
 /* san in the form cert_san stores: an IP address by RFC 5952, a DNS name
- * in lower case, an email address or URI as written */
+ * in lower case; anything else as written, certificates of other PKIs
+ * hold more than the checks for new names allow */
 QString canonicalSan(const QString &text)
 {
 	auto ok = [&](QString (*check)(const QString &, const QString &)) {
@@ -94,12 +122,21 @@ QString canonicalSan(const QString &text)
 	};
 	if (ok(dntext::checkIp))
 		return dntext::canonicalIp(text, "san");
-	if (ok(dntext::checkDns))
-		return text.toLower();
-	if (ok(dntext::checkEmail) || ok(dntext::checkUri))
-		return text;
-	bad(QObject::tr("san '%1' is no DNS name, IP address, email address "
-		"or URI").arg(text));
+	return ok(dntext::checkDns) ? text.toLower() : text;
+}
+
+/* The names a key type can have (keyType of schemas/list.schema.json):
+ * those of XCA and those OpenSSL gives the types XCA does not know */
+const QStringList &keyTypes()
+{
+	static const QStringList names = []() {
+		QStringList l;
+		for (const keytype &t : keytype::types())
+			l << t.name;
+		return l << "RSA-PSS" << "X25519" << "X448" << "ML-KEM-512"
+			<< "ML-KEM-768" << "ML-KEM-1024";
+	}();
+	return names;
 }
 
 QList<enum pki_type> typesOf(const QString &collection)
@@ -203,12 +240,16 @@ void certificateSql(const QJsonObject &f, qint64 now, Sql &s)
 			{ CertIndex::hash(subject), subject });
 	}
 	if (f.contains("subject_contains"))
-		cond("lower(x.subject) LIKE ? ESCAPE '\\'", { "%" +
+		cond("x.subject_lower LIKE ? ESCAPE '!'", { "%" +
 			enc(f["subject_contains"].toString().toLower()) + "%" });
 	if (f.contains("san")) {
 		QString san = f["san"].toString();
-		cond("c.item IN (SELECT item FROM cert_san WHERE value_hash = ? "
-			"AND value = ?)", { CertIndex::hash(san), san });
+		/* DNS names are stored in lower case */
+		QString dns = san.toLower();
+		cond("c.item IN (SELECT item FROM cert_san WHERE (value_hash = ? "
+			"AND value = ?) OR (value_hash = ? AND value = ? AND "
+			"type = 'dns'))", { CertIndex::hash(san), san,
+			CertIndex::hash(dns), dns });
 	}
 	if (f.contains("status")) {
 		/* a reader does not complete the generations of an issuer */
@@ -240,7 +281,9 @@ void certificateSql(const QJsonObject &f, qint64 now, Sql &s)
 	}
 	if (c.isEmpty())
 		return;
-	s.add(QString("items.id IN (SELECT c.item FROM certs c JOIN cert_index x "
+	/* LEFT: a certificate without its row still has an issuer, a profile
+	 * and a revocation; the columns of the row match nothing */
+	s.add(QString("items.id IN (SELECT c.item FROM certs c LEFT JOIN cert_index x "
 		"ON x.item = c.item WHERE %1)").arg(c.join(" AND ")), v);
 }
 
@@ -249,7 +292,8 @@ void keySql(const QJsonObject &f, Sql &s)
 	if (f.contains("key_type")) {
 		QJsonArray t = f["key_type"].toArray();
 		s.add(QString("items.id IN (SELECT item FROM public_keys WHERE "
-			"type IN (%1))").arg(placeholders(t.size())), variants(t));
+			"type IN (%1) OR type IS NULL OR type = '')")
+			.arg(placeholders(t.size())), variants(t));
 	}
 	if (f.contains("key_bits_min"))
 		s.add("items.id IN (SELECT item FROM public_keys WHERE len >= ?)",
@@ -261,44 +305,43 @@ void keySql(const QJsonObject &f, Sql &s)
 			.arg(f["used"].toBool() ? "" : "NOT"));
 }
 
-QString keyTypeOf(const EVP_PKEY *pkey)
-{
-	QString type = keytype::byPKEY(pkey).name;
-	if (type.isEmpty()) {
-		const char *n = EVP_PKEY_get0_type_name(pkey);
-		type = n ? QString(n) : QString("unknown");
-	}
-	return type;
-}
-
-/* The fields the SQL of requests and CRLs cannot see, on the loaded
- * object */
+/* The fields the SQL cannot see, on the loaded object */
 bool matchesObject(const QString &collection, const QJsonObject &f,
 		   qint64 id)
 {
+	if (collection == "keys") {
+		/* public_keys.type is empty for a type XCA had no name for
+		 * when it stored the key */
+		pki_key *key = dynamic_cast<pki_key *>(Store.find(id));
+		return key && f["key_type"].toArray().contains(
+				QJsonValue(CertIndex::keyType(key->getEvpKey())));
+	}
 	if (collection == "requests") {
 		pki_x509req *req = Store.lookupPki<pki_x509req>(QVariant(id));
 		if (!req)
 			return false;
 		const EVP_PKEY *pkey = X509_REQ_get0_pubkey(req->getReq());
 		if (f.contains("key_type") && (!pkey || !f["key_type"].toArray()
-				.contains(QJsonValue(keyTypeOf(pkey)))))
+				.contains(QJsonValue(CertIndex::keyType(pkey)))))
 			return false;
 		if (f.contains("key_bits_min") && (!pkey ||
 				EVP_PKEY_get_bits(pkey) < f["key_bits_min"].toInt()))
 			return false;
-		QString subject = req->getSubject().rfc4514();
+		QString subject = req->getSubject().searchText();
 		if (f.contains("subject") && subject != f["subject"].toString())
 			return false;
-		if (f.contains("subject_contains") && !subject.contains(
-				f["subject_contains"].toString(), Qt::CaseInsensitive))
+		if (f.contains("subject_contains") && !subject.toLower().contains(
+				f["subject_contains"].toString().toLower()))
 			return false;
 		return true;
 	}
 	if (collection == "crls" && f.contains("next_update_before")) {
 		pki_crl *crl = Store.lookupPki<pki_crl>(QVariant(id));
-		return crl && crl->getNextUpdate().toSecsSinceEpoch() <
-			rfc3339("next_update_before", f["next_update_before"]);
+		/* without a nextUpdate a CRL is never due */
+		std::optional<qint64> next = crl ? CertIndex::seconds(
+			X509_CRL_get0_nextUpdate(crl->getCrl())) : std::nullopt;
+		return next && *next < rfc3339("next_update_before",
+					f["next_update_before"]);
 	}
 	return true;
 }
@@ -336,8 +379,7 @@ InventoryFilter InventoryFilter::fromJson(const QString &collection,
 				collection, allowed.join(", ")));
 		switch (kinds()[field]) {
 		case Time:
-			rfc3339(field, v);
-			f.fields[field] = v;
+			f.fields[field] = rfc3339(rfc3339(field, v));
 			break;
 		case Id:
 			if (!v.isDouble() || v.toDouble() != double(v.toInteger())
@@ -350,6 +392,9 @@ InventoryFilter InventoryFilter::fromJson(const QString &collection,
 			if (!v.isString() || v.toString().isEmpty())
 				bad(QObject::tr("%1 must be a non-empty text")
 					.arg(field));
+			if (v.toString().size() > maxText)
+				bad(QObject::tr("%1 is longer than %2 characters")
+					.arg(field).arg(maxText));
 			if (field == "subject")
 				f.fields[field] = canonicalSubject(v.toString());
 			else if (field == "san")
@@ -374,16 +419,19 @@ InventoryFilter InventoryFilter::fromJson(const QString &collection,
 			if (!v.isArray() || v.toArray().isEmpty())
 				bad(QObject::tr("%1 must be a non-empty list")
 					.arg(field));
+			const QStringList &known = kinds()[field] == Status ?
+					statuses : keyTypes();
 			QStringList names;
 			for (const QJsonValue &x : v.toArray()) {
-				QString n = x.toString();
-				if (!x.isString() || n.isEmpty() ||
-				    (kinds()[field] == Status && !statuses.contains(n)))
+				/* key types in any case, as --key takes them */
+				qsizetype i = known.indexOf(x.toString(), 0,
+					kinds()[field] == Status ?
+					Qt::CaseSensitive : Qt::CaseInsensitive);
+				if (!x.isString() || i < 0)
 					bad(QObject::tr("%1: '%2' is not one of %3")
-						.arg(field, x.toVariant().toString(),
-						kinds()[field] == Status ?
-						statuses.join(", ") :
-						QObject::tr("the key types")));
+						.arg(field, x.toVariant().toString()
+						.left(80), known.join(", ")));
+				const QString &n = known[i];
 				if (!names.contains(n))
 					names << n;
 			}
@@ -437,6 +485,8 @@ QJsonObject InventoryFilter::toJson() const
 QList<qint64> InventoryFilter::page(qint64 after, int limit,
 				    const QString &scope, qint64 now) const
 {
+	if (limit < 1)
+		return {};
 	Sql s;
 	if (collection == "certificates")
 		certificateSql(fields, now, s);
@@ -448,6 +498,7 @@ QList<qint64> InventoryFilter::page(qint64 after, int limit,
 	if (!scope.isEmpty())
 		s.add(scope);
 	bool inMemory = collection == "requests" ||
+		(collection == "keys" && fields.contains("key_type")) ||
 		(collection == "crls" && fields.contains("next_update_before"));
 
 	QList<qint64> out;

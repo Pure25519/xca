@@ -254,6 +254,9 @@ void test_service_inventory_filter::rejectsWhatDoesNotFit_data()
 		<< QString("{\"subject_contains\": \"%1\"}").arg(QString(4097, 'a'));
 	QTest::newRow("profile too long") << "certificates"
 		<< QString("{\"profile\": \"%1\"}").arg(QString(4097, 'a'));
+	QTest::newRow("canonical subject too long") << "certificates"
+		<< QString("{\"subject\": \"CN=%1\"}")
+			.arg(QString("\\n").repeated(2000));
 	QTest::newRow("time before year 1") << "certificates"
 		<< "{\"expires_before\": \"0000-01-01T00:00:00+01:00\"}";
 }

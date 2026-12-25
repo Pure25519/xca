@@ -211,8 +211,17 @@ QSqlError database_model::initSqlDB()
 			break;
 		foreach(QString sql, bxc_schemas[i]) {
 			sql.replace("_B64_BLOB_", b64_blob);
+			/* MySQL knows no IF NOT EXISTS for an index, MariaDB does:
+			 * for both, one that a stopped run left behind is fine */
+			bool index = detect_provider() == "MARIADB" &&
+				sql.startsWith("CREATE INDEX IF NOT EXISTS ");
+			if (index)
+				sql.remove("IF NOT EXISTS ");
 			qDebug("EXEC[bxc %d]: '%s'", i, CCHAR(sql));
 			if (!q.exec(sql) || q.lastError().isValid()) {
+				if (index && q.lastError().nativeErrorCode() ==
+						"1061")    /* ER_DUP_KEYNAME */
+					continue;
 				TransRollback();
 				return q.lastError();
 			}

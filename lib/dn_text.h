@@ -21,6 +21,11 @@ namespace dntext {
  * UTF8String for directory strings; invalid_subject. A source starting
  * with '/' (a JSON pointer) gets a ':' after it. */
 x509name parseDn(const QString &rfc4514, const QString &source);
+/* The DN of a certificate to search for, which need not follow the rules
+ * for new names: no check of the string types (every value becomes a
+ * UTF8String), an empty value and the hex form (#...) of a string are
+ * fine. Compare x509name::searchText(); invalid_subject */
+x509name parseSearchDn(const QString &rfc4514, const QString &source);
 /* Strict checks of the SAN values: invalid_ip, invalid_dns, invalid_uri,
  * invalid_email; the value is returned as given */
 QString checkIp(const QString &ip, const QString &source);

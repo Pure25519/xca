@@ -192,13 +192,29 @@ released certificateHold may come back. Commands that only read write nothing an
 - `--ca` means the issuer, not one of its certificates: with the id or name of any generation of
   a renewed CA (same subject name and key, see Revocations of an issuer) it lists what every
   generation issued. A CA with the same name and another key is another issuer.
+- Times are kept in UTC and whole seconds, a fraction rounds up. A certificate without a
+  well-defined expiry (`99991231235959Z`) ends at the last second of 9999, so it is `valid` and
+  never `expired`. One with a time that cannot be read matches no time filter and no status but
+  `revoked`. A CRL without nextUpdate never matches `--next-update-before`.
+- `--key-type` takes the names `list` and `show` print (`RSA`, `EC`, `ED25519`, `ML-DSA-65`,
+  `RSA-PSS`, ...) in any case, not the size (`rsa-2048` is `invalid_filter`; use
+  `--key-bits-min`).
+- `--subject` and `--san` find certificates of other PKIs too, whose names `request-cert` would
+  refuse; `--subject` also takes the form `show` prints, with `#<hex>` for an attribute without
+  a name. `--subject-contains` ignores the case of all letters, not only of ASCII.
+- The filters of certificates read columns that are written with the certificate. For
+  certificates of an older build or upstream XCA the next command with the database password
+  writes them; until then `list` warns `filter_index_incomplete` on stderr.
 - `--status` counts a revocation that stands under any generation of the issuer, also while the
   command warns `revocations_incomplete`.
 - A wrong value, or a filter that does not apply to the type, is `invalid_filter` (exit code 2);
   a filter without `--type` is `missing_option`.
 - `query-save <name> --type <type> <filters>` stores the filters under a name, `query-list`,
   `query-show <name>` and `query-delete <name>` manage them, `list --query <name>` runs one.
-  Codes: `invalid_query_name`, `query_exists`, `unknown_query`.
+  Codes: `invalid_query_name`, `query_exists`, `unknown_query`. A query with `--ca` follows the
+  issuer when the certificate it was saved with is deleted; without any generation left it is
+  `unknown_reference`. A query this build cannot run is left out of `query-list` with the
+  warning `query_unreadable` on stderr and can still be deleted.
 
 ### CRL lifecycle (rule 7, PLAN.md 14.6)
 

@@ -125,9 +125,31 @@ int stringType(const DnText &where, int nid, const QByteArray &value)
 	return V_ASN1_UTF8STRING;
 }
 
-} // namespace
+/* The text of a hex encoded value, the DER of a string type (RFC 4514
+ * 2.4), as UTF-8 */
+QByteArray hexString(const DnText &where, const QString &hex)
+{
+	static const QRegularExpression form(
+		QRegularExpression::anchoredPattern("([0-9A-Fa-f]{2})+"));
+	QByteArray der = form.match(hex).hasMatch() ?
+			QByteArray::fromHex(hex.toLatin1()) : QByteArray();
+	const unsigned char *p = reinterpret_cast<const unsigned char *>(
+			der.constData());
+	const unsigned char *end = p + der.size();
+	ASN1_STRING *s = d2i_ASN1_PRINTABLE(nullptr, &p, der.size());
+	unsigned char *utf8 = nullptr;
+	int len = s && p == end ? ASN1_STRING_to_UTF8(&utf8, s) : -1;
+	ASN1_STRING_free(s);
+	ign_openssl_error();
+	if (len < 0)
+		badDn(where, QObject::tr("'#%1' is not the DER of a string")
+			.arg(hex));
+	QByteArray text(reinterpret_cast<char *>(utf8), len);
+	OPENSSL_free(utf8);
+	return text;
+}
 
-x509name parseDn(const QString &dn, const QString &source)
+x509name parse(const QString &dn, const QString &source, bool search)
 {
 	const DnText where{ dn, source };
 	static const QString special("\"+,;<>\\=# ");
@@ -156,9 +178,18 @@ x509name parseDn(const QString &dn, const QString &source)
 				.arg(dn.mid(start, i - start)));
 		a.type = dn.mid(start, i - start).trimmed();
 		i++;
-		if (i < n && dn[i] == '#')
-			badDn(where, QObject::tr("hex encoded values (#...) are "
-				"not supported"));
+		if (i < n && dn[i] == '#') {
+			if (!search)
+				badDn(where, QObject::tr("hex encoded values "
+					"(#...) are not supported"));
+			start = ++i;
+			while (i < n && dn[i] != ',' && dn[i] != '+')
+				i++;
+			QString hex = dn.mid(start, i - start).trimmed();
+			/* OpenSSL prints the value "#" without an escape */
+			a.value = hex.isEmpty() ? QByteArray("#") :
+					hexString(where, hex);
+		}
 		int trailingSpaces = 0;
 		while (i < n && dn[i] != ',' && dn[i] != '+') {
 			QChar c = dn[i];
@@ -193,7 +224,7 @@ x509name parseDn(const QString &dn, const QString &source)
 			i++;
 		}
 		a.value.chop(trailingSpaces);
-		if (a.value.isEmpty())
+		if (a.value.isEmpty() && !search)
 			badDn(where, QObject::tr("the value of %1 is empty")
 				.arg(a.type));
 		if (QString::fromUtf8(a.value).toUtf8() != a.value)
@@ -224,7 +255,8 @@ x509name parseDn(const QString &dn, const QString &source)
 			ASN1_OBJECT *obj = nullptr;
 			try {
 				obj = attributeType(where, a.type);
-				int type = stringType(where, OBJ_obj2nid(obj), a.value);
+				int type = search ? V_ASN1_UTF8STRING :
+					stringType(where, OBJ_obj2nid(obj), a.value);
 				X509_NAME_ENTRY *ne = X509_NAME_ENTRY_create_by_OBJ(
 					nullptr, obj, type,
 					(const unsigned char *)a.value.constData(),
@@ -257,6 +289,18 @@ x509name parseDn(const QString &dn, const QString &source)
 	x509name result(copy);
 	X509_NAME_free(copy);
 	return result;
+}
+
+} // namespace
+
+x509name parseDn(const QString &dn, const QString &source)
+{
+	return parse(dn, source, false);
+}
+
+x509name parseSearchDn(const QString &dn, const QString &source)
+{
+	return parse(dn, source, true);
 }
 
 /* --- SAN values (rule 4) -------------------------------------------- */

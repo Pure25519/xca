@@ -92,6 +92,8 @@ QStringList ResultCollector::plannedObjects() const
 	for (const QJsonValue &v : objects)
 		l << QString("%1:%2").arg(v.toObject()["type"].toString())
 			.arg(v.toObject()["name"].toString());
+	if (extra.contains("query"))
+		l << "query:" + extra["query"].toObject()["name"].toString();
 	return l;
 }
 
@@ -190,11 +192,19 @@ QString ResultCollector::text() const
 				e["value"].toString().replace(control, " "));
 		}
 	}
+	/* query-save and query-delete (BTD-162) */
+	QString query = extra["query"].toObject()["name"].toString();
+	if (!query.isEmpty()) {
+		if (command == "query-delete")
+			verb = plan ? QObject::tr("would delete") :
+					QObject::tr("deleted");
+		s += QObject::tr("%1 query '%2'").arg(verb, query) + "\n";
+	}
 	QJsonObject b = extra["bootstrap"].toObject();
 	/* bootstrap reports its objects in its own member, not in objects:
 	 * the generic line would contradict that list (BTD-235) */
 	if (objects.isEmpty() && extra["files"].toArray().isEmpty() &&
-	    b.isEmpty())
+	    b.isEmpty() && query.isEmpty())
 		s += QObject::tr("nothing written") + "\n";
 	for (const QJsonValue &v : extra["files"].toArray()) {
 		QJsonObject f = v.toObject();
@@ -319,7 +329,7 @@ static void runPlan(CommandContext &ctx,
 		AuditParams p;
 		p.set("command", ctx.command);
 		p.set("planned", ctx.result->plannedObjects().join(","));
-		p.set("count", ctx.result->count());
+		p.set("count", ctx.result->plannedObjects().size());
 		return p;
 	};
 	auto failed = [&](const QString &code) {

@@ -78,6 +78,15 @@ QString x509name::rfc4514() const
 	return QString::fromUtf8(bba.byteArray());
 }
 
+QString x509name::searchText() const
+{
+	BioByteArray bba;
+	X509_NAME_print_ex(bba, get0(), 0, XN_FLAG_RFC2253 &
+			~ASN1_STRFLGS_ESC_MSB & ~XN_FLAG_DUMP_UNKNOWN_FIELDS);
+	ign_openssl_error();
+	return QString::fromUtf8(bba.byteArray());
+}
+
 QString x509name::getEntryByNid(int nid) const
 {
 	int i = X509_NAME_get_index_by_NID(_get(), nid, -1);

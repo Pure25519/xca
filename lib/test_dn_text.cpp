@@ -43,6 +43,9 @@ class test_dn_text : public QObject
 	void deepEscapes();
 	void invalidUtf8AndNul();
 	void fuzz();
+	void searchForm_data();
+	void searchForm();
+	void searchFormIsAFixedPoint();
 	void sanChecks();
 	void canonicalIp_data();
 	void canonicalIp();
@@ -185,6 +188,66 @@ void test_dn_text::fuzz()
 				 qPrintable(s + ": " + sc));
 		}
 	}
+}
+
+/* The DN to search for (BTD-162): no rules for new names; the hex form
+ * gives the text of a string of any type */
+void test_dn_text::searchForm_data()
+{
+	QTest::addColumn<QString>("input");
+	QTest::addColumn<QString>("text");
+	QTest::newRow("empty value") << "OU=,CN=x" << "OU=,CN=x";
+	QTest::newRow("country of three letters") << "C=DEU" << "C=DEU";
+	QTest::newRow("private attribute") << "1.2.3.4=foo" << "1.2.3.4=foo";
+	QTest::newRow("hex UTF8String") << "1.2.3.4=#0C03666F6F,CN=x"
+		<< "1.2.3.4=foo,CN=x";
+	QTest::newRow("hex PrintableString, spaces, lower case")
+		<< "1.2.3.4=#1303666f6f , CN=x" << "1.2.3.4=foo,CN=x";
+	QTest::newRow("only #") << "CN=\\#,O=x" << "CN=#,O=x";
+	QTest::newRow("only #, as printed") << "CN=#,O=x" << "CN=#,O=x";
+	QTest::newRow("escaped #") << "CN=\\#0C03" << "CN=\\#0C03";
+	for (const char *hex : { "0", "0C", "0C0366", "0C03666F6F00",
+			"0201FF", "3000", "0101FF", "0500", "xx", "0C84FFFFFFFF",
+			"0C02FFFE" })
+		QTest::newRow(qPrintable(QString("refused #%1").arg(hex)))
+			<< QString("1.2.3.4=#%1").arg(hex) << "<invalid_subject>";
+}
+
+void test_dn_text::searchForm()
+{
+	QFETCH(QString, input);
+	QFETCH(QString, text);
+	QString got;
+	QString c = code([&]() {
+		got = dntext::parseSearchDn(input, "subject").searchText();
+	});
+	QCOMPARE(c == "<ok>" ? got : "<" + c + ">", text);
+}
+
+/* A saved query keeps the text and reads it again */
+void test_dn_text::searchFormIsAFixedPoint()
+{
+	QRandomGenerator rng(220);
+	const QString alphabet = QString::fromUtf8("=,+\\\"#<>; aZ09.-_C\n\xc3\xa4");
+	int accepted = 0;
+	for (int n = 0; n < 5000; n++) {
+		QString s = "CN=";
+		int len = rng.bounded(12);
+		for (int i = 0; i < len; i++)
+			s += alphabet[rng.bounded(alphabet.size())];
+		QString once;
+		if (code([&]() { once = dntext::parseSearchDn(s, "subject")
+				.searchText(); }) != "<ok>")
+			continue;
+		accepted++;
+		QString twice;
+		QString c = code([&]() { twice = dntext::parseSearchDn(once,
+				"subject").searchText(); });
+		QVERIFY2(c == "<ok>" && twice == once, qPrintable(QString(
+			"'%1' gives '%2', that gives '%3' %4")
+			.arg(s, once, twice, c)));
+	}
+	QVERIFY2(accepted > 200, qPrintable(QString::number(accepted)));
 }
 
 void test_dn_text::sanChecks()

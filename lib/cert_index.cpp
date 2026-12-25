@@ -5,14 +5,18 @@
 
 #include "cert_index.h"
 
+#include <ctime>
+
 #include <QCryptographicHash>
+#include <QDateTime>
 #include <QList>
 #include <QPair>
+#include <QTimeZone>
+#include <QVariant>
 
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
 
-#include "asn1time.h"
 #include "dn_text.h"
 #include "func.h"
 #include "pki_key.h"
@@ -81,7 +85,27 @@ static QList<QPair<QString, QString>> sans(X509 *x)
 	return out;
 }
 
-static QString keyType(const EVP_PKEY *pkey)
+/* not a1time: that keeps 99991231235959Z as the epoch 0 */
+std::optional<qint64> seconds(const ASN1_TIME *t)
+{
+	struct tm tm{};
+	/* without a time ASN1_TIME_to_tm() returns now */
+	if (!t || !ASN1_TIME_to_tm(t, &tm)) {
+		ign_openssl_error();
+		return std::nullopt;
+	}
+	return QDateTime(QDate(tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday),
+			QTime(tm.tm_hour, tm.tm_min, tm.tm_sec),
+			QTimeZone::utc()).toSecsSinceEpoch();
+}
+
+static QVariant sqlSeconds(const ASN1_TIME *t)
+{
+	std::optional<qint64> s = seconds(t);
+	return s ? QVariant(*s) : QVariant(QMetaType(QMetaType::LongLong));
+}
+
+QString keyType(const EVP_PKEY *pkey)
 {
 	QString type = keytype::byPKEY(pkey).name;
 	if (type.isEmpty()) {
@@ -107,17 +131,18 @@ static QSqlError write(qint64 item, X509 *x)
 		return q.lastError();
 
 	const EVP_PKEY *pkey = X509_get0_pubkey(x);
-	QString subject = x509name(X509_get_subject_name(x)).rfc4514();
+	QString subject = x509name(X509_get_subject_name(x)).searchText();
 	SQL_PREPARE(q, "INSERT INTO cert_index (item, not_before, not_after, "
-			"key_type, key_bits, subject, subject_hash) "
-			"VALUES (?, ?, ?, ?, ?, ?, ?)");
+			"key_type, key_bits, subject, subject_lower, "
+			"subject_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?)");
 	q.bindValue(0, item);
-	q.bindValue(1, a1time(X509_get0_notBefore(x)).toSecsSinceEpoch());
-	q.bindValue(2, a1time(X509_get0_notAfter(x)).toSecsSinceEpoch());
+	q.bindValue(1, sqlSeconds(X509_get0_notBefore(x)));
+	q.bindValue(2, sqlSeconds(X509_get0_notAfter(x)));
 	q.bindValue(3, pkey ? keyType(pkey) : QString("unknown"));
 	q.bindValue(4, pkey ? EVP_PKEY_get_bits(pkey) : 0);
 	q.bindValue(5, subject);
-	q.bindValue(6, hash(subject));
+	q.bindValue(6, subject.toLower());
+	q.bindValue(7, hash(subject));
 	q.exec();
 	if (q.lastError().isValid())
 		return q.lastError();
@@ -156,56 +181,87 @@ int missing()
 	return q.first() ? q.value(0).toInt() : -1;
 }
 
+namespace {
+
+enum class Wrote { nothingLeft, all, refused, stopped };
+
+/* The rows of the next limit certificates after the item id after, in one
+ * transaction; after moves on to the last one it looked at. refused: the
+ * database did not take the row of that one, nothing is written. */
+Wrote writeNext(qint64 &after, int limit, int &written)
+{
+	Transaction;
+	if (!TransBegin())
+		return Wrote::stopped;
+	XSqlQuery q;
+	SQL_PREPARE(q, QString("SELECT c.item, c.cert %1 AND c.item > ? "
+			"ORDER BY c.item LIMIT ?").arg(missingRows));
+	q.bindValue(0, after);
+	q.bindValue(1, limit);
+	if (!q.exec())
+		return Wrote::stopped;
+	QList<QPair<qint64, QByteArray>> batch;
+	while (q.next())
+		batch << qMakePair(q.value(0).toLongLong(),
+			QByteArray::fromBase64(q.value(1).toByteArray()));
+	if (batch.isEmpty())
+		return Wrote::nothingLeft;
+	int rows = 0;
+	for (const auto &row : batch) {
+		after = row.first;
+		const unsigned char *p = reinterpret_cast<const unsigned char *>(
+				row.second.constData());
+		X509 *x = d2i_X509(nullptr, &p, row.second.size());
+		if (!x) {
+			/* stays without a row; the loaders report the
+			 * certificate itself (BTD-95) */
+			ign_openssl_error();
+			qWarning() << "cert_index: item" << row.first
+				<< "does not decode";
+			continue;
+		}
+		QSqlError e = write(row.first, x);
+		X509_free(x);
+		if (e.isValid()) {
+			qWarning() << "cert_index: item" << row.first << e.text();
+			/* a full or read-only database refuses every row */
+			return sqlErrorCode(QSqlDatabase::database().driverName(),
+				e.nativeErrorCode()) == "database_error" ?
+				Wrote::refused : Wrote::stopped;
+		}
+		rows++;
+	}
+	if (!TransCommit())
+		return Wrote::stopped;
+	written += rows;
+	return Wrote::all;
+}
+
+} // namespace
+
 int backfill(int batchSize, int *batches)
 {
 	int written = 0, done = 0;
+	/* Keyset over the item id: a certificate without a row that stays
+	 * is left behind instead of being selected again. A batch with a
+	 * row that is refused is written again one by one: PostgreSQL takes
+	 * nothing more in a transaction after an error. */
 	qint64 after = -1;
-	/* keyset over the item id: a certificate that does not decode is
-	 * left behind instead of being selected again */
+	int single = 0;
 	for (;;) {
-		Transaction;
-		if (!TransBegin())
+		qint64 last = after;
+		Wrote w = writeNext(last, single ? 1 : batchSize, written);
+		if (w == Wrote::nothingLeft || w == Wrote::stopped)
 			break;
-		XSqlQuery q;
-		SQL_PREPARE(q, QString("SELECT c.item, c.cert %1 AND c.item > ? "
-				"ORDER BY c.item LIMIT ?").arg(missingRows));
-		q.bindValue(0, after);
-		q.bindValue(1, batchSize);
-		q.exec();
-		QList<QPair<qint64, QByteArray>> batch;
-		while (q.next())
-			batch << qMakePair(q.value(0).toLongLong(),
-				QByteArray::fromBase64(q.value(1).toByteArray()));
-		if (batch.isEmpty())
-			break;
-		int rows = 0;
-		bool failed = false;
-		for (const auto &row : batch) {
-			after = row.first;
-			const unsigned char *p = reinterpret_cast<const unsigned char *>(
-					row.second.constData());
-			X509 *x = d2i_X509(nullptr, &p, row.second.size());
-			if (!x) {
-				/* stays without a row; the loaders report the
-				 * certificate itself (BTD-95) */
-				ign_openssl_error();
-				qWarning() << "cert_index: item" << row.first
-					<< "does not decode";
-				continue;
-			}
-			QSqlError e = write(row.first, x);
-			X509_free(x);
-			if (e.isValid()) {
-				qWarning() << "cert_index: item" << row.first << e.text();
-				failed = true;
-				break;
-			}
-			rows++;
+		if (w == Wrote::refused && !single) {
+			single = batchSize;
+			continue;
 		}
-		if (failed || !TransCommit())
-			break;
-		written += rows;
-		done++;
+		after = last;
+		if (single)
+			single--;
+		if (w == Wrote::all)
+			done++;
 	}
 	if (batches)
 		*batches = done;

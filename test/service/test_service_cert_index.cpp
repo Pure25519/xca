@@ -300,7 +300,7 @@ void test_service_cert_index::timesOutsideTheUsualRange()
 	/* the same certificate with a notAfter that is no time */
 	X509 *x = X509_dup(c->getCert());
 	ASN1_TIME *bad = ASN1_STRING_type_new(V_ASN1_UTCTIME);
-	ASN1_STRING_set1_string(bad, "991399");
+	ASN1_STRING_set1_string(bad, "991399999999Z");
 	X509_set1_notAfter(x, bad);
 	ASN1_STRING_free(bad);
 	unsigned char *der = nullptr;

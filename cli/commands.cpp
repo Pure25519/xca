@@ -6,6 +6,7 @@
  */
 
 #include <algorithm>
+#include <limits>
 #include <memory>
 
 #include <QDateTime>
@@ -15,6 +16,7 @@
 #include <openssl/objects.h>
 
 #include "lib/BioByteArray.h"
+#include "lib/cert_index.h"
 #include "lib/crl_policy.h"
 #include "lib/database_model.h"
 #include "lib/db_key.h"
@@ -732,11 +734,21 @@ static void cmdQueryDelete(CommandContext &ctx)
 				ctx.opts.args().value(0)).toJson());
 }
 
+/* A warning of a command that only reads: it has no result to put it in */
+static void readerWarning(const QString &code, const QString &detail)
+{
+	console_write(stderr, QString("warning %1: %2\n").arg(code, detail)
+			.toUtf8());
+}
+
 static void cmdQueryList(CommandContext &ctx)
 {
 	QJsonArray a;
-	for (const SavedQueries::Query &q : SavedQueries::list())
+	QStringList unreadable;
+	for (const SavedQueries::Query &q : SavedQueries::list(&unreadable))
 		a.append(q.toJson());
+	for (const QString &u : unreadable)
+		readerWarning("query_unreadable", u);
 	if (!ctx.text) {
 		JsonReport::write(stdout, JsonReport::queryList(a));
 		return;
@@ -786,18 +798,19 @@ static void cmdList(CommandContext &ctx)
 		InventoryFilter f = ctx.opts.has("query") ? saved :
 					optionFilter(ctx.opts);
 		qint64 now = QDateTime::currentDateTimeUtc().toSecsSinceEpoch();
-		qint64 after = 0;
-		for (;;) {
-			QList<qint64> page = f.page(after, 1000, QString(), now);
-			for (qint64 id : page) {
-				pki_base *pki = Store.lookupPki<pki_base>(QVariant(id));
-				if (pki)
-					items << pki;
-			}
-			if (page.size() < 1000)
-				break;
-			after = page.last();
+		for (qint64 id : f.page(0, std::numeric_limits<int>::max(),
+					QString(), now)) {
+			pki_base *pki = Store.find(id);
+			if (pki)
+				items << pki;
 		}
+		int missing = f.collection == "certificates" &&
+			!f.fields.isEmpty() ? CertIndex::missing() : 0;
+		if (missing > 0)
+			readerWarning("filter_index_incomplete", QObject::tr(
+				"%1 certificates have no filter columns yet, the "
+				"list may lack them; a command with the database "
+				"password writes them").arg(missing));
 	}
 	if (!ctx.text) {
 		JsonReport::write(stdout, JsonReport::itemList(items));

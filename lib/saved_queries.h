@@ -12,7 +12,11 @@
  * digit (invalid_query_name). A name that exists is query_exists, one that
  * does not is unknown_query. The filter is checked again when it is read,
  * so a row changed behind the lib's back is invalid_filter, not a wrong
- * list.
+ * list; it can still be deleted.
+ *
+ * The ca of a filter means the issuer (BTD-342), so its identity is saved
+ * too: when the CA certificate it was saved with is gone, the query reads
+ * back with another generation; without any it is unknown_reference.
  */
 
 #ifndef __SAVED_QUERIES_H
@@ -21,6 +25,7 @@
 #include <QJsonObject>
 #include <QList>
 #include <QString>
+#include <QStringList>
 
 #include "inventory_filter.h"
 
@@ -42,10 +47,10 @@ struct Query
 void checkName(const QString &name);
 void save(const ServiceContext &ctx, const QString &name,
 	  const InventoryFilter &filter);
-/* returns the deleted query */
+/* returns the deleted query, its filter as stored and not checked */
 Query remove(const ServiceContext &ctx, const QString &name);
-/* by name */
-QList<Query> list();
+/* by name; "name: reason" of each that get() refuses in *unreadable */
+QList<Query> list(QStringList *unreadable = nullptr);
 Query get(const QString &name);
 
 }
