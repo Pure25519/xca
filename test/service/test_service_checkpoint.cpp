@@ -146,6 +146,7 @@ class test_service_checkpoint : public ServiceTestCase
 	void seqDoesNotGrow();
 	void rowsBetweenTheParts_data();
 	void rowsBetweenTheParts();
+	void numberThatIsRounded();
 	void revocationInTheIndex();
 	void readErrorDuringVerify_data();
 	void readErrorDuringVerify();
@@ -1868,6 +1869,18 @@ void test_service_checkpoint::rowsBetweenTheParts()
 			.count("os:mallory"), 30);
 }
 
+/* An entry stored as 7.6 reads as 8 with a hash that fits, but a page of the
+ * export that goes on behind 7 or 8 would leave it out (BTD-156) */
+void test_service_checkpoint::numberThatIsRounded()
+{
+	appendSample(20);
+	changeFile(seqWithoutKey() <<
+		"UPDATE audit_log SET seq = 7.6 WHERE seq = 8");
+	AuditVerifyResult r = AuditLog::verify();
+	QCOMPARE(r.reason, QString("sequence"));
+	QCOMPARE(r.firstBrokenSeq, qint64(8));
+}
+
 /* A deleted revocation that an index with all columns still has: the check
  * reads the table (BTD-156) */
 void test_service_checkpoint::revocationInTheIndex()
@@ -1890,8 +1903,12 @@ void test_service_checkpoint::revocationInTheIndex()
 			"CASE serial WHEN '0999' THEN '0345' ELSE serial END")
 			+ ")", "(" + columns + ")", "revocations"));
 	/* what a query answers that is free to use the index */
-	QCOMPARE(sqlValue("SELECT serial FROM (SELECT " + columns +
-		" FROM revocations)").toString(), QString("0345"));
+	{
+		QSqlQuery q(QSqlDatabase::database());
+		QVERIFY(q.exec("SELECT " + columns + " FROM revocations"));
+		QVERIFY(q.next());
+		QCOMPARE(q.value(1).toString(), QString("0345"));
+	}
 	AuditVerifyResult r = AuditLog::verify();
 	QVERIFY2(!r.ok(), r.toJson().constData());
 	QCOMPARE(int(r.mismatches.size()), 2);

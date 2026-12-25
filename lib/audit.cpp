@@ -2127,7 +2127,8 @@ AuditVerifyResult AuditLog::verify(const AuditVerifyPins &pins)
 			all.exec();
 			throwOnError(all);
 			while (all.next()) {
-				if (all.value(0).toLongLong() != ++rows &&
+				/* not toLongLong(): that rounds 700.6 */
+				if (all.value(0).toDouble() != ++rows &&
 				    !r.firstBrokenSeq)
 					r.firstBrokenSeq = rows;
 			}
