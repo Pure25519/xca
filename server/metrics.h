@@ -10,7 +10,8 @@
  *   append-only), the remaining lifetime of the certificates and the age
  *   of the last audit checkpoint;
  * - processText() runs on the request thread: request latency per
- *   operation, the DB queue length and how the worker calls ended.
+ *   operation, the time to the nextUpdate of the client CRLs, the DB queue
+ *   length and how the worker calls ended.
  * Labels hold ids, serials and fingerprints only, never a subject.
  */
 

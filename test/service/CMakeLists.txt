@@ -193,9 +193,10 @@ if(CMAKE_NM)
   target_link_libraries(xcacore_release_seams PRIVATE
 	OpenSSL::Crypto ${QT}::Core ${QT}::Sql)
   add_dependencies(tests xcacore_release_seams)
-  # xca-server and its seams (server/test_seams.*, BTD-163) on POSIX hosts
+  # xca-server and its seams (server/test_seams.*, BTD-163), where it
+  # is built (XCA_BUILD_SERVER)
   set(release_server "")
-  if(NOT WIN32)
+  if(XCA_BUILD_SERVER)
     set(release_server -DSERVER=${PROJECT_BINARY_DIR}/xca-server)
   endif()
   add_test(NAME test_release_no_seams

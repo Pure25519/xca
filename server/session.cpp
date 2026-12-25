@@ -6,8 +6,6 @@
 
 #include "session.h"
 
-#include <atomic>
-
 #include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QFileInfo>
@@ -246,13 +244,9 @@ QJsonObject statusJob(const QString &actor, const CaScope &scope)
 	return status;
 }
 
-/* Whether the last audit entry of the server was written (BTD-163) */
-std::atomic<bool> auditWritten{ true };
-
-bool lastAuditWriteOk()
-{
-	return auditWritten.load();
-}
+/* Whether the last audit entry of the server was written (BTD-163); on the
+ * DB worker only */
+static bool auditWritten = true;
 
 QJsonObject readyJob()
 {
@@ -261,11 +255,22 @@ QJsonObject readyJob()
 			QObject::tr("No database is open"));
 	/* the write lock an audit entry needs; waits at most the busy
 	 * timeout of the connection while another process holds it */
-	XSqlQuery q;
-	SQL_PREPARE(q, "BEGIN IMMEDIATE");
-	execOrThrow(q, "readiness");
-	SQL_PREPARE(q, "ROLLBACK");
-	execOrThrow(q, "readiness");
+	Transaction;
+	TransThrow();
+	if (auditWritten) {
+		TransRollback();
+	} else {
+		/* not only the lock: a real write, down to the file */
+		XSqlQuery q;
+		SQL_PREPARE(q, "INSERT INTO settings (key_, value) "
+			"VALUES ('xca_server_ready', '')");
+		execOrThrow(q, "readiness");
+		SQL_PREPARE(q, "DELETE FROM settings WHERE "
+			"key_='xca_server_ready'");
+		execOrThrow(q, "readiness");
+		TransCommitThrow();
+		auditWritten = true;
+	}
 	return QJsonObject{ { "read_only", database_model::read_only } };
 }
 

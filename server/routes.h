@@ -46,6 +46,14 @@ class OperationTable;
 class PeerCertificate;
 class RoleHolder;
 
+/* The options of a listening socket: SO_REUSEADDR for a quick restart, not
+ * the SO_REUSEPORT of cpp-httplib, with which a second server on the same port
+ * would share its connections instead of failing (BTD-163) */
+inline void exclusivePort(socket_t sock)
+{
+	httplib::set_socket_opt(sock, SOL_SOCKET, SO_REUSEADDR, 1);
+}
+
 /* "cert:<lowercase hex SHA-256 of the peer certificate DER>", empty
  * without a peer certificate */
 std::string certActor(const httplib::Request &req);

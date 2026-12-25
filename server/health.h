@@ -8,11 +8,16 @@
  *
  * Every other method or path is 404 without a body; all of it is answered
  * before routing, so no request body is read. Ready means: the server has
- * started (database opened, TLS listener bound), a readiness job (the write
- * lock an audit entry needs) answers on the DB worker within
- * min(job_timeout_s, 2) seconds, the database is not read-only and the last
- * audit entry of the server was written. Only one readiness job is queued
- * at a time; while it is pending the answer is not ready.
+ * started (database opened, TLS listener bound) and does not stop, a
+ * readiness job (readyJob(): the write lock an audit entry needs, and a
+ * write after a lost entry) answers on the DB worker within
+ * min(job_timeout_s, 2) seconds and the database is not read-only. Only one
+ * readiness job is queued at a time; while it is pending the answer is not
+ * ready.
+ *
+ * Its connections are bounded apart from those of the TLS listener: four
+ * threads, 16 waiting connections, further ones are closed; a read or a
+ * write takes at most min(read_timeout_s or write_timeout_s, 2) seconds.
  */
 
 #ifndef __XCA_SERVER_HEALTH_H
@@ -30,6 +35,7 @@ class Server;
 namespace xcaserver {
 
 class DbWorker;
+class Limits;
 
 class Readiness
 {
@@ -40,17 +46,19 @@ class Readiness
 
   public:
 	Readiness(DbWorker &w, qint64 jobTimeoutS);
-	/* the database is open and the TLS listener bound */
-	void setStarted()
+	/* true: the database is open and the TLS listener bound; false:
+	 * the server stops */
+	void setStarted(bool on)
 	{
-		started = true;
+		started = on;
 	}
 	/* any thread */
 	bool ready();
 };
 
 /* /health, /ready and 404 for the rest on srv */
-void installHealth(httplib::Server &srv, Readiness &readiness, DbWorker &worker);
+void installHealth(httplib::Server &srv, Readiness &readiness, DbWorker &worker,
+		const Limits &limits);
 
 }
 

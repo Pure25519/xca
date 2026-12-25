@@ -5,6 +5,7 @@
 
 #include <algorithm>
 
+#include "config.h"
 #include "health.h"
 #include "session.h"
 #include "worker.h"
@@ -24,7 +25,7 @@ Readiness::Readiness(DbWorker &w, qint64 jobTimeoutS)
 
 bool Readiness::ready()
 {
-	if (!started || !lastAuditWriteOk())
+	if (!started)
 		return false;
 	/* one readiness job at a time: a stuck worker does not fill its
 	 * queue with probes */
@@ -44,9 +45,14 @@ bool Readiness::ready()
 	return r.state == JobResult::done && !r.body["read_only"].toBool();
 }
 
-void installHealth(httplib::Server &srv, Readiness &readiness, DbWorker &worker)
+void installHealth(httplib::Server &srv, Readiness &readiness, DbWorker &worker,
+		const Limits &limits)
 {
 	(void)worker;
+	srv.new_task_queue = []() { return new httplib::ThreadPool(4, 4, 16); };
+	srv.set_read_timeout(time_t(std::min<qint64>(limits.readTimeoutS, 2)), 0);
+	srv.set_write_timeout(time_t(std::min<qint64>(limits.writeTimeoutS, 2)), 0);
+	srv.set_socket_options(exclusivePort);
 	/* no request has a body here */
 	srv.set_payload_max_length(1);
 	srv.set_keep_alive_max_count(1);

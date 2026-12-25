@@ -6,6 +6,7 @@
 #include "metrics.h"
 
 #include <algorithm>
+#include <ctime>
 #include <limits>
 #include <set>
 
@@ -21,6 +22,7 @@
 #include "lib/sql.h"
 
 #include "session.h"
+#include "tls.h"
 #include "worker.h"
 
 namespace xcaserver {
@@ -36,6 +38,13 @@ QString label(const QString &value)
 	QString v = value;
 	v.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n");
 	return "\"" + v + "\"";
+}
+
+/* SHA-256 of a certificate, lowercase hex */
+QString fingerprint(const QByteArray &der)
+{
+	return QString::fromLatin1(QCryptographicHash::hash(der,
+				QCryptographicHash::Sha256).toHex());
 }
 
 /* The HELP and TYPE lines of a family */
@@ -120,7 +129,8 @@ QString Metrics::databaseText()
 		out << QString("xca_audit_entries_total{action=%1,channel=%2,"
 			"result=%3} %4").arg(label(action), label(channel),
 			label(result)).arg(e.second);
-		if (result == "success" && action == "certificate.issue")
+		if (result == "success" && (action == "certificate.issue" ||
+				action == "certificate.renew"))
 			issued[channel] += e.second;
 		if (result == "success" && action == "certificate.revoke")
 			revoked[channel] += e.second;
@@ -128,7 +138,7 @@ QString Metrics::databaseText()
 			errors[{ channel, action }] += e.second;
 	}
 	family(out, "xca_issuances_total", "counter",
-		"Certificates issued, by channel (audit action certificate.issue).");
+		"Certificates issued, by channel (audit actions certificate.issue and certificate.renew).");
 	for (const auto &e : issued)
 		out << QString("xca_issuances_total{channel=%1} %2")
 			.arg(label(e.first)).arg(e.second);
@@ -144,13 +154,13 @@ QString Metrics::databaseText()
 			.arg(label(e.first.first), label(e.first.second))
 			.arg(e.second);
 
-	/* the remaining lifetime; a CA is named by its bootstrap id, else by
-	 * its item id */
+	/* the remaining lifetime; a CA is named by its bootstrap id, which
+	 * all its certificates share (caItems()), else by its item id */
 	QMap<qint64, QString> bootstrapIds;
-	QMap<QString, qint64> cas = bootstrapCas();
-	for (auto it = cas.begin(); it != cas.end(); ++it)
-		if (!bootstrapIds.contains(it.value()))
-			bootstrapIds[it.value()] = it.key();
+	for (const QString &id : bootstrapCas().keys())
+		for (qint64 item : caItems({ id }))
+			if (!bootstrapIds.contains(item))
+				bootstrapIds[item] = id;
 	auto caId = [&bootstrapIds](const pki_x509 *ca) {
 		if (!ca)
 			return QString("none");
@@ -164,32 +174,39 @@ QString Metrics::databaseText()
 	std::map<QString, qint64> count, within7, within30;
 	std::map<QString, qint64> minimum;
 	for (pki_x509 *c : certs) {
-		qint64 left = now.secsTo(c->getNotAfter());
 		QString issuer = caId(c->getSigner());
 		count[issuer]++;
-		if (left >= 0 && left <= 7 * 86400)
-			within7[issuer]++;
-		if (left >= 0 && left <= 30 * 86400)
-			within30[issuer]++;
-		if (!minimum.count(issuer) || left < minimum[issuer])
-			minimum[issuer] = left;
-		if (c->isCA()) {
-			QString fp = QString::fromLatin1(QCryptographicHash::hash(
-				c->i2d(), QCryptographicHash::Sha256).toHex());
+		/* no expiry (RFC 5280: 99991231235959Z): no lifetime */
+		if (c->getNotAfter().isUndefined())
+			continue;
+		qint64 left = now.secsTo(c->getNotAfter());
+		QString fp = fingerprint(c->i2d());
+		/* what still has to be renewed: neither expired nor revoked */
+		if (left >= 0 && !c->isRevoked()) {
+			if (left <= 7 * 86400)
+				within7[issuer]++;
+			if (left <= 30 * 86400)
+				within30[issuer]++;
+			if (!minimum.count(issuer) || left < minimum[issuer])
+				minimum[issuer] = left;
+		}
+		if (c->isCA())
 			caLines << QString("xca_ca_certificate_expiry_seconds{"
 				"ca_id=%1,fingerprint=%2} %3").arg(label(caId(c)),
 				label(fp)).arg(left);
-		}
 		if (!limited)
 			certLines << QString("xca_certificate_expiry_seconds{"
-				"ca_id=%1,serial=%2} %3").arg(label(issuer),
-				label(c->getSerial().toHex())).arg(left);
+				"ca_id=%1,serial=%2,fingerprint=%3} %4")
+				.arg(label(issuer),
+				label(c->getSerial().toHex()), label(fp))
+				.arg(left);
 	}
 	family(out, "xca_ca_certificate_expiry_seconds", "gauge",
 		"Seconds until the CA certificate expires (negative: expired).");
 	out << caLines;
 	family(out, "xca_certificate_expiry_seconds", "gauge",
-		"Seconds until the certificate expires, by issuing CA and serial; "
+		"Seconds until the certificate expires, by issuing CA, serial and "
+		"fingerprint; "
 		"only up to metrics.certificates_max certificates.");
 	out << certLines;
 	family(out, "xca_metrics_certificates_limited", "gauge",
@@ -202,7 +219,8 @@ QString Metrics::databaseText()
 		out << QString("xca_certificates{ca_id=%1} %2")
 			.arg(label(e.first)).arg(e.second);
 	family(out, "xca_certificates_expiring", "gauge",
-		"Certificates that expire within 7 or 30 days, by issuing CA.");
+		"Certificates that expire within 7 or 30 days and are not revoked, "
+		"by issuing CA.");
 	for (const auto &e : count) {
 		out << QString("xca_certificates_expiring{ca_id=%1,within=\"7d\"} %2")
 			.arg(label(e.first)).arg(within7[e.first]);
@@ -210,7 +228,8 @@ QString Metrics::databaseText()
 			.arg(label(e.first)).arg(within30[e.first]);
 	}
 	family(out, "xca_certificate_min_expiry_seconds", "gauge",
-		"The shortest remaining lifetime of the certificates of a CA.");
+		"The shortest remaining lifetime of the certificates of a CA that "
+		"are neither expired nor revoked.");
 	for (const auto &e : minimum)
 		out << QString("xca_certificate_min_expiry_seconds{ca_id=%1} %2")
 			.arg(label(e.first)).arg(e.second);
@@ -257,6 +276,15 @@ QString Metrics::processText(DbWorker &worker)
 				"{operation_id=%1} %2").arg(op).arg(e.second.count);
 		}
 	}
+	family(out, "xca_client_crl_expiry_seconds", "gauge",
+		"Seconds until the nextUpdate of the CRL in use for a client CA, by "
+		"its fingerprint (negative: its clients are refused).");
+	if (std::shared_ptr<const ClientCrls> crls = clientCrls())
+		for (const auto &i : crls->issuers)
+			out << QString("xca_client_crl_expiry_seconds{"
+				"fingerprint=%1} %2").arg(label(
+				certSha256(i.ca))).arg(qint64(i.expires) -
+				qint64(std::time(nullptr)));
 	family(out, "xca_db_queue_length", "gauge",
 		"Jobs waiting for the database worker.");
 	out << QString("xca_db_queue_length %1").arg(worker.queued());

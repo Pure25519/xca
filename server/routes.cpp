@@ -661,6 +661,7 @@ void installRoutes(httplib::Server &srv, DbWorker &worker,
 	const Limits limits = config.limits;
 	/* condition 5 of the architecture: every limit explicit */
 	srv.set_payload_max_length(size_t(limits.payloadMaxBytes));
+	srv.set_socket_options(exclusivePort);
 	srv.set_read_timeout(time_t(limits.readTimeoutS), 0);
 	srv.set_write_timeout(time_t(limits.writeTimeoutS), 0);
 	srv.set_keep_alive_max_count(size_t(limits.keepAliveMaxCount));

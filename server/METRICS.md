@@ -6,7 +6,10 @@ The probes run on the health listener, which is optional and set in `xca-server.
 
 - it uses plain HTTP and needs no client certificate;
 - its address is a loopback address unless `allow_remote` is `true`;
-- its port must differ from the port of the TLS listener.
+- its port must differ from the port of the TLS listener, and no other process may listen on it;
+- it has four threads and room for 16 waiting connections, and closes further ones. A read or write takes at most two seconds, or `limits.read_timeout_s` and `limits.write_timeout_s` if they are shorter.
+
+It answers from before the database is opened until the last request of a stop is done.
 
 | Request | Answer |
 |---|---|
@@ -16,10 +19,10 @@ The probes run on the health listener, which is optional and set in `xca-server.
 
 `/ready` is ready only when all of these hold:
 
-- the database is open and the TLS listener is bound;
-- a job on the database worker takes and gives back the write lock that an audit entry needs (`BEGIN IMMEDIATE`, `ROLLBACK`), within `min(limits.job_timeout_s, 2)` seconds;
+- the database is open, the TLS listener is bound and the server is not stopping;
+- a job on the database worker takes and gives back the write lock that an audit entry needs, within `min(limits.job_timeout_s, 2)` seconds;
 - the database is not read-only;
-- the last audit entry of the server was written.
+- if the last audit entry of the server was lost, that job could also commit a write (which leaves nothing behind).
 
 While another process holds the database lock, or the worker is busy, the answer is not ready. Only one readiness job waits at a time. `/ready` writes no audit entry.
 
@@ -33,26 +36,29 @@ While another process holds the database lock, or the worker is busy, the answer
 
 Labels hold ids, serials and fingerprints, never a subject or a name.
 
-- **`ca_id`** is the bootstrap id of the CA (for example `ca-a`). Without one it is `item-<item id>`, and `none` when the issuer is not in the database.
+- **`ca_id`** is the bootstrap id of the CA (for example `ca-a`), also for a renewed certificate with the same name and key. Without one it is `item-<item id>`, and `none` when the issuer is not in the database.
 - **`serial`** is the serial number in hex, as the database stores it.
 - **`fingerprint`** is the SHA-256 of the certificate DER in lowercase hex.
 
 | Name | Type | Labels | Meaning |
 |---|---|---|---|
 | `xca_audit_entries_total` | counter | `action`, `channel`, `result` | entries of the audit log |
-| `xca_issuances_total` | counter | `channel` | `certificate.issue` with result `success` |
+| `xca_issuances_total` | counter | `channel` | `certificate.issue` and `certificate.renew` with result `success` |
 | `xca_revocations_total` | counter | `channel` | `certificate.revoke` with result `success` |
 | `xca_errors_total` | counter | `channel`, `action` | entries with result `failure` or `denied` |
 | `xca_ca_certificate_expiry_seconds` | gauge | `ca_id`, `fingerprint` | seconds until a CA certificate expires (negative: expired) |
-| `xca_certificate_expiry_seconds` | gauge | `ca_id` (issuer), `serial` | the same for every certificate, only up to `metrics.certificates_max` certificates |
+| `xca_certificate_expiry_seconds` | gauge | `ca_id` (issuer), `serial`, `fingerprint` | the same for every certificate, only up to `metrics.certificates_max` certificates |
 | `xca_metrics_certificates_limited` | gauge | | `1` when the per-certificate values are left out |
 | `xca_certificates` | gauge | `ca_id` (issuer) | certificates per issuing CA |
-| `xca_certificates_expiring` | gauge | `ca_id`, `within` (`7d`, `30d`) | certificates that expire within 7 or 30 days |
-| `xca_certificate_min_expiry_seconds` | gauge | `ca_id` | the shortest remaining lifetime per issuing CA |
+| `xca_certificates_expiring` | gauge | `ca_id`, `within` (`7d`, `30d`) | certificates that expire within 7 or 30 days, without the revoked ones |
+| `xca_certificate_min_expiry_seconds` | gauge | `ca_id` | the shortest remaining lifetime per issuing CA, without expired and revoked certificates; absent if there is no other |
+| `xca_client_crl_expiry_seconds` | gauge | `fingerprint` (of the client CA) | seconds until the `nextUpdate` of the CRL in use for a client CA; negative: its clients are refused until a new CRL is loaded |
 | `xca_audit_checkpoint_age_seconds` | gauge | | seconds since the last `audit.checkpoint` entry; absent without one |
 | `xca_http_request_duration_seconds` | histogram | `operation_id` | from the role check to the answer |
 | `xca_db_queue_length` | gauge | | jobs waiting for the database worker |
-| `xca_db_jobs_total` | counter | `state` (`done`, `failed`, `queue_full`, `timed_out`, `stopping`) | calls of the database worker by how they ended |
+| `xca_db_jobs_total` | counter | `state` (`done`, `failed`, `queue_full`, `timed_out`, `stopping`) | calls of the database worker by how they ended, without the entries nobody waits for |
+
+A certificate without an expiry (`99991231235959Z`, RFC 5280) counts in `xca_certificates` and has no value in the lifetime metrics.
 
 ### Where the counters come from
 

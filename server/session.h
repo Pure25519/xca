@@ -68,13 +68,11 @@ QJsonObject caScopeJob(const QJsonValue &reference, bool issuerOf);
  * the CA certificate (written by bxc-pki bootstrap) */
 QMap<QString, qint64> bootstrapCas();
 /* GET /ready (BTD-163): takes and gives back the write lock an audit entry
- * needs (BEGIN IMMEDIATE, ROLLBACK) and answers {read_only}; throws when
- * the database is not open or another process holds its lock past the
- * busy timeout */
+ * needs and answers {read_only}. If the last audit entry of the server
+ * (appendEntry) was lost, it also commits a write that leaves nothing
+ * behind. Throws when the database is not open, cannot be written, or
+ * another process holds its lock past the busy timeout */
 QJsonObject readyJob();
-/* Whether the last audit entry of the server (appendEntry) was written;
- * any thread */
-bool lastAuditWriteOk();
 /* server.stop, then the database is closed, also when the entry fails;
  * throws its error then. Nothing without an open database. */
 QJsonObject closeSession();
