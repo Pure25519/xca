@@ -420,7 +420,10 @@ void installRoutes(httplib::Server &srv, DbWorker &worker,
 		 * them: without the blanks around a value. The parser itself
 		 * answers 400 to more than 100 header lines and to a line
 		 * over CPPHTTPLIB_HEADER_MAX_LENGTH, with the same error as a
-		 * malformed header (documented deviations, BTD-319) */
+		 * malformed header. A request line over 32768 bytes
+		 * (CPPHTTPLIB_MAX_LINE_LENGTH) and a header over 64 KiB
+		 * (connections.cpp) are closed without an answer
+		 * (documented deviations, BTD-319) */
 		qint64 size = qint64(req.method.size() + req.target.size() +
 				req.version.size() + 4);
 		for (const auto &h : req.headers)

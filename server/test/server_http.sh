@@ -15,7 +15,9 @@
 #  6. the other statuses the library answers itself carry codes of the
 #     contract: 415 unsupported_media_type, 416 range_not_satisfiable, 501
 #     not_implemented
-#  7. the server still answers afterwards
+#  7. a request line over 32768 bytes and a header over 64 KiB, blanks
+#     included, are closed without an answer (documented deviation)
+#  8. the server still answers afterwards
 # Environment: SERVER, BXC_PKI, OPENSSL, WORK, CMAKE, SERVER_TEST_DIR.
 
 set -u
@@ -175,7 +177,22 @@ BODY=""
 req "$WORK/range.txt" GET /v1/status "Range: bytes=5-1"
 expect "Range: bytes=5-1" "$WORK/range.txt" 416 range_not_satisfiable
 
-# 7. still serving
+# 7. closed without an answer; below the 64 KiB blanks do no harm
+unanswered() {
+    if [ ! -s "$2" ]; then ok "$1: closed without an answer"; else
+        fail "$1: answered: $(head -1 "$2" | tr -d '\r')"; fi
+}
+req "$WORK/path-40000.txt" GET "/v1/$(filler 40000)"
+unanswered "a request line of 40000 bytes (deviation)" "$WORK/path-40000.txt"
+blank15000=$(filler 15000 | tr a ' ')
+req "$WORK/header-45k.txt" GET /v1/health "X-A:${blank15000}1" "X-B:${blank15000}1" \
+    "X-C:${blank15000}1"
+served "a header of 45 kB, nearly all blanks" "$WORK/header-45k.txt"
+req "$WORK/header-90k.txt" GET /v1/health "X-A:${blank15000}1" "X-B:${blank15000}1" \
+    "X-C:${blank15000}1" "X-D:${blank15000}1" "X-E:${blank15000}1" "X-F:${blank15000}1"
+unanswered "a header of 90 kB (deviation)" "$WORK/header-90k.txt"
+
+# 8. still serving
 req "$WORK/after.txt" GET /v1/health
 grep -q '^HTTP/1.1 200' "$WORK/after.txt" || fail "no /v1/health after the cases"
 kill -0 "$PID" 2> /dev/null || fail "xca-server is gone"
