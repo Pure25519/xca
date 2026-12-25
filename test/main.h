@@ -69,6 +69,7 @@ class test_main: public QObject
 
 	/* dumpDatabase.cpp */
 	void dumpAfterCancelledPassword();
+	void changeStalePassword();
 
 	/* dnBounds.cpp */
 	void dnUpperBounds();

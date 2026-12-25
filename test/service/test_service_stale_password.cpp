@@ -85,6 +85,8 @@ class test_service_stale_password : public ServiceTestCase
 	void dumpNeedsItsAuditEntry();
 	void readOnlyDump();
 	void auditKeyWithStalePassword();
+	void unreadableHash();
+	void keyDuringDumpPrompt();
 	void clipboardAfterCancelledPrompt();
 };
 
@@ -211,33 +213,38 @@ void test_service_stale_password::changeBeforeUpdate()
 	EVP_PKEY_free(evp);
 }
 
+/* Something happens while the prompt is open, then the answer */
+class Changes : public PwDialogUI_i
+{
+	std::function<int()> change;
+	Passwd answer;
+
+  public:
+	Changes(const std::function<int()> &c, const Passwd &a)
+		: change(c), answer(a) { }
+	enum open_result execute(pass_info *, Passwd *passwd, bool,
+			bool) override
+	{
+		if (change() != 0)
+			return pw_cancel;
+		*passwd = answer;
+		return pw_ok;
+	}
+	int selectToken(const QStringList &) override { return -1; }
+	int selectKeySlot(const QString &, const QStringList &) override
+	{
+		return -1;
+	}
+	void pinPadLogin(pass_info *, QThread *) override { }
+};
+
 /* The password changes while the prompt is open, and the new one is given:
  * the key fits and is stored */
 void test_service_stale_password::changeDuringPrompt()
 {
-	class Changes : public PwDialogUI_i
-	{
-		std::function<int()> change;
-	  public:
-		explicit Changes(const std::function<int()> &c) : change(c) { }
-		enum open_result execute(pass_info *, Passwd *passwd, bool,
-				bool) override
-		{
-			if (change() != 0)
-				return pw_cancel;
-			*passwd = newPass;
-			return pw_ok;
-		}
-		int selectToken(const QStringList &) override { return -1; }
-		int selectKeySlot(const QString &, const QStringList &) override
-		{
-			return -1;
-		}
-		void pinPadLogin(pass_info *, QThread *) override { }
-	};
 	reopen("", pw_cancel);
 	pwdialog->delegateTo(new Changes([this]() {
-		return otherProcess(dbPassword, newPass); }));
+		return otherProcess(dbPassword, newPass); }, Passwd(newPass)));
 	QCOMPARE(code([&]() { newKey("second"); }), QString());
 	pwdialog->delegateTo(nullptr);
 	QCOMPARE(count("private_keys"), 2);
@@ -274,7 +281,9 @@ void test_service_stale_password::resetNotStored()
 	QVERIFY(q.exec("CREATE TRIGGER refuse BEFORE UPDATE ON private_keys "
 		"BEGIN SELECT RAISE(ABORT, 'refused'); END"));
 	pwdialog->expect(keyPass);
-	code([&]() { keys->setOwnPass(keys->index(key), pki_key::ptCommon); });
+	QCOMPARE(code([&]() {
+		keys->setOwnPass(keys->index(key), pki_key::ptCommon); }),
+		QString("database_error"));
 	QCOMPARE(key->getOwnPass(), pki_key::ptPrivate);
 	QVERIFY(q.exec("DROP TRIGGER refuse"));
 	pwdialog->expect(keyPass);
@@ -554,6 +563,32 @@ void test_service_stale_password::auditKeyWithStalePassword()
 	QCOMPARE(otherProcess(dbPassword, newPass), 0);
 	QCOMPARE(code([&]() { AuditKey::generate(Passwd(dbPassword)); }),
 		QString("database_password_changed"));
+}
+
+/* A hash that cannot be read is an error, not an unchanged password */
+void test_service_stale_password::unreadableHash()
+{
+	QSqlQuery q;
+	QVERIFY(q.exec("ALTER TABLE settings RENAME TO hidden"));
+	QString result = code([]() { pki_evp::checkSessionPassword(); });
+	QVERIFY(q.exec("ALTER TABLE hidden RENAME TO settings"));
+	QCOMPARE(result, QString("database_error"));
+}
+
+/* A key that appears while the dump asks for the password has its entry */
+void test_service_stale_password::keyDuringDumpPrompt()
+{
+	reopen("", pw_cancel);
+	pwdialog->delegateTo(new Changes([this]() {
+		KeyContext *keys = KeyContext::session();
+		keys->password = dbPassword;
+		newKey("second");
+		keys->password = Passwd();
+		return 0; }, Passwd(dbPassword)));
+	QString dir = out.filePath("grown");
+	QCOMPARE(code([&]() { Database.dump(dir); }), QString());
+	pwdialog->delegateTo(nullptr);
+	checkDump(dir, 2, dbPassword);
 }
 
 /* PKCS#8 encrypted as clipboard format is written with the database

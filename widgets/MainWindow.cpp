@@ -540,9 +540,11 @@ void MainWindow::changeDbPass()
 {
 	Passwd pass;
 
-	if (!checkOldGetNewPass(pass))
-		return;
 	try {
+		/* before the questions: another program changed it (BTD-349) */
+		pki_evp::checkSessionPassword();
+		if (!checkOldGetNewPass(pass))
+			return;
 		Database.model<db_key>()->changeDatabasePassword(pass);
 	} catch (errorEx &e) {
 		XCA_ERROR(e);

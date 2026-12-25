@@ -9,6 +9,7 @@
 #include <QApplication>
 #include <QDir>
 #include <QFileDialog>
+#include <QSqlQuery>
 #include <QTemporaryDir>
 #include <QTimer>
 
@@ -16,6 +17,8 @@
 #include "lib/database_model.h"
 #include "lib/db_key.h"
 #include "lib/exception.h"
+#include "lib/pki_evp.h"
+#include "lib/XcaWarningCore.h"
 
 #include "main.h"
 
@@ -71,4 +74,30 @@ void test_main::dumpAfterCancelledPassword()
 	} catch (errorEx &err) {
 		QFAIL(CCHAR(err.getString()));
 	}
+}
+
+class errorTexts : public xcaWarningCore
+{
+	QStringList &texts;
+  public:
+	explicit errorTexts(QStringList &t) : texts(t) { }
+	void error(const QString &msg) override { texts << msg; }
+};
+
+/* Extra > Change DataBase password after another program changed the password:
+ * said before the questions, not after the new password was typed */
+void test_main::changeStalePassword()
+{
+	QStringList texts;
+	openDB();
+	QSqlQuery q;
+	q.prepare("UPDATE settings SET value=? WHERE key_='pwhash'");
+	q.addBindValue(pki_evp::sha512passwT("other", pki_evp::sessionHash()));
+	QVERIFY(q.exec());
+	pwdialog->setExpectations(QList<pw_expect*>{});
+	xcaWarning::setGui(new errorTexts(texts));
+	mainwin->changeDbPass();
+	xcaWarning::setGui(new xcaWarningCore());
+	QCOMPARE(texts.size(), 1);
+	QVERIFY2(texts[0].contains("Another program"), CCHAR(texts[0]));
 }
