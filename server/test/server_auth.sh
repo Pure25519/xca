@@ -30,8 +30,8 @@
 #     (the formerly valid certificate is then refused) and keeps the old
 #     one for an invalid file; the start is refused (exit 2, invalid_config
 #     /tls/client_crl) for an expired CRL, a client CA without CRL, a CRL
-#     of a foreign CA and a file that holds no CRL; a CRL that expires
-#     while the server runs refuses every handshake with crl_expired
+#     of a foreign CA and a file that holds no CRL; the further cases are
+#     in server_crl.sh
 #  F. no key value in the server's output or the audit export; xca
 #     --audit-verify is ok
 # BTD-311, BTD-312, BTD-314:
@@ -666,23 +666,6 @@ withcrl "$P/g3-nocrl.pem" $((BASE + 6)) false 10 "$ROLES_G" > "$WORK/g3-nocrl.js
 refused_start g3-nocrl "$WORK/g3-nocrl.json" "no CRL of the client CA"
 withcrl "$P/does-not-exist.pem" $((BASE + 6)) false 10 "$ROLES_G" > "$WORK/g3-absent.json"
 refused_start g3-absent "$WORK/g3-absent.json" "is not a readable file"
-
-# G4: a CRL that expires while the server runs: fail closed, crl_expired
-xs_crl "$P" ca "$P/g4-ca.pem" -crlsec 40
-xs_crl "$P" ca2 "$P/g4-ca2.pem" -crlsec 40
-G4_MADE=$(date +%s)
-cat "$P/g4-ca.pem" "$P/g4-ca2.pem" > "$P/g4-crl.pem"
-PORT=$((BASE + 7))
-withcrl "$P/g4-crl.pem" "$PORT" false 1000 "$ROLES_G" > "$WORK/g4.json"
-if start g4 "$WORK/g4.json"; then
-    left=$((G4_MADE + 42 - $(date +%s)))
-    [ "$left" -gt 0 ] && sleep "$left"
-    send "$R/g4-expired" admin GET /v1/status
-    no_answer "after the CRL expired" "$R/g4-expired"
-    stop g4
-    have "auth.denied crl_expired" +1 "action = 'auth.denied' AND $(pj reason) = 'crl_expired' AND $(pj subject) = 'CN=admin'"
-    ok "G4 an expired CRL refuses the handshake"
-fi
 
 # === F. no secret anywhere; the audit log verifies ===================================
 QT_QPA_PLATFORM=offscreen "$XCA" --no-gui --database="$DB" --password=env:XCA_SERVER_DB_PASSWORD \
