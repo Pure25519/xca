@@ -6,6 +6,12 @@
 # xs_role) and nowhere else.
 #
 # Environment: CMAKE (the cmake program), SERVER_TEST_DIR (server/test).
+#
+# Ports: every test has a range of its own, so that tests running in
+# parallel cannot coincide (cpp-httplib sets SO_REUSEPORT, two servers on one
+# port would share its connections), below the ports the kernel gives to
+# clients: 21000 auth, 22000 lifecycle, 23000 limits, 24000 lock, 25000 tls,
+# 26000 slow. A new test takes the next thousand.
 
 : "${CMAKE:?CMAKE is not set}" "${SERVER_TEST_DIR:?SERVER_TEST_DIR is not set}"
 

@@ -56,6 +56,16 @@ To build XCA you need:
  - Make: `cmake --build build -j5`
  - Install: `sudo cmake --install build`
  - Or install local and copy later as root: `DESTDIR=DEST cmake --install build --prefix /usr`
+ - The REST server `xca-server` is built, tested and installed by default
+   on Linux and macOS (`-DXCA_BUILD_SERVER=ON`). A build of the GUI and the
+   command line only, or a distribution package without the server, sets
+   `-DXCA_BUILD_SERVER=OFF`. On Windows the server is not set up and the
+   option is OFF. The test of slow and
+   silent clients (`test_server_slow`) runs on Linux only. While all workers
+   are busy, a request may take longer than `limits.read_timeout_s`: the wait
+   for a worker is added, at most that value times the rounds of a full queue,
+   and one second (`server/connections.h`). `limits.connections_per_peer_max`
+   counts an IPv4 address, or all clients of one IPv6 subnet (/64) together.
 
 ### Apple macos
 
