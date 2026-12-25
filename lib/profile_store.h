@@ -95,7 +95,9 @@ namespace ProfileStore
 	 * same */
 	QStringList assigned(const pki_x509 *ca, const QString &kind);
 	/* The renewal of a CA with a new key: to gets the assignments of
-	 * from, with an audit entry each. In the caller's transaction */
+	 * from, with an audit entry each. A profile without a signature for
+	 * the new key is left behind, with a "failure" entry
+	 * profile_signature_mismatch. In the caller's transaction */
 	void inherit(const ServiceContext &ctx, const pki_x509 *from,
 			pki_x509 *to);
 	/* The policies db_x509::newCert() checks for every issuance under

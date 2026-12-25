@@ -11,6 +11,9 @@
 #include <QJsonDocument>
 #include <QTemporaryDir>
 
+#include <QJsonArray>
+
+#include <functional>
 #include <memory>
 
 #include <openssl/err.h>
@@ -66,6 +69,10 @@ class test_service_ca_renewal : public ServiceTestCase
 	static X509Ptr forged(pki_x509 *ca, const QString &cn,
 			const QString &type);
 	pki_x509 *externalRenewal(pki_x509 *ca, pki_x509 *root);
+	/* template re-issued by signer's key: a new serial, changed by
+	 * edit, and imported */
+	pki_x509 *reissued(pki_x509 *template_, pki_x509 *signer,
+			const std::function<void(X509 *)> &edit = nullptr);
 	void policy(pki_x509 *ca, const QString &json);
 	static QByteArray akiSerial(pki_x509 *c);
 	static QString verifyChain(pki_x509 *c, pki_x509 *anchor);
@@ -81,6 +88,15 @@ class test_service_ca_renewal : public ServiceTestCase
 	void rootAkiOfIssuerSerialForm();
 	void rekeyedRootAkiOfIssuerSerialForm();
 	void subCaAkiFollowsIssuer();
+	void replacedIssuerIsStillFound();
+	void otherKeyIdentifierOfTheNewGeneration();
+	void generationNotYetValidDoesNotSign();
+	void brokenRenewedRootIsSelfSigned();
+	void uniquenessAfterReplace();
+	void profileThatCannotFitIsNotInherited();
+	void rekeyRootWithoutUsableSki_data();
+	void rekeyRootWithoutUsableSki();
+	void movedAssignmentsAreAudited();
 };
 
 static const char labOnly[] = "{\"schema\":\"urn:bxc-pki:schema:policy:v1\","
@@ -246,6 +262,20 @@ pki_x509 *test_service_ca_renewal::externalRenewal(pki_x509 *ca,
 	ASN1_INTEGER_set(X509_get_serialNumber(x.get()), 0x1000 + ++files);
 	X509_gmtime_adj(X509_getm_notAfter(x.get()), 8L * 365 * 24 * 3600);
 	pki_evp *key = dynamic_cast<pki_evp *>(root->getRefKey());
+	PKeyPtr priv(key ? key->decryptKey() : nullptr, EVP_PKEY_free);
+	if (!priv || !X509_sign(x.get(), priv.get(), EVP_sha256()))
+		return nullptr;
+	return import(x.get());
+}
+
+pki_x509 *test_service_ca_renewal::reissued(pki_x509 *template_,
+		pki_x509 *signer, const std::function<void(X509 *)> &edit)
+{
+	X509Ptr x(X509_dup(template_->getCert()), X509_free);
+	ASN1_INTEGER_set(X509_get_serialNumber(x.get()), 0x2000 + ++files);
+	if (edit)
+		edit(x.get());
+	pki_evp *key = dynamic_cast<pki_evp *>(signer->getRefKey());
 	PKeyPtr priv(key ? key->decryptKey() : nullptr, EVP_PKEY_free);
 	if (!priv || !X509_sign(x.get(), priv.get(), EVP_sha256()))
 		return nullptr;
@@ -489,8 +519,9 @@ void test_service_ca_renewal::rekeyedRootAkiOfIssuerSerialForm()
 	QCOMPARE(verifyChain(nu, nu), QString("ok"));
 }
 
-/* a sub CA that names its issuer by serial stays under that generation
- * of the root, and its renewal names the certificate that signs it */
+/* a sub CA that names its issuer by serial stays stored under that
+ * generation of the root; its renewal is signed by the current one and
+ * names it */
 void test_service_ca_renewal::subCaAkiFollowsIssuer()
 {
 	pki_x509 *root = issue(caSpec("AKI Root"));
@@ -504,12 +535,235 @@ void test_service_ca_renewal::subCaAkiFollowsIssuer()
 	pki_x509 *root2 = nullptr, *sub2 = nullptr;
 	QCOMPARE(renewCode(root, &root2, nullptr, "P20Y"),
 		QString("<renewed>"));
+	QCOMPARE(sub->getSigner(), root);
 	QCOMPARE(renewCode(sub, &sub2), QString("<renewed>"));
-	pki_x509 *signer = sub2->getSigner();
-	QCOMPARE(signer, sub->getSigner());
 	QCOMPARE(akiSerial(sub2), integer(X509_get0_serialNumber(
-						signer->getCert())));
-	QCOMPARE(verifyChain(sub2, signer), QString("ok"));
+						root2->getCert())));
+	QCOMPARE(sub2->getSigner(), root2);
+	QCOMPARE(verifyChain(sub2, root2), QString("ok"));
+}
+
+/* 'Replace' deleted the generation the AKI names */
+void test_service_ca_renewal::replacedIssuerIsStillFound()
+{
+	pki_x509 *root = issue(caSpec("Gone Root"));
+	QVERIFY(root);
+	IssuanceSpec spec = caSpec("Gone Sub", root);
+	spec.extensions.authorityKeyIdIssuer = true;
+	pki_x509 *sub = issue(spec);
+	QVERIFY(sub);
+	pki_x509 *root2 = nullptr, *sub2 = nullptr;
+	QCOMPARE(renewCode(root, &root2, nullptr, "P20Y"),
+		QString("<renewed>"));
+	certs()->deleteItems(ctx, { root });
+	QCOMPARE(sub->getSigner(), nullptr);
+	QCOMPARE(renewCode(sub, &sub2), QString("<renewed>"));
+	QCOMPARE(akiSerial(sub2), integer(X509_get0_serialNumber(
+						root2->getCert())));
+	QCOMPARE(verifyChain(sub2, root2), QString("ok"));
+}
+
+/* an external renewal may compute the key identifier another way */
+void test_service_ca_renewal::otherKeyIdentifierOfTheNewGeneration()
+{
+	pki_x509 *root = issue(caSpec("Ski Root"));
+	QVERIFY(root);
+	pki_x509 *leaf = issue(leafSpec("ski leaf", root, "ski.example"));
+	QVERIFY(leaf);
+	pki_x509 *root2 = reissued(root, root, [](X509 *x) {
+		X509_gmtime_adj(X509_getm_notBefore(x), -3600);
+		for (int nid : { NID_authority_key_identifier,
+				NID_subject_key_identifier }) {
+			int i = X509_get_ext_by_NID(x, nid, -1);
+			X509_EXTENSION_free(X509_delete_ext(x, i));
+		}
+		ASN1_OCTET_STRING *id = ASN1_OCTET_STRING_new();
+		ASN1_OCTET_STRING_set(id,
+			(const unsigned char *)"another identifier", 18);
+		X509_add1_ext_i2d(x, NID_subject_key_identifier, id, 0, 0);
+		ASN1_OCTET_STRING_free(id);
+	});
+	QVERIFY(root2);
+	pki_x509 *leaf2 = nullptr;
+	QCOMPARE(renewCode(leaf, &leaf2, nullptr, "P30D"),
+		QString("<renewed>"));
+	QCOMPARE(verifyChain(leaf2, root2), QString("ok"));
+}
+
+void test_service_ca_renewal::generationNotYetValidDoesNotSign()
+{
+	pki_x509 *root = issue(caSpec("Future Root"));
+	QVERIFY(root);
+	pki_x509 *leaf = issue(leafSpec("now", root, "now.example"));
+	QVERIFY(leaf);
+	pki_x509 *next = reissued(root, root, [](X509 *x) {
+		X509_gmtime_adj(X509_getm_notBefore(x), 30 * 24 * 3600);
+		X509_gmtime_adj(X509_getm_notAfter(x), 20L * 365 * 24 * 3600);
+	});
+	QVERIFY(next);
+	pki_x509 *nu = nullptr;
+	QCOMPARE(renewCode(leaf, &nu, nullptr, "P30D"), QString("<renewed>"));
+}
+
+/* a root renewed before BTD-344: its AKI names the serial of the
+ * predecessor, so the database stored it below that one */
+void test_service_ca_renewal::brokenRenewedRootIsSelfSigned()
+{
+	IssuanceSpec spec = caSpec("Broken Root");
+	spec.extensions.authorityKeyIdIssuer = true;
+	pki_x509 *root = issue(spec);
+	QVERIFY(root);
+	pki_x509 *broken = reissued(root, root);
+	QVERIFY(broken);
+	QCOMPARE(broken->getSigner(), root);
+
+	for (bool deleted : { false, true }) {
+		if (deleted)
+			certs()->deleteItems(ctx, { root });
+		pki_x509 *nu = nullptr;
+		QCOMPARE(renewCode(broken, &nu), QString("<renewed>"));
+		QCOMPARE(nu->getSigner(), nu);
+		QCOMPARE(akiSerial(nu), integer(X509_get0_serialNumber(
+							nu->getCert())));
+		QCOMPARE(verifyChain(nu, nu), QString("ok"));
+	}
+}
+
+/* the certificate whose AKI names the deleted generation has no issuer
+ * column any more, it still counts */
+void test_service_ca_renewal::uniquenessAfterReplace()
+{
+	pki_x509 *ca = issue(caSpec("Replaced Unique Root"));
+	QVERIFY(ca);
+	policy(ca, "{\"schema\":\"urn:bxc-pki:schema:policy:v1\","
+		"\"id\":\"unique-dn\",\"uniqueness\":{\"fields\":"
+		"[\"subject_dn\"],\"scope\":\"issuer\",\"status\":[\"valid\"]}}");
+	IssuanceSpec twin = leafSpec("twin", ca, "twin.example");
+	twin.extensions.authorityKeyIdIssuer = true;
+	pki_x509 *first = issue(twin);
+	QVERIFY(first);
+	pki_x509 *nu = nullptr;
+	QCOMPARE(renewCode(ca, &nu, nullptr, "P20Y"), QString("<renewed>"));
+	certs()->deleteItems(ctx, { ca });
+	QCOMPARE(first->getSigner(), nullptr);
+	QCOMPARE(issueCode(leafSpec("twin", nu, "twin.example")),
+		QString("policy_not_unique"));
+}
+
+void test_service_ca_renewal::profileThatCannotFitIsNotInherited()
+{
+	QFile f(SERVICE_TEST_DATA "/profiles/generic/xca-tls-client.json");
+	QVERIFY(f.open(QIODevice::ReadOnly));
+	QJsonObject doc = QJsonDocument::fromJson(f.readAll()).object();
+	doc["id"] = "rsa-only";
+	doc["key_types"] = QJsonArray{ "rsa-2048" };
+	for (const char *member : { "signature", "ku_by_key_type" }) {
+		QJsonObject o = doc[member].toObject();
+		o.remove("ec");
+		doc[member] = o;
+	}
+	ProfileStore::create(ctx, "profile", doc);
+	pki_x509 *ca = issue(caSpec("RSA Root", nullptr, "RSA:2048"));
+	QVERIFY(ca);
+	ProfileStore::assign(ctx, ca, "profile", "rsa-only");
+	policy(ca, labOnly);
+
+	pki_x509 *nu = nullptr;
+	QCOMPARE(renewCode(ca, &nu, newKey("RSA Root EC")),
+		QString("<renewed>"));
+	QCOMPARE(ProfileStore::assigned(nu, "profile"), QStringList());
+	QCOMPARE(ProfileStore::assigned(nu, "policy"),
+		QStringList{ "labonly" });
+	bool logged = false;
+	for (const AuditEntry &e : AuditLog::entries())
+		logged |= e.action == "profile.assign" &&
+			e.result == "failure" &&
+			e.errorCode == "profile_signature_mismatch";
+	QVERIFY(logged);
+	/* and a later version of the profile is not blocked */
+	doc["description"] = "version 2";
+	ProfileStore::update(ctx, "profile", doc);
+	QCOMPARE(ProfileStore::show("profile", "rsa-only").version, 2);
+}
+
+void test_service_ca_renewal::rekeyRootWithoutUsableSki_data()
+{
+	QTest::addColumn<bool>("withSki");
+	/* issuer and serial only, no subject key identifier */
+	QTest::newRow("no SKI") << false;
+	/* the AKI before the SKI */
+	QTest::newRow("AKI before SKI") << true;
+}
+
+void test_service_ca_renewal::rekeyRootWithoutUsableSki()
+{
+	QFETCH(bool, withSki);
+	PKeyPtr key(EVP_EC_gen("P-256"), EVP_PKEY_free);
+	X509Ptr x(X509_new(), X509_free);
+	X509_set_version(x.get(), 2);
+	ASN1_INTEGER_set(X509_get_serialNumber(x.get()), 0x77);
+	X509_NAME *name = X509_NAME_new();
+	X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_UTF8,
+		(const unsigned char *)(withSki ? "Order Root" : "Bare Root"),
+		-1, -1, 0);
+	X509_set_subject_name(x.get(), name);
+	X509_set_issuer_name(x.get(), name);
+	X509_NAME_free(name);
+	X509_gmtime_adj(X509_getm_notBefore(x.get()), -3600);
+	X509_gmtime_adj(X509_getm_notAfter(x.get()), 365 * 24 * 3600);
+	X509_set_pubkey(x.get(), key.get());
+	X509V3_CTX v3;
+	X509V3_set_ctx_nodb(&v3);
+	X509V3_set_ctx(&v3, x.get(), x.get(), nullptr, nullptr, 0);
+	auto add = [&](const char *ext_name, const char *value) {
+		X509_EXTENSION *ext = X509V3_EXT_conf(nullptr, &v3,
+				ext_name, value);
+		X509_add_ext(x.get(), ext, -1);
+		X509_EXTENSION_free(ext);
+	};
+	add("basicConstraints", "critical,CA:TRUE");
+	if (withSki) {
+		add("subjectKeyIdentifier", "hash");
+		add("authorityKeyIdentifier", "keyid:always");
+		int i = X509_get_ext_by_NID(x.get(),
+				NID_subject_key_identifier, -1);
+		X509_EXTENSION *ski = X509_delete_ext(x.get(), i);
+		X509_add_ext(x.get(), ski, -1);
+		X509_EXTENSION_free(ski);
+	} else {
+		add("authorityKeyIdentifier", "issuer:always");
+	}
+	QVERIFY(X509_sign(x.get(), key.get(), EVP_sha256()));
+	ERR_clear_error();
+	pki_x509 *root = import(x.get());
+	QVERIFY(root);
+
+	pki_x509 *nu = nullptr;
+	QCOMPARE(renewCode(root, &nu, newKey("new root key")),
+		QString("<renewed>"));
+	QCOMPARE(verifyChain(nu, nu), QString("ok"));
+	QCOMPARE(X509_get_ext_count(nu->getCert()),
+		X509_get_ext_count(root->getCert()));
+	for (int i = 0; i < X509_get_ext_count(root->getCert()); i++)
+		QCOMPARE(OBJ_obj2nid(X509_EXTENSION_get_object(
+				X509_get_ext(nu->getCert(), i))),
+			OBJ_obj2nid(X509_EXTENSION_get_object(
+				X509_get_ext(root->getCert(), i))));
+}
+
+void test_service_ca_renewal::movedAssignmentsAreAudited()
+{
+	pki_x509 *ca = issue(caSpec("Logged Root"));
+	QVERIFY(ca);
+	policy(ca, labOnly);
+	pki_x509 *nu = nullptr;
+	QCOMPARE(renewCode(ca, &nu, nullptr, "P2Y"), QString("<renewed>"));
+	certs()->deleteItems(ctx, { ca });
+	AuditEntry e = AuditLog::entries().last();
+	QCOMPARE(e.action, QString("object.delete"));
+	QCOMPARE(e.params.value("policies").toString(), QString("labonly"));
+	QCOMPARE(e.params.value("ca_id").toLongLong(),
+		nu->getSqlItemId().toLongLong());
 }
 
 XCA_SERVICE_TEST_MAIN(test_service_ca_renewal)

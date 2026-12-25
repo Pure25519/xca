@@ -166,7 +166,7 @@ void CertTreeView::renewal(QModelIndexList indexes)
 
 	try {
 		oldcert = db_base::fromIndex<pki_x509>(idx);
-		if (!oldcert || !(signer = oldcert->getSigner()) ||
+		if (!oldcert || !(signer = RenewalSpec::issuerOf(oldcert)) ||
 				!(signkey = signer->getRefKey()) ||
 				signkey->isPubKey())
 			return;
@@ -197,7 +197,7 @@ void CertTreeView::renewal(QModelIndexList indexes)
 				spec.notAfter.setUndefined();
 			else
 				spec.notAfter = dlg->notAfter->getDate();
-			pki_x509 *s = oldcert->getSigner();
+			pki_x509 *s = RenewalSpec::issuerOf(oldcert);
 			spec.hashAlgo = dlg->hashFor(s ? s->getRefKey() : nullptr);
 			spec.keepSerial = dlg->keepSerial->isChecked();
 			specs << spec;

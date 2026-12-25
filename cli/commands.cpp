@@ -37,6 +37,7 @@
 #include "lib/pki_multi.h"
 #include "lib/pki_temp.h"
 #include "lib/pki_x509.h"
+#include "lib/profile_store.h"
 #include "lib/pki_x509req.h"
 #include "lib/request.h"
 #include "lib/template.h"
@@ -540,6 +541,21 @@ static void cmdSign(CommandContext &ctx)
 
 /* --- renew ------------------------------------------------------------ */
 
+/* The profiles a re-key of a CA could not take along (BTD-344) */
+static void warnLeftBehind(CommandContext &ctx, const pki_x509 *old,
+			const pki_x509 *cert)
+{
+	if (!cert->isCA())
+		return;
+	QStringList left = ProfileStore::assigned(old, "profile");
+	for (const QString &name : ProfileStore::assigned(cert, "profile"))
+		left.removeAll(name);
+	if (!left.isEmpty())
+		ctx.result->warning("profile_not_inherited", QObject::tr(
+			"No signature for the new key, so not assigned to the "
+			"new CA: %1").arg(left.join(", ")));
+}
+
 /* BTD-56: subject, extensions and issuer of the predecessor through
  * db_x509::renew(); the predecessor stays (revoke is its own command) */
 static void cmdRenew(CommandContext &ctx)
@@ -572,7 +588,7 @@ static void cmdRenew(CommandContext &ctx)
 	r.notBefore = period.notBefore;
 	r.notAfter = period.notAfter;
 	r.validity = period.validity;
-	pki_x509 *issuer = old->getSigner();
+	pki_x509 *issuer = RenewalSpec::issuerOf(old);
 
 	pki_multi fileItems;
 	/* --plan of a re-key: the new key is made in memory only, never
@@ -620,7 +636,8 @@ static void cmdRenew(CommandContext &ctx)
 		 * inside the transaction --plan rolls back; the result
 		 * carries no document */
 		IssuanceSpec spec = r.issuanceSpec();
-		Database.model<db_x509>()->renew(ctx.svc, { r });
+		warnLeftBehind(ctx, old,
+			Database.model<db_x509>()->renew(ctx.svc, { r })[0]);
 		ctx.result->plannedCertificate(spec);
 		renewal["successor"] = QJsonValue();
 		ctx.result->set("renewal", renewal);
@@ -636,6 +653,7 @@ static void cmdRenew(CommandContext &ctx)
 	/* the spec it was issued from, for the cap (validity_capped) */
 	IssuanceSpec spec = r.issuanceSpec();
 	ctx.result->writtenCertificate(cert, spec);
+	warnLeftBehind(ctx, old, cert);
 	renewal["successor"] = ref(cert);
 	ctx.result->set("renewal", renewal);
 	if (o.has("rekey"))

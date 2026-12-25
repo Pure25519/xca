@@ -618,8 +618,10 @@ void Policy::check(const IssuanceSpec &spec, const pki_x509 *cert,
 		 * (schema policy, uniqueness; BTD-201) */
 		if (predecessor && q.value(0).toLongLong() == predecessor)
 			continue;
-		/* the scope of a CA's certificate: its issuer column */
-		if (byIssuer && spec.signer &&
+		/* the scope of a CA's certificate: its issuer column. It is
+		 * empty when the generation its AKI names was deleted */
+		bool orphan = q.value(1).isNull();
+		if (byIssuer && spec.signer && !orphan &&
 		    !signers.contains(q.value(1).toLongLong()))
 			continue;
 		QByteArray der = QByteArray::fromBase64(q.value(3).toByteArray());
@@ -628,8 +630,25 @@ void Policy::check(const IssuanceSpec &spec, const pki_x509 *cert,
 		X509 *o = d2i_X509(nullptr, &p, der.size());
 		if (!o)
 			continue;
-		QString st = status(o, revoked.contains(q.value(1).toString() +
-					":" + q.value(2).toString()));
+		bool isRevoked = revoked.contains(q.value(1).toString() + ":" +
+						q.value(2).toString());
+		if (byIssuer && spec.signer && orphan) {
+			X509 *ca = spec.signer->getCert();
+			/* -1, cannot be checked, counts: the stricter way */
+			if (X509_NAME_cmp(X509_get_issuer_name(o),
+					X509_get_subject_name(ca)) != 0 ||
+			    X509_verify(o, X509_get0_pubkey(ca)) == 0) {
+				ign_openssl_error();
+				X509_free(o);
+				continue;
+			}
+			ign_openssl_error();
+			for (qlonglong id : signers)
+				isRevoked |= revoked.contains(
+					QString::number(id) + ":" +
+					q.value(2).toString());
+		}
+		QString st = status(o, isRevoked);
 		/* the scope of a self-signed certificate is itself: the roots
 		 * of the same key (a root issued again), not every certificate
 		 * whose signer is unknown (BTD-201) */

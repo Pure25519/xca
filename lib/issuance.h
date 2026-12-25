@@ -304,6 +304,13 @@ class RenewalSpec
 	 * predecessor that is deleted afterwards (the dialog's "replace") */
 	bool keepSerial{};
 
+	/* The certificate that signs the renewal of cert: cert itself when
+	 * it names itself and its signature verifies with its own key,
+	 * whatever its authority key identifier says; else the current
+	 * generation of its issuer, i.e. the newest CA certificate with the
+	 * issuer's name and key that is valid now (BTD-344). NULL when the
+	 * database has no issuer. */
+	static pki_x509 *issuerOf(pki_x509 *cert);
 	/* A new key that differs from the predecessor's */
 	bool rekey() const;
 	/* The issuance of the renewal. Throws serviceError

@@ -200,3 +200,28 @@ audit_has("${lines}" "\"warning\":\"predecessor_key_compromised\""
 audit_has("${lines}" "\"error_code\":\"issuer_not_yet_valid\"" "issuer check")
 audit_has("${lines}" "\"action\":\"certificate.renew\".*\"error_code\":\"unknown_reference\""
   "unknown reference")
+
+# --- a re-key to another key type and a profile without a signature for it ------
+set(rk "${WORK}/rk")
+file(READ "${CMAKE_CURRENT_LIST_DIR}/../../test/service/data/profiles/generic/xca-tls-client.json" prof)
+string(JSON prof SET "${prof}" id [=["rsa-only"]=])
+string(JSON prof SET "${prof}" key_types [=[["rsa-2048"]]=])
+string(JSON prof REMOVE "${prof}" ku_by_key_type ec)
+string(JSON prof REMOVE "${prof}" signature ec)
+file(WRITE "${rk}/rsa-only.json" "${prof}\n")
+file(WRITE "${rk}/rk.json" [=[{"schema": "urn:bxc-pki:schema:bootstrap:v1",
+"database": {"type": "sqlite", "path": "rk.xdb", "password": "env:BXC_DB_PW"},
+"profiles": ["rsa-only.json"],
+"cas": [{"id": "rk", "cn": "RK Root", "key": "rsa-2048", "validity": "P5Y",
+  "profiles": ["rsa-only"]}]}]=])
+bxc("rk bootstrap" 0 bootstrap --file "${rk}/rk.json" --db "${rk}/rk.xdb")
+bxc("rk plan" 0 renew "RK Root" --db "${rk}/rk.xdb" ${PW} --rekey --key ec-p256
+    --plan --text)
+if(NOT out MATCHES "profile_not_inherited")
+  fail("renew --plan does not say that the profile is left behind:\n${out}")
+endif()
+bxc("rk rekey" 0 renew "RK Root" --db "${rk}/rk.xdb" ${PW} --rekey
+    --key ec-p256 --text)
+if(NOT out MATCHES "profile_not_inherited")
+  fail("renew does not say that the profile is left behind:\n${out}")
+endif()

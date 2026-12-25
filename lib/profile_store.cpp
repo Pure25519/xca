@@ -459,8 +459,23 @@ void ProfileStore::inherit(const ServiceContext &ctx, const pki_x509 *from,
 		for (const QString &name : assigned(from, kind)) {
 			if (has.contains(name))
 				continue;
-			/* copied as they are: no check of retired documents
-			 * or of the key, which would drop a restriction */
+			AuditParams params;
+			params.set("name", name);
+			params.set("ca_id", to->getSqlItemId().toLongLong());
+			/* a profile the new key cannot sign under would only
+			 * block its later versions (fitsAssignedCas()); a
+			 * policy is a restriction and always goes along */
+			if (kind == "profile") {
+				try {
+					signatureFits(show(kind, name).document,
+							to);
+				} catch (serviceError &err) {
+					AuditLog::append(ctx, kind + ".assign",
+						kind, name, params, "failure",
+						err.code);
+					continue;
+				}
+			}
 			XSqlQuery q;
 			SQL_PREPARE(q, "INSERT INTO assignments (owner_type, "
 				"owner, kind, name) VALUES ('ca', ?, ?, ?)");
@@ -469,9 +484,6 @@ void ProfileStore::inherit(const ServiceContext &ctx, const pki_x509 *from,
 			q.bindValue(2, name);
 			q.exec();
 			throwOnError(q);
-			AuditParams params;
-			params.set("name", name);
-			params.set("ca_id", to->getSqlItemId().toLongLong());
 			AuditLog::append(ctx, kind + ".assign", kind, name,
 					params);
 		}

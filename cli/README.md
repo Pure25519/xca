@@ -443,9 +443,12 @@ export password, PKCS#12 included; `--interactive` asks for a new password twice
   re-key of a CA copies them to the new CA (`profile.assign`, `policy.assign`). The uniqueness
   rule of scope `issuer` counts the certificates of all generations, too. A new key is a new
   issuer: the rule does not count what the old key signed. A profile assigned to any generation
-  is allowed on all of them; `unassign` takes it from all. A re-key copies a profile even when
-  it has no signature for the new key type: issuance under it is then refused until the profile
-  or the assignment is changed.
+  is allowed on all of them; `unassign` takes it from all. A re-key leaves a profile without a
+  signature for the new key type behind (warning `profile_not_inherited`, a failed
+  `profile.assign` in the audit log); policies are always copied.
+- The issuer of a renewal is the newest CA certificate with the issuer's name and key that is
+  valid now, also when the certificate names an older or a deleted generation. A certificate
+  that names itself and verifies with its own key is renewed as self-signed.
 - An authority key identifier with issuer and serial names the certificate that signs now, for a
   self-signed certificate the new one. The digest is the default of the signing key or `--hash`
   (dialog: the digest box); the digest of the old certificate is not taken over.
