@@ -70,6 +70,12 @@ void xcaWarningCore::notice(const QString &msg)
 	print_cmdline(COL_YELL "Notice", msg);
 }
 
+void xcaWarningCore::codeWarning(const QString &code, const QString &msg)
+{
+	console_write(stderr, QString("warning %1: %2\n").arg(code, msg)
+			.toUtf8());
+}
+
 bool xcaWarningCore::confirmAll = false;
 QStringList xcaWarningCore::confirmed{};
 

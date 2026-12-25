@@ -139,3 +139,6 @@ configuration files.
   Here you can select the path to one or more PKCS#11 libraries on your system.
   If the list is empty, the *Token* menu will be unavailable.
 
+  The list is stored in the database, but a library is only loaded if you
+  accepted it on this computer. Adding it here accepts it, see :ref:`token`.
+

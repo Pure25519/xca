@@ -9,6 +9,7 @@
  */
 
 #include "issuance.h"
+#include "issuer_state.h"
 
 #include <QCoreApplication>
 #include <QRegularExpression>
@@ -416,18 +417,86 @@ static QStringList keyUsageNames(X509 *x)
 	return bits;
 }
 
+static bool selfNamed(const pki_x509 *cert)
+{
+	return X509_NAME_cmp(X509_get_subject_name(cert->getCert()),
+			X509_get_issuer_name(cert->getCert())) == 0;
+}
+
+/* positively: -1 (cannot be checked) is not enough */
+static bool verifies(const pki_x509 *cert, const pki_x509 *signer)
+{
+	EVP_PKEY *pub = X509_get0_pubkey(signer->getCert());
+	bool ok = pub && X509_verify(cert->getCert(), pub) == 1;
+	ign_openssl_error();
+	return ok;
+}
+
+/* The newest CA certificate with the name and key of stored that may sign,
+ * is valid now and not revoked; stored when there is none */
+static pki_x509 *currentGeneration(pki_x509 *stored)
+{
+	QDateTime now = QDateTime::currentDateTimeUtc();
+	pki_x509 *best = nullptr;
+	for (pki_x509 *g : IssuerState::generations(stored)) {
+		/* isCA(): a damaged one is a generation, but signs
+		 * nothing (BTD-345) */
+		if (!g->isCA() || g->isRevoked() || g->getNotBefore() > now ||
+		    g->getNotAfter() < now)
+			continue;
+		/* a root renewed with the AKI of its predecessor is stored
+		 * below that one and is no trust anchor */
+		if (selfNamed(g) && g->getSigner() != g)
+			continue;
+		if (!best || g->getNotBefore() > best->getNotBefore() ||
+		    (g->getNotBefore() == best->getNotBefore() &&
+		     g->getNotAfter() > best->getNotAfter()))
+			best = g;
+	}
+	return best ? best : stored;
+}
+
+pki_x509 *RenewalSpec::issuerOf(pki_x509 *cert)
+{
+	if (!cert)
+		return nullptr;
+	if (selfNamed(cert) && verifies(cert, cert))
+		return cert;
+	pki_x509 *stored = cert->getSigner();
+	if (stored)
+		return stored == cert ? cert : currentGeneration(stored);
+	/* the generation its AKI names is gone */
+	for (pki_x509 *ca : Store.getAll<pki_x509>()) {
+		if (ca != cert && ca->isCA() &&
+		    X509_NAME_cmp(X509_get_subject_name(ca->getCert()),
+				X509_get_issuer_name(cert->getCert())) == 0 &&
+		    verifies(cert, ca))
+			return currentGeneration(ca);
+	}
+	return nullptr;
+}
+
 IssuanceSpec RenewalSpec::issuanceSpec() const
 {
 	if (!predecessor)
 		throw serviceError("missing_certificate",
 			QCoreApplication::translate("RenewalSpec",
 			"No certificate given"));
-	pki_x509 *signer = predecessor->getSigner();
+	pki_x509 *signer = issuerOf(predecessor);
 	if (!signer)
 		throw serviceError("unknown_issuer",
 			QCoreApplication::translate("RenewalSpec",
 			"The issuer of '%1' is not in the database")
 			.arg(predecessor->getIntName()));
+	/* the issuer of the database is a match of names and key
+	 * identifiers: a signature that cannot be checked (-1: not DER,
+	 * unknown or disabled algorithm) keeps its certificate there, but
+	 * only a positively verified one is renewed (BTD-344) */
+	if (!verifies(predecessor, signer))
+		throw serviceError("signature_not_verified",
+			QCoreApplication::translate("RenewalSpec",
+			"The signature of '%1' does not verify with the key of its issuer '%2'; such a certificate is never renewed")
+			.arg(predecessor->getIntName(), signer->getIntName()));
 	x509rev rev = predecessor->getRevocation();
 	if (predecessor->isRevoked() && !rekey() &&
 	    rev.getReasonBit() == CRL_REASON_KEY_COMPROMISE)

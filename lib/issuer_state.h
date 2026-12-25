@@ -68,6 +68,10 @@ class IssuerState
 	 * damaged extension is one, too (pki_x509::countsAsCA()) */
 	static QList<QVariant> ids(const pki_x509 *ca);
 	static QList<pki_x509 *> generations(const pki_x509 *ca);
+	/* The generation that takes over when ca is deleted: one that may
+	 * sign, else any; invalid if none is left. Asks the database, as
+	 * another process may have stored one that is not loaded here */
+	static QVariant heir(const pki_x509 *ca, bool *signs = nullptr);
 	static QList<revocationRow> rows(const QVariant &caId);
 	/* The highest CRL number of all generations */
 	static a1int crlNumber(const pki_x509 *ca);

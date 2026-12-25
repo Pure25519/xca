@@ -24,6 +24,15 @@ This application is documented in the *Help* menu and here:
 
 <https://www.hohnstaedt.de/xca/index.php/documentation/manual>
 
+## __Security tokens__
+
+A PKCS#11 library is loaded only after you accepted it on this computer: answer the question
+of XCA when you open the database, add the library in the options, or run
+`bxc-pki token-library-accept <absolute path>`. Token users do this once per computer, and
+again when an update of the library changes the file that the path leads to
+(on Windows not if the path uses a directory junction or a link on a network share).
+`xca-server` never loads a library that its database names.
+
 ## __Build from Source__
 
 ### Dependencies

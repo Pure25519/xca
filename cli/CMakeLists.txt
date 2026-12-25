@@ -55,6 +55,7 @@ if(BUILD_TESTING)
 		-DSCRIPT=${CLI_SCRIPT}
 		-DSETPRIV=${CLI_SETPRIV}
 		-DLDD=${CLI_LDD}
+		-DMARKER_LIB=$<TARGET_FILE:pkcs11_marker>
 		-DLIB=${CLI_DIR}/test/cli_lib.cmake
 		-DWORK=${CMAKE_CURRENT_BINARY_DIR}/cli_${name}
 		-P ${CLI_DIR}/test/${name}.cmake)
@@ -125,6 +126,11 @@ if(BUILD_TESTING)
   # parallel writers and lost failure entries (BTD-274)
   CliTest(cli_parallel_writes)
   CliTest(cli_audit_lost)
+  # libraries named in a database (BTD-370)
+  # Linux: elsewhere the list is not below the HOME of the test
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    CliTest(cli_token_library)
+  endif()
   # the offline verifier of Merkle Tree Certificates (BTD-337)
   CliTest(cli_mtc_verify)
 endif()

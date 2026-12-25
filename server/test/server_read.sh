@@ -59,7 +59,7 @@ R="$WORK/r"
 DB="$WORK/read.xdb"
 export XCA_SERVER_DB_PASSWORD="Server-Db-Pw-156"
 PW="--password env:XCA_SERVER_DB_PASSWORD"
-PORT=$((29000 + $$ % 1000))
+PORT=$((32000 + $$ % 750))
 PID=""
 fails=0
 

@@ -41,6 +41,20 @@ class xcaWarning_i
 	 * a skipped automatic audit checkpoint (BTD-148): the GUI shows it
 	 * in the status bar, the command line prints it */
 	virtual void notice(const QString &msg) = 0;
+	/* A notice with a stable code: "warning <code>: <msg>" on stderr of
+	 * the command line */
+	virtual void codeWarning(const QString &code, const QString &msg)
+	{
+		notice(QString("%1 [%2]").arg(msg, code));
+	}
+	/* A database names a PKCS#11 library that this user has not accepted
+	 * on this computer (BTD-370). Only the GUI can ask; no option of the
+	 * command line answers it, --yes neither. */
+	virtual bool acceptLibrary(const QString &path)
+	{
+		(void)path;
+		return false;
+	}
 	/* Who answered question id with "yes", for the audit entry */
 	virtual QString answerSource(const QString &id) const
 	{
@@ -81,6 +95,7 @@ class xcaWarningCore : public QObject, public xcaWarning_i
 	void warningv3(const QString &msg, const extList &el);
 	void error(const QString &msg);
 	void notice(const QString &msg);
+	void codeWarning(const QString &code, const QString &msg);
 	QString answerSource(const QString &id) const;
 };
 
@@ -104,6 +119,14 @@ class xcaWarning
 	static void notice(const QString &msg)
 	{
 		gui->notice(msg);
+	}
+	static void codeWarning(const QString &code, const QString &msg)
+	{
+		gui->codeWarning(code, msg);
+	}
+	static bool acceptLibrary(const QString &path)
+	{
+		return gui->acceptLibrary(path);
 	}
 	static void warningv3(const QString &msg, const extList &el)
 	{

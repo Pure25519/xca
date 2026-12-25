@@ -11,28 +11,40 @@
 #include "lib/exception.h"
 #include "opensc-pkcs11.h"
 #include <QAbstractListModel>
+#include <QCoreApplication>
 #include <QString>
 #include <QObject>
 #include <QList>
-#include <QLibrary>
 
-class pkcs11_lib : public QLibrary
+class pkcs11_lib
 {
-	Q_OBJECT
+	Q_DECLARE_TR_FUNCTIONS(pkcs11_lib)
 
-  private:
+	/* Not QLibrary: it also tries other names than the given one, e.g.
+	 * glibc-hwcaps/x86-64-v3/<name> before it, or <name>.dll (BTD-370) */
+	void *handle{};
+	void open(const QString &path);
+	void close();
+	void *symbol(const char *name) const;
+
 	CK_FUNCTION_LIST *p11{};
 	QString file, load_error{};
 	bool enabled{};
 
   public:
 	static QString name2File(const QString &name, bool *enabled = nullptr);
+	/* Loads the library only if it is one of AcceptedLibraries, else
+	 * driverInfo() says why it is not loaded (BTD-370) */
 	pkcs11_lib(const QString &file);
 	pkcs11_lib() = delete;
+	Q_DISABLE_COPY(pkcs11_lib)
 	~pkcs11_lib();
 
 	QList<CK_SLOT_ID> getSlotList();
 	QString driverInfo() const;
+	/* The same for a tooltip, never as HTML: it contains names from the
+	 * database */
+	QString toolTip() const;
 	QString filename() const
 	{
 		return file;
@@ -93,10 +105,18 @@ class pkcs11_lib_list: public QAbstractListModel
 {
 	QList<pkcs11_lib*> libs;
 	QList<int> model_data;
+	/* not accepted since the database was opened: not asked again */
+	QStringList declined{};
+
+	bool ask(const QString &name);
 
     public:
 	~pkcs11_lib_list();
+	/* The user chose this library: it is accepted from now on. Throws a
+	 * serviceError if it cannot be accepted */
 	pkcs11_lib *add_lib(const QString &fname);
+	/* The libraries a database names; xcaWarning::acceptLibrary()
+	 * decides about each one that is not accepted yet (BTD-370) */
 	void load(const QString &list);
 	slotidList getSlotList() const;
 	QString getPkcs11Provider() const;

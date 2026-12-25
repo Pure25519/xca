@@ -10,11 +10,13 @@ add_executable(testxca img/imgres.qrc ${srcs}
 
 # the policy examples of test/service/data (BTD-167)
 target_compile_definitions(testxca PRIVATE
-	XCA_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+	XCA_SOURCE_DIR="${PROJECT_SOURCE_DIR}"
+	PKCS11_MARKER="$<TARGET_FILE:pkcs11_marker>")
 
 add_test(NAME testxca COMMAND testxca)
 set_tests_properties(testxca PROPERTIES LABELS gui)
 add_dependencies(tests testxca)
+add_dependencies(testxca pkcs11_marker)
 
 # Automation IDs (BTD-61, doc/automation-ids.md), also part of testxca.
 # The second run is kept on purpose (BTD-83): ctest -R test_automation_ids

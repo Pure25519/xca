@@ -94,6 +94,8 @@ MainWindow::MainWindow() : QMainWindow()
 	auditNotice = new QLabel();
 	auditNotice->setObjectName("dlg_main_auditNotice");
 	auditNotice->setMargin(6);
+	/* a notice can contain names from the database (BTD-370) */
+	auditNotice->setTextFormat(Qt::PlainText);
 	auditNotice->hide();
 	statusBar()->addPermanentWidget(auditNotice);
 	/* once per start of the GUI, not of the command line (BTD-215) */
@@ -612,13 +614,50 @@ enum open_result MainWindow::init_database(const QString &name,
 	return pw_ok;
 }
 
-/* The first line in the status bar, all of it as tooltip. No dialog: the
- * work goes on (BTD-148). */
+/* The start of the first notice and the number of further ones in the
+ * status bar, the notices as tooltip. The label is the minimum width of
+ * the window, so its text is limited. No dialog: the work goes on
+ * (BTD-148). */
 void MainWindow::showAuditNotice(const QString &msg)
 {
-	auditNotice->setText(msg.section('\n', 0, 0));
-	auditNotice->setToolTip(msg);
+	const int keep = 5, maxChars = 1000;
+
+	if (!auditNotices.contains(msg)) {
+		/* the database can cause many: they must not hide the last */
+		if (auditNotices.size() == 2 * keep)
+			auditNotices.removeAt(keep);
+		auditNotices << msg;
+		auditNoticeCount++;
+	}
+	QFontMetrics fm = auditNotice->fontMetrics();
+	QString text = fm.elidedText(auditNotices[0].section('\n', 0, 0),
+			Qt::ElideRight, 60 * fm.averageCharWidth());
+	if (auditNoticeCount > 1)
+		text += QString(" (+%1)").arg(auditNoticeCount - 1);
+
+	QString tip;
+	int hidden = auditNoticeCount - auditNotices.size();
+	for (int i = 0; i < auditNotices.size(); i++) {
+		if (i == keep && hidden > 0)
+			tip += QString("<p>(+%1)</p>").arg(hidden);
+		QString t = auditNotices[i];
+		if (t.size() > maxChars)
+			t = t.left(maxChars) + QChar(0x2026);
+		tip += "<p>" + t.toHtmlEscaped().replace("\n", "<br>") + "</p>";
+	}
+
+	auditNotice->setText(text);
+	auditNotice->setToolTip(tip);
 	auditNotice->show();
+}
+
+void MainWindow::clearAuditNotices()
+{
+	auditNotices.clear();
+	auditNoticeCount = 0;
+	auditNotice->clear();
+	auditNotice->setToolTip(QString());
+	auditNotice->hide();
 }
 
 void MainWindow::showDatabaseName()
@@ -744,8 +783,11 @@ void MainWindow::set_geometry(QString geo)
 
 void MainWindow::close_database()
 {
-	if (!Database.isOpen())
+	if (!Database.isOpen()) {
+		/* of a database that could not be opened */
+		clearAuditNotices();
 		return;
+	}
 
 	Settings["mw_geometry"] = QString("%1,%2,%3")
 			.arg(size().width())
@@ -759,9 +801,7 @@ void MainWindow::close_database()
 
 	setItemEnabled(false);
 	dbindex->clear();
-	auditNotice->clear();
-	auditNotice->setToolTip(QString());
-	auditNotice->hide();
+	clearAuditNotices();
 	update_history_menu();
 	enableTokenMenu(pkcs11::libraries.loaded());
 }

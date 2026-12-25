@@ -304,12 +304,21 @@ class RenewalSpec
 	 * predecessor that is deleted afterwards (the dialog's "replace") */
 	bool keepSerial{};
 
+	/* The certificate that signs the renewal of cert: cert itself when
+	 * it names itself and its signature verifies with its own key,
+	 * whatever its authority key identifier says; else the current
+	 * generation of its issuer, i.e. the newest CA certificate with the
+	 * issuer's name and key that is valid now (BTD-344). NULL when the
+	 * database has no issuer. */
+	static pki_x509 *issuerOf(pki_x509 *cert);
 	/* A new key that differs from the predecessor's */
 	bool rekey() const;
 	/* The issuance of the renewal. Throws serviceError
 	 * missing_certificate, unknown_issuer (the issuer is not in the
-	 * database) and key_compromised (the predecessor is revoked with
-	 * reason keyCompromise and its key would be used again). */
+	 * database), signature_not_verified (the signature of the
+	 * predecessor does not verify with the key of its issuer) and
+	 * key_compromised (the predecessor is revoked with reason
+	 * keyCompromise and its key would be used again). */
 	IssuanceSpec issuanceSpec() const;
 };
 
