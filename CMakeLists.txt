@@ -155,7 +155,7 @@ if (NOT OPENSSL_ROOT_DIR)
 endif()
 file(TO_CMAKE_PATH ${OPENSSL_ROOT_DIR}  OPENSSL_ROOT_DIR)
 
-target_link_libraries(xcacore PUBLIC
+target_link_libraries(xcacore PUBLIC ${CMAKE_DL_LIBS}
     OpenSSL::Crypto ${QT}::Core ${QT}::Sql ${ASAN_LIB}
 )
 # Test seams (lib/test_seams.h, BTD-271) only in a build with tests: a

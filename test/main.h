@@ -127,6 +127,8 @@ class test_main: public QObject
 	void relativeLibraryNotLoaded();
 	void acceptedLibraryLoaded();
 	void optionsAcceptLibrary();
+	void libraryNamesAreNoMarkup();
+	void fewLibraryQuestions();
 
 	/* policy.cpp */
 	void issueRefusedByPolicy();

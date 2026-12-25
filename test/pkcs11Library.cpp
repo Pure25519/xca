@@ -7,6 +7,8 @@
 
 #include <QDir>
 #include <QFile>
+#include <QFileInfo>
+#include <QLabel>
 #include <QMessageBox>
 #include <QPushButton>
 #include <QSqlQuery>
@@ -223,4 +225,55 @@ void test_main::optionsAcceptLibrary()
 	QVERIFY(marker.loaded());
 	QCOMPARE(driver.texts.size(), 1);
 	QFile::remove(AcceptedLibraries::fileName());
+}
+
+/* A name of the database is shown as it is: no HTML, which could load a
+ * file, no extra lines, no hidden end */
+void test_main::libraryNamesAreNoMarkup()
+{
+	const QString name = "<img src=\"none.png\">";
+
+	openDB();
+	QVERIFY(reopenWith(pwdialog, name));
+	QLabel *l = mainwin->findChild<QLabel *>("dlg_main_auditNotice");
+	QVERIFY(l && l->text().contains(name));
+	QCOMPARE(l->textFormat(), Qt::PlainText);
+	QVERIFY(l->toolTip().contains("&lt;img"));
+	QVERIFY(!l->toolTip().contains("<img"));
+	QString tip = pkcs11::libraries.index(0).data(Qt::ToolTipRole)
+					.toString();
+	QVERIFY2(tip.contains("&lt;img") && !tip.contains("<img"), CCHAR(tip));
+
+	QCOMPARE(AcceptedLibraries::printable(
+			QString("/a b") + QChar(0x2028) + QChar(0x202e) +
+			QChar(0xa0) + "\n.so"),
+		QString("/a b\\u2028\\u202e\\u00a0\\u000a.so"));
+
+	QString code;
+	try {
+		AcceptedLibraries::canonical(
+			QString(PKCS11_MARKER) + QChar(0) + "x");
+	} catch (serviceError &err) {
+		code = err.code;
+	}
+	QCOMPARE(code, QString("token_library_refused"));
+}
+
+/* A long list in the database: three times No is enough */
+void test_main::fewLibraryQuestions()
+{
+	LoadMarker marker;
+	BoxDriver driver;
+	QStringList names;
+
+	QFile::remove(AcceptedLibraries::fileName());
+	openDB();
+	for (int i = 0; i < 6; i++) {
+		names << marker.path(QString("lib%1.so").arg(i));
+		QVERIFY(QFile::copy(PKCS11_MARKER, names.last()));
+	}
+	driver.answer = QMessageBox::No;
+	QVERIFY(reopenWith(pwdialog, names.join("\n")));
+	QCOMPARE(driver.texts.size(), 3);
+	QVERIFY(!marker.loaded());
 }

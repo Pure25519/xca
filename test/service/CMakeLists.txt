@@ -56,7 +56,7 @@ endmacro()
 # accepted PKCS#11 libraries name it in a database (BTD-370)
 add_library(pkcs11_marker MODULE
 	${PROJECT_SOURCE_DIR}/test/pkcs11marker/pkcs11_marker.cpp)
-target_link_libraries(pkcs11_marker ${ASAN_LIB})
+target_link_libraries(pkcs11_marker ${ASAN_LIB} ${CMAKE_DL_LIBS})
 add_dependencies(tests pkcs11_marker)
 
 file(GLOB service_tests CONFIGURE_DEPENDS

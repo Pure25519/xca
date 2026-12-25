@@ -14,13 +14,16 @@
 #include <QString>
 #include <QObject>
 #include <QList>
-#include <QLibrary>
 
-class pkcs11_lib : public QLibrary
+class pkcs11_lib
 {
-	Q_OBJECT
+	/* Not QLibrary: it also tries other names than the given one, e.g.
+	 * glibc-hwcaps/x86-64-v3/<name> before it, or <name>.dll (BTD-370) */
+	void *handle{};
+	void open(const QString &path);
+	void close();
+	void *symbol(const char *name) const;
 
-  private:
 	CK_FUNCTION_LIST *p11{};
 	QString file, load_error{};
 	bool enabled{};
@@ -31,6 +34,7 @@ class pkcs11_lib : public QLibrary
 	 * driverInfo() says why it is not loaded (BTD-370) */
 	pkcs11_lib(const QString &file);
 	pkcs11_lib() = delete;
+	Q_DISABLE_COPY(pkcs11_lib)
 	~pkcs11_lib();
 
 	QList<CK_SLOT_ID> getSlotList();

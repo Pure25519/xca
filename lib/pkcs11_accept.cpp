@@ -43,8 +43,10 @@ QString AcceptedLibraries::canonical(const QString &name)
 	 * without it (relativePath()) */
 	if (portable_app() && !path.isEmpty() && QDir::isRelativePath(path))
 		path.prepend(getHomeDir() + "/");
-	/* ":" starts a Qt resource, which counts as absolute */
-	if (!QDir::isAbsolutePath(path) || path.startsWith(":"))
+	/* ":" starts a Qt resource, which counts as absolute. The file
+	 * functions would end the name at a NUL character. */
+	if (!QDir::isAbsolutePath(path) || path.startsWith(":") ||
+	    path.contains(QChar(0)))
 		throw serviceError("token_library_refused", QObject::tr(
 			"The PKCS#11 library '%1' is not loaded: only absolute "
 			"paths are accepted").arg(printable(name)));
@@ -114,10 +116,17 @@ void AcceptedLibraries::add(const QString &path)
 #endif
 	libs << path;
 	QDir().mkpath(QFileInfo(file).path());
+#if defined(Q_OS_WIN32)
+	/* no secret; the portable application is often on a volume without
+	 * access rights, where a secret file is refused */
+	bool ownerOnly = false;
+#else
+	bool ownerOnly = true;
+#endif
 	StagedFile::writeFile(file, QJsonDocument(QJsonObject {
 			{ "version", 1 },
 			{ "libraries", QJsonArray::fromStringList(libs) },
-		}).toJson(), true, true);
+		}).toJson(), ownerOnly, true);
 }
 
 QString AcceptedLibraries::printable(const QString &path)
@@ -125,7 +134,7 @@ QString AcceptedLibraries::printable(const QString &path)
 	QString s;
 
 	for (const QChar &c : path) {
-		if (c.isPrint())
+		if (c.isPrint() && (!c.isSpace() || c == ' '))
 			s += c;
 		else
 			s += QString("\\u%1").arg(c.unicode(), 4, 16,

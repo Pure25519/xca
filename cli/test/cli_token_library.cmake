@@ -29,19 +29,26 @@ function(loaded label want)
   endif()
 endfunction()
 
-# both(<label> <ON|OFF> [<regex of stderr>]): both command lines open the
+function(warned label want)
+  if(want STREQUAL "silent")
+    if(err MATCHES "token_library")
+      fail("${label}: a warning about a library:\n${err}")
+    endif()
+  elseif(want AND NOT err MATCHES "${want}")
+    fail("${label}: stderr does not match '${want}':\n${err}")
+  endif()
+endfunction()
+
+# both(<label> <ON|OFF> [<regex of stderr>|silent]): silent: no warning
+# about a library. Both command lines open the
 # database; no question, also not one that --yes answers
 function(both label want)
   bxc("${label}, bxc-pki" 0 list --db "${DB}" ${PW})
   loaded("${label}, bxc-pki" ${want})
-  if(ARGN AND NOT err MATCHES "${ARGN}")
-    fail("${label}, bxc-pki: stderr does not match '${ARGN}':\n${err}")
-  endif()
+  warned("${label}, bxc-pki" "${ARGN}")
   xca_run("${label}, xca" 0 --yes --database "${DB}" ${PW} --list-items)
   loaded("${label}, xca" ${want})
-  if(ARGN AND NOT err MATCHES "${ARGN}")
-    fail("${label}, xca: stderr does not match '${ARGN}':\n${err}")
-  endif()
+  warned("${label}, xca" "${ARGN}")
 endfunction()
 
 names("1:${MARKER_LIB}")
@@ -60,16 +67,10 @@ names(":/local.so")
 both("resource name" OFF "${relative}")
 # a disabled library is no warning
 names("0:${MARKER_LIB}")
-both("disabled" OFF)
-if(err MATCHES "token_library")
-  fail("a warning for a disabled library:\n${err}")
-endif()
+both("disabled" OFF silent)
 # neither is one that does not exist
 names("${WORK}/none.so")
-both("missing" OFF)
-if(err MATCHES "token_library")
-  fail("a warning for a missing library:\n${err}")
-endif()
+both("missing" OFF silent)
 
 # --- the user accepts it ------------------------------------------------
 bxc("accept without a path" 2 token-library-accept)
@@ -99,10 +100,7 @@ if(NOT mode STREQUAL 600 OR NOT first STREQUAL real)
 endif()
 
 names("1:${MARKER_LIB}")
-both("accepted" ON)
-if(err MATCHES "token_library")
-  fail("a warning for an accepted library:\n${err}")
-endif()
+both("accepted" ON silent)
 
 # --- what is compared is the file that would be loaded --------------------
 file(MAKE_DIRECTORY "${WORK}/sub")
@@ -118,6 +116,20 @@ both("link accepted" ON)
 file(REMOVE "${WORK}/sub/link.so")
 file(CREATE_LINK "${WORK}/local.so" "${WORK}/sub/link.so" SYMBOLIC)
 both("the accepted link changed" OFF "${refused}")
+
+# only the accepted file is loaded, not a variant of it that a loader
+# would prefer on a processor with AVX2
+file(MAKE_DIRECTORY "${WORK}/lib/glibc-hwcaps/x86-64-v3")
+file(COPY_FILE "${MARKER_LIB}" "${WORK}/lib/token.so")
+file(COPY_FILE "${MARKER_LIB}" "${WORK}/lib/glibc-hwcaps/x86-64-v3/token.so")
+bxc("accept token.so" 0 token-library-accept "${WORK}/lib/token.so")
+names("${WORK}/lib/token.so")
+bxc("variant" 0 list --db "${DB}" ${PW})
+file(READ "${marker}" files)
+if(files MATCHES "hwcaps" OR NOT files MATCHES "/lib/token.so\n")
+  fail("another file than the accepted one was loaded:\n${files}")
+endif()
+file(REMOVE "${marker}")
 
 # the file name of a warning cannot change the terminal
 string(ASCII 27 esc)

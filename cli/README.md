@@ -94,10 +94,13 @@ accepted it on this computer; the content of a database never decides that.
   nothing and prints no result document. The options dialog and the question of XCA write the same
   list: `pkcs11-libraries.json` in the data directory of the user (Linux:
   `~/.local/share/de.hohnstaedt.xca/`), readable by the owner only. To withdraw a library, remove its
-  path there. A list that somebody else can write is ignored.
+  path there. On Linux and macOS, a list that somebody else can write is ignored. The portable
+  Windows application keeps the list in its own `settings` directory, so there it belongs to the
+  medium and not to the computer.
 - What is accepted and loaded is the canonical path: a link is followed first, so a link that leads
   to another file needs a new yes.
-- Token users do this once per computer. No command asks, and no option answers for the user.
+- Token users do this once per computer, and again when an update of the library changes the file
+  that the path leads to. No command asks, and no option answers for the user.
 
 | Code | Where | Meaning |
 |---|---|---|

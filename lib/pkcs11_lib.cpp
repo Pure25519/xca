@@ -16,6 +16,60 @@
 
 #include <openssl/rand.h>
 #include <QDir>
+#include <QFile>
+#include <QFileInfo>
+
+#if defined(Q_OS_WIN32)
+#include <windows.h>
+#else
+#include <dlfcn.h>
+#endif
+
+/* Loads this file and no other. An absolute path is not searched. */
+void pkcs11_lib::open(const QString &path)
+{
+	QString error;
+#if defined(Q_OS_WIN32)
+	/* LoadLibrary would append ".dll" */
+	if (QFileInfo(path).suffix().isEmpty())
+		error = QObject::tr("the file name has no extension");
+	else
+		handle = (void*)LoadLibraryExW((const wchar_t*)
+			QDir::toNativeSeparators(path).utf16(), NULL,
+			LOAD_WITH_ALTERED_SEARCH_PATH);
+	if (!handle && error.isEmpty())
+		error = qt_error_string();
+#else
+	handle = dlopen(QFile::encodeName(path).constData(),
+			RTLD_LAZY | RTLD_LOCAL);
+	if (!handle)
+		error = QString::fromLocal8Bit(dlerror());
+#endif
+	if (!handle)
+		throw errorEx(QObject::tr("Failed to open PKCS11 library: %1: %2")
+				.arg(path, error));
+}
+
+void *pkcs11_lib::symbol(const char *name) const
+{
+#if defined(Q_OS_WIN32)
+	return (void*)GetProcAddress((HMODULE)handle, name);
+#else
+	return dlsym(handle, name);
+#endif
+}
+
+void pkcs11_lib::close()
+{
+	if (!handle)
+		return;
+#if defined(Q_OS_WIN32)
+	FreeLibrary((HMODULE)handle);
+#else
+	dlclose(handle);
+#endif
+	handle = nullptr;
+}
 
 pkcs11_lib::pkcs11_lib(const QString &f)
 {
@@ -31,17 +85,15 @@ pkcs11_lib::pkcs11_lib(const QString &f)
 		 * was compared with the accepted ones (BTD-370) */
 		QString path = AcceptedLibraries::canonical(file);
 		if (!AcceptedLibraries::contains(path))
-			throw errorEx(tr("Not loaded: this library has not been "
+			throw errorEx(QObject::tr("Not loaded: this library has not been "
 				"accepted on this computer"));
-		setFileName(path);
-		if (!load())
-			throw errorEx(tr("Failed to open PKCS11 library: %1: %2").arg(file).arg(errorString()));
+		open(path);
 
 		/* Get the list of function pointers */
 		c_get_function_list = (CK_RV (*)(CK_FUNCTION_LIST_PTR_PTR))
-				resolve("C_GetFunctionList");
+				symbol("C_GetFunctionList");
 		if (!c_get_function_list)
-			throw errorEx(tr("This does not look like a PKCS#11 library. Symbol 'C_GetFunctionList' not found."));
+			throw errorEx(QObject::tr("This does not look like a PKCS#11 library. Symbol 'C_GetFunctionList' not found."));
 
 		qDebug() << "Trying to load PKCS#11 provider" << file;
 		rv = c_get_function_list(&p11);
@@ -58,7 +110,7 @@ pkcs11_lib::pkcs11_lib(const QString &f)
 		WAITCURSOR_END;
 		if (p11)
 			p11 = NULL;
-		unload();
+		close();
 		qDebug() << "Failed to load PKCS#11 provider" << file;
 	}
 }
@@ -71,7 +123,7 @@ pkcs11_lib::~pkcs11_lib()
 		return;
 	qDebug() << "Unloading PKCS#11 provider" << file;
 	CALL_P11_C(this, C_Finalize, NULL);
-	unload();
+	close();
 	qDebug() << "Unloaded PKCS#11 provider" << file;
 }
 
@@ -209,7 +261,8 @@ bool pkcs11_lib_list::ask(const QString &name)
 		return true;
 	if (declined.contains(path))
 		return false;
-	if (xcaWarning::acceptLibrary(path)) {
+	/* a database with a long list must not wear the user out */
+	if (declined.size() < 3 && xcaWarning::acceptLibrary(path)) {
 		try {
 			AcceptedLibraries::add(path);
 			return true;
@@ -229,6 +282,15 @@ bool pkcs11_lib_list::ask(const QString &name)
 
 void pkcs11_lib_list::load(const QString &list)
 {
+	/* the questions first: no dialog while the model is reset */
+	foreach(QString name, list.split('\n')) {
+		name = name.trimmed();
+		bool known = name.isEmpty();
+		for (const pkcs11_lib *l : libs)
+			known = known || name == l->toData();
+		if (!known)
+			ask(name);
+	}
 	beginResetModel();
 	QString orig = getPkcs11Provider();
 	QList<pkcs11_lib*> newlist;
@@ -243,10 +305,8 @@ void pkcs11_lib_list::load(const QString &list)
 				break;
 			}
 		}
-		if (!newitem) {
-			ask(name);
+		if (!newitem)
 			newitem = new pkcs11_lib(name);
-		}
 		newlist << newitem;
 	}
 	qDeleteAll(libs);
@@ -340,7 +400,9 @@ QVariant pkcs11_lib_list::data(const QModelIndex &index, int role) const
 	case Qt::DecorationRole:
 		return XcaPresentation::icon(l->pixmap());
 	case Qt::ToolTipRole:
-		return QVariant(l->driverInfo().trimmed());
+		/* never as HTML: it contains names from the database */
+		return QVariant("<p>" + l->driverInfo().trimmed()
+			.toHtmlEscaped().replace("\n", "<br>") + "</p>");
 	case Qt::CheckStateRole:
 		return l->checked();
 	}

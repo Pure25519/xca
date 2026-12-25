@@ -94,6 +94,8 @@ MainWindow::MainWindow() : QMainWindow()
 	auditNotice = new QLabel();
 	auditNotice->setObjectName("dlg_main_auditNotice");
 	auditNotice->setMargin(6);
+	/* a notice can contain names from the database (BTD-370) */
+	auditNotice->setTextFormat(Qt::PlainText);
 	auditNotice->hide();
 	statusBar()->addPermanentWidget(auditNotice);
 	/* once per start of the GUI, not of the command line (BTD-215) */
@@ -617,7 +619,8 @@ enum open_result MainWindow::init_database(const QString &name,
 void MainWindow::showAuditNotice(const QString &msg)
 {
 	auditNotice->setText(msg.section('\n', 0, 0));
-	auditNotice->setToolTip(msg);
+	auditNotice->setToolTip("<p>" + msg.toHtmlEscaped()
+			.replace("\n", "<br>") + "</p>");
 	auditNotice->show();
 }
 
