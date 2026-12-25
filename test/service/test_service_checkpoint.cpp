@@ -135,6 +135,9 @@ class test_service_checkpoint : public ServiceTestCase
 	void exportCountMatchesVerify();
 	void logReadInParts();
 	void writeDuringVerify();
+	void writeBetweenReads();
+	void tailGoneDuringVerify_data();
+	void tailGoneDuringVerify();
 	void exportWithWrongPassword();
 	void noPasswordKeepsEntry();
 	void checkpointFailureAfterWrite();
@@ -1649,6 +1652,63 @@ void test_service_checkpoint::writeDuringVerify()
 	QCOMPARE(int(r.auditKeys.size()), 2);
 	QCOMPARE(r.entries, qint64(AuditLog::entries().size()));
 	QVERIFY(r.entries > before);
+}
+
+void test_service_checkpoint::writeBetweenReads()
+{
+	/* PostgreSQL shows a commit of another process to the next
+	 * statement of the same transaction: the reads are done again, no
+	 * unaudited revocation. The write through this connection does the
+	 * same on SQLite */
+	appendSample(3);
+	int runs = 0;
+	TestSeams::duringAuditVerify = [&]() {
+		if (runs++)
+			return;
+		forgeEntry(AuditLog::actionRevocationBaseline, "1", {
+			{ "ca_id", 1 }, { "serial", "0345" },
+			{ "revocation_date", "2026-01-01T00:00:00Z" },
+			{ "reason_bit", 0 } });
+		sql("INSERT INTO revocations (caId, serial, date, reasonBit) "
+			"VALUES (1, '0345', '20260101000000Z', 0)");
+	};
+	AuditVerifyResult r;
+	QString code = errorCode([&]() { r = AuditLog::verify(); });
+	TestSeams::duringAuditVerify = nullptr;
+	QCOMPARE(code, QString());
+	QCOMPARE(runs, 2);
+	QCOMPARE(r.unauditedRevocations, qint64(0));
+	QVERIFY2(r.ok(), r.toJson().constData());
+	QCOMPARE(r.entries, qint64(AuditLog::entries().size()));
+}
+
+void test_service_checkpoint::tailGoneDuringVerify_data()
+{
+	QTest::addColumn<bool>("betweenReads");
+	/* on PostgreSQL, see writeBetweenReads() */
+	QTest::newRow("between the reads") << true;
+	QTest::newRow("before the entries") << false;
+}
+
+void test_service_checkpoint::tailGoneDuringVerify()
+{
+	/* Entries that were there when the check began are deleted before it
+	 * reads them. The next check cannot know of them any more */
+	QFETCH(bool, betweenReads);
+	appendSample(5);
+	qint64 last = AuditLog::entries().last().seq;
+	auto &seam = betweenReads ? TestSeams::duringAuditVerify :
+				TestSeams::duringAuditCompute;
+	seam = [&]() {
+		sql(QString("DELETE FROM audit_log WHERE seq > %1").arg(last - 2));
+	};
+	AuditVerifyResult r;
+	QString code = errorCode([&]() { r = AuditLog::verify(); });
+	seam = nullptr;
+	QCOMPARE(code, QString());
+	QCOMPARE(r.reason, QString("missing"));
+	QCOMPARE(r.firstBrokenSeq, last - 1);
+	QVERIFY(!r.ok());
 }
 
 void test_service_checkpoint::exportWithWrongPassword()

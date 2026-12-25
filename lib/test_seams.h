@@ -47,11 +47,14 @@ namespace TestSeams
 	extern std::function<void()> duringMigration;
 	/* AuditLog::verify() (BTD-346): called after the end of the log
 	 * is read, before the audit keys and the revocations, inside the
-	 * read transaction */
+	 * read transaction, each time these are read */
 	extern std::function<void()> duringAuditVerify;
 	/* AuditLog::verify() (BTD-346): called after that transaction,
 	 * before the entries are read and computed */
 	extern std::function<void()> duringAuditCompute;
+	/* AuditLog::verify() (BTD-156): called for every entry, before it
+	 * is computed */
+	extern std::function<void()> duringAuditEntry;
 	/* pki_scard (BTD-316): the next read of CKA_EC_PARAMS of a token
 	 * key fails with the PKCS#11 return value rv */
 	void failNextEcParamsRead(unsigned long rv);

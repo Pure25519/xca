@@ -191,6 +191,7 @@ void test_service_database_lock::cleanup()
 	TestSeams::duringMigration = nullptr;
 	TestSeams::duringAuditVerify = nullptr;
 	TestSeams::duringAuditCompute = nullptr;
+	TestSeams::duringAuditEntry = nullptr;
 	StagedFile::faultHook = nullptr;
 	database_model::create_remote_tables = false;
 	ServiceTestCase::cleanup();
@@ -572,8 +573,9 @@ void test_service_database_lock::auditVerifyWritesNothing()
 	QVERIFY(q.exec("DELETE FROM items WHERE id=4711"));
 }
 
-/* The lock is held for the reads only: other processes can commit while
- * the hashes and signatures of a long log are computed */
+/* The lock is held for the reads only: other processes can commit before
+ * the entries are read, and while the hashes and signatures of a long log
+ * are computed */
 void test_service_database_lock::auditVerifyGivesTheLockBack()
 {
 	int rc = -1;
@@ -581,8 +583,18 @@ void test_service_database_lock::auditVerifyGivesTheLockBack()
 		rc = otherProcess(dbFile, "INSERT INTO settings (key_, value) "
 			"VALUES ('second_writer', 'x')");
 	};
+	int entries = 0, rcEntry = -1;
+	TestSeams::duringAuditEntry = [&]() {
+		if (!entries++)
+			rcEntry = otherProcess(dbFile, "INSERT INTO settings "
+				"(key_, value) VALUES ('third_writer', 'x')");
+	};
+	Settings.update(ServiceContext{ ServiceContext::gui, "os:service-test" },
+		{ { "serial_len", "96" } });
 	AuditVerifyResult r = AuditLog::verify();
 	QCOMPARE(rc, 0);
+	QVERIFY(entries > 0);
+	QCOMPARE(rcEntry, 0);
 	QVERIFY2(r.ok(), r.toJson().constData());
 }
 
