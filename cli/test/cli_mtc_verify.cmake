@@ -112,6 +112,15 @@ bxc("no file" 2 mtc-verify --ca "${CA}")
 expect_error("no file" missing_argument)
 bxc("bad --at" 2 mtc-verify --ca "${CA}" --at tomorrow "${GOOD}")
 expect_error("bad --at" invalid_value)
+# the UTC year, not the written one, must be 1 to 9999
+foreach(late_or_early 9999-12-31T23:59:59-01:00 0001-01-01T00:00:00+01:00)
+  bxc("--at ${late_or_early}" 2 mtc-verify --ca "${CA}" --at
+      ${late_or_early} "${GOOD}")
+  expect_error("--at ${late_or_early}" invalid_value)
+  if(NOT err MATCHES "\"field\":\"at\"")
+    fail("the error does not name --at:\n${err}")
+  endif()
+endforeach()
 bxc("unreadable certificate" 2 mtc-verify --ca "${CA}" "${GOOD}"
     "${WORK}/missing.pem")
 expect_error("unreadable certificate" unreadable_input)

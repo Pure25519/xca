@@ -22,6 +22,7 @@
 #include <QCryptographicHash>
 #include <QDateTime>
 #include <QDirIterator>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -248,6 +249,15 @@ struct EeSpec
 	QList<Ext> exts{ { hex("551d11"), false,
 		hex("30148212") + "device.example.org" } };
 	QByteArray entryExtensions{ hex("0000") };
+	/* [1] issuerUniqueID, a whole element */
+	QByteArray uniqueId{};
+	/* the [3] element as it is, instead of one made from exts */
+	QByteArray extensionsTlv{};
+	QByteArray allExtensions() const
+	{
+		return uniqueId + (extensionsTlv.isEmpty() ?
+				extensions(exts) : extensionsTlv);
+	}
 	/* cosigners other than the CA, in wire order with it */
 	QList<Sig> before{}, after{};
 	bool caSigns{ true };
@@ -280,7 +290,7 @@ struct EeSpec
 			validity + subject + algorithmTlv +
 			octets(QCryptographicHash::hash(spki,
 				QCryptographicHash::Sha256)) +
-			extensions(exts);
+			allExtensions();
 	}
 	QByteArray entryHash() const { return leafHash(entry()); }
 
@@ -340,7 +350,7 @@ struct EeSpec
 				derInteger(serialValue()) :
 				element(0x02, serial)) +
 			inner + issuerName() + validity + subject + spki +
-			extensions(exts));
+			allExtensions());
 	}
 	QByteArray der() const
 	{
@@ -716,6 +726,10 @@ class test_service_mtc_verify : public QObject
 		{ "unsignedWithIssuerUniqueId", [](Pki &p) {
 			p.ca.issuerUniqueId = hex("810200aa"); },
 			"an unsigned certificate has no issuerUniqueID" },
+		{ "validityMonth13", [](Pki &p) {
+			p.ca.validity = period(utc("250101000000Z"),
+					utc("261331235959Z")); },
+			"the validity cannot be read" },
 		{ "unsignedWithParameters", [](Pki &p) {
 			p.ca.inner = p.ca.outer = seq(oid(oidUnsigned) +
 					element(0x05, QByteArray())); },
@@ -1273,6 +1287,63 @@ class test_service_mtc_verify : public QObject
 		});
 	}
 
+	/* RFC 5280 4.1.2: versions 1 to 3, unique IDs from v2 on,
+	 * extensions in v3 and never an empty list. Signed as they are. */
+	void versionAndExtensions()
+	{
+		const auto version = [](const char *v) {
+			return [v](Pki &p) { p.ee.version = hex(v); };
+		};
+		table({
+		{ "v3", version("a003020102"), "valid" },
+		{ "v2WithExtensions", version("a003020101"),
+			"not_der: extensions outside version 3" },
+		{ "v1WithExtensions", version(""),
+			"not_der: extensions outside version 3" },
+		{ "v2", [](Pki &p) { p.ee.version = hex("a003020101");
+			p.ee.exts.clear(); }, "valid" },
+		{ "v1", [](Pki &p) { p.ee.version.clear();
+			p.ee.exts.clear(); }, "valid" },
+		{ "v1WithUniqueId", [](Pki &p) { p.ee.version.clear();
+			p.ee.exts.clear(); p.ee.uniqueId = hex("810200aa"); },
+			"not_der: unique identifier in version 1" },
+		{ "v1Encoded", version("a003020100"), "not_der: version" },
+		{ "version7", version("a003020107"), "not_der: version" },
+		{ "noExtensionList", [](Pki &p) {
+			p.ee.extensionsTlv = hex("a3023000"); },
+			"not_der: an empty extension list" },
+		});
+	}
+
+	/* The search for a repeated extension must not grow with the
+	 * square of their number: about 1 MiB of them, the last a repeat,
+	 * so that nothing but that search runs */
+	void manyExtensions()
+	{
+		Pki p;
+		const CaConfig ca = load(p.ca);
+		QByteArray all;
+		const int count = 115000;
+		for (int i = 0; i <= count; i++) {
+			const int n = i == count ? 0 : i;
+			all += hex("30070603") + char(n >> 16) +
+				char(n >> 8) + char(n) + hex("0400");
+		}
+		p.ee.extensionsTlv = element(0xa3, seq(all));
+		const QByteArray der = seq(p.ee.tbs() + p.ee.outer +
+				bits(QByteArray()));
+		QElapsedTimer timer;
+		timer.start();
+		QCOMPARE(outcome(verifyCertificate(ca, der, now)),
+			QString("not_der: an extension appears twice"));
+#ifndef __SANITIZE_ADDRESS__
+		/* a set takes a fraction of a second; the generous bound
+		 * holds on a loaded host */
+		const qint64 ms = timer.elapsed();
+		QVERIFY2(ms < 10000, QByteArray::number(ms));
+#endif
+	}
+
 	void validityPeriods()
 	{
 		Pki p;
@@ -1288,6 +1359,12 @@ class test_service_mtc_verify : public QObject
 		QCOMPARE(check(from), QString("valid"));
 		QCOMPARE(check(to), QString("valid"));
 		QCOMPARE(check(to + 1), QString("expired: certificate"));
+		/* a time no ASN.1 time can express is not a broken
+		 * certificate: years 10000 and -1 */
+		QCOMPARE(check(at(9999, 12, 31, 23, 59, 59) + 3600),
+				QString("expired: certificate"));
+		QCOMPARE(check(at(1, 1, 1) - 63 * 366 * 86400LL),
+				QString("not_yet_valid: certificate"));
 
 		table({
 		{ "caNotYetValid", [](Pki &p) {
