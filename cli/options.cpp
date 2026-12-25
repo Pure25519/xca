@@ -279,7 +279,8 @@ QString helpText()
 		"error:v1) there. Exit code 0 ok, 1 failure, 2 usage error.\n"
 		"Secrets only as pass:<pw>, env:<var>, file:<path>, fd:<n> or "
 		"stdin.\nReferences (--ca, --parent, --use-key, --template, show) "
-		"are a database id or a unique name.\nDurations are ISO 8601 "
+		"are a database id or a unique name (mtc-verify: --ca is a "
+		"file).\nDurations are ISO 8601 "
 		"(P20Y, P1Y6M, P90D, PT12H), dates RFC 3339\n"
 		"(2026-10-29T12:00:00Z).\n\nCommands:\n");
 	for (const Command &c : Registry::instance().all())

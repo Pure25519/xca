@@ -6,12 +6,17 @@
  */
 
 #include <algorithm>
+#include <limits>
 #include <memory>
+
+#include <QDateTime>
+#include <QJsonArray>
 
 #include <openssl/evp.h>
 #include <openssl/objects.h>
 
 #include "lib/BioByteArray.h"
+#include "lib/cert_index.h"
 #include "lib/crl_policy.h"
 #include "lib/database_model.h"
 #include "lib/db_key.h"
@@ -20,6 +25,8 @@
 #include "lib/db_x509req.h"
 #include "lib/digest.h"
 #include "lib/func.h"
+#include "lib/inventory_filter.h"
+#include "lib/saved_queries.h"
 #include "lib/issuance.h"
 #include "lib/issuance_checks.h"
 #include "lib/json_report.h"
@@ -246,7 +253,15 @@ static void planCertificate(CommandContext &ctx, IssuanceSpec &spec)
 			"The issuer chain ends on %1, not after the start of the "
 			"certificate on %2").arg(end.toPrettyGMT())
 			.arg(spec.notBefore.toPrettyGMT()));
-	ctx.result->plannedCertificate(spec);
+	/* sign: the extensions that would be issued (BTD-369). init has no
+	 * key or issuer to build them with yet */
+	if (spec.request) {
+		const extList built = Database.model<db_x509>()->
+					plannedExtensions(spec);
+		ctx.result->plannedCertificate(spec, &built);
+	} else {
+		ctx.result->plannedCertificate(spec);
+	}
 }
 
 static QList<OptionSpec> keyOptions(const QString &def, bool withFile)
@@ -644,18 +659,173 @@ static void checkType(const Options &o)
 			.arg(objectTypes.join(", ")));
 }
 
+/* The filter options of list (BTD-162): option name, field of the
+ * canonical filter (lib/inventory_filter.h). Values go to the filter as
+ * text, so that it refuses them with invalid_filter like REST does. */
+static const QList<QPair<QString, QString>> filterOptions {
+	{ "expires-before", "expires_before" },
+	{ "expires-after", "expires_after" },
+	{ "next-update-before", "next_update_before" },
+	{ "ca", "ca" }, { "profile", "profile" }, { "status", "status" },
+	{ "key-type", "key_type" }, { "key-bits-min", "key_bits_min" },
+	{ "subject", "subject" }, { "subject-contains", "subject_contains" },
+	{ "san", "san" }, { "used", "used" },
+};
+
+static QString collectionOf(const QString &type)
+{
+	if (type == "key" || type == "certificate" || type == "request" ||
+	    type == "crl")
+		return type + "s";
+	return type;
+}
+
+/* The filter fields of the options (field -> text), empty without any;
+ * --ca is a reference and becomes the item id */
+static QMap<QString, QString> filterText(const Options &o)
+{
+	QMap<QString, QString> f;
+	for (const auto &p : filterOptions) {
+		if (!o.has(p.first))
+			continue;
+		QString v = o.value(p.first);
+		if (p.second == "ca")
+			v = resolveAs<pki_x509>(v, "certificate", "--ca")
+				->getSqlItemId().toString();
+		f[p.second] = v;
+	}
+	return f;
+}
+
+/* The filter of the options of list and query-save; --type is required
+ * and every refused value is a usage error (exit code 2) */
+static InventoryFilter optionFilter(const Options &o)
+{
+	if (!o.has("type"))
+		throw usageError("missing_option", QObject::tr(
+			"the filter options need --type"));
+	try {
+		return InventoryFilter::fromText(collectionOf(o.value("type")),
+						 filterText(o));
+	} catch (serviceError &e) {
+		usageError u(e.code, e.getString());
+		u.details = e.details;
+		throw u;
+	}
+}
+
+static void cmdQuerySave(CommandContext &ctx)
+{
+	const QString name = ctx.opts.args().value(0);
+	try {
+		SavedQueries::checkName(name);
+	} catch (serviceError &e) {
+		throw usageError(e.code, e.getString());
+	}
+	InventoryFilter f = optionFilter(ctx.opts);
+	SavedQueries::save(ctx.svc, name, f);
+	ctx.result->set("query", SavedQueries::get(name).toJson());
+}
+
+static void cmdQueryDelete(CommandContext &ctx)
+{
+	/* remove() audits an unknown name too */
+	ctx.result->set("query", SavedQueries::remove(ctx.svc,
+				ctx.opts.args().value(0)).toJson());
+}
+
+/* A warning of a command that only reads: it has no result to put it in */
+static void readerWarning(const QString &code, const QString &detail)
+{
+	console_write(stderr, QString("warning %1: %2\n").arg(code, detail)
+			.toUtf8());
+}
+
+static void cmdQueryList(CommandContext &ctx)
+{
+	QJsonArray a;
+	QStringList unreadable;
+	for (const SavedQueries::Query &q : SavedQueries::list(&unreadable))
+		a.append(q.toJson());
+	for (const QString &u : unreadable)
+		readerWarning("query_unreadable", u);
+	if (!ctx.text) {
+		JsonReport::write(stdout, JsonReport::queryList(a));
+		return;
+	}
+	QString s;
+	for (const QJsonValue &v : a)
+		s += QString("%1 %2\n").arg(v["name"].toString(), -24)
+			.arg(v["collection"].toString());
+	console_write(stdout, s.toUtf8());
+}
+
+static void cmdQueryShow(CommandContext &ctx)
+{
+	JsonReport::write(stdout, JsonReport::savedQuery(SavedQueries::get(
+		ctx.opts.args().value(0)).toJson()));
+}
+
 static void cmdList(CommandContext &ctx)
 {
 	checkType(ctx.opts);
+	QMap<QString, QString> filter = filterText(ctx.opts);
 	QList<pki_base *> items;
-	for (pki_base *pki : Store.getAll<pki_base>())
-		if (!ctx.opts.has("type") || JsonReport::objectType(pki) ==
-						ctx.opts.value("type"))
-			items << pki;
-	std::sort(items.begin(), items.end(), [](pki_base *a, pki_base *b) {
-		return a->getSqlItemId().toLongLong() <
-			b->getSqlItemId().toLongLong();
-	});
+	InventoryFilter saved;
+	if (ctx.opts.has("query")) {
+		if (!filter.isEmpty())
+			throw usageError("conflicting_options", QObject::tr(
+				"--query runs a saved filter; it takes no filter "
+				"options"));
+		saved = SavedQueries::get(ctx.opts.value("query")).filter;
+		if (ctx.opts.has("type") &&
+		    collectionOf(ctx.opts.value("type")) != saved.collection)
+			throw usageError("conflicting_options", QObject::tr(
+				"the saved query '%1' lists %2, not --type %3")
+				.arg(ctx.opts.value("query"), saved.collection,
+				ctx.opts.value("type")));
+	}
+	if (filter.isEmpty() && !ctx.opts.has("query")) {
+		for (pki_base *pki : Store.getAll<pki_base>())
+			if (!ctx.opts.has("type") || JsonReport::objectType(pki) ==
+							ctx.opts.value("type"))
+				items << pki;
+		std::sort(items.begin(), items.end(), [](pki_base *a, pki_base *b) {
+			return a->getSqlItemId().toLongLong() <
+				b->getSqlItemId().toLongLong();
+		});
+	} else {
+		InventoryFilter f = ctx.opts.has("query") ? saved :
+					optionFilter(ctx.opts);
+		qint64 now = QDateTime::currentDateTimeUtc().toSecsSinceEpoch();
+		for (qint64 id : f.page(0, std::numeric_limits<int>::max(),
+					QString(), now)) {
+			pki_base *pki = Store.find(id);
+			if (pki)
+				items << pki;
+		}
+		QStringList missing;
+		if (f.collection == "certificates" && !f.fields.isEmpty())
+			for (qint64 id : CertIndex::missingItems())
+				/* one that did not load is in no list */
+				if (Store.find(id))
+					missing << QString::number(id);
+		if (!missing.isEmpty()) {
+			/* the open of a writing command has tried already */
+			bool tried = ServiceContext::processPasswordVerified &&
+				!database_model::read_only;
+			QString ids = missing.mid(0, 10).join(", ") +
+				(missing.size() > 10 ? ", ..." : "");
+			readerWarning("filter_index_incomplete", (tried ?
+				QObject::tr("%1 certificates (%2) have no filter "
+				"columns, the list may lack them; writing them "
+				"failed") :
+				QObject::tr("%1 certificates (%2) have no filter "
+				"columns yet, the list may lack them; a command "
+				"with the database password writes them"))
+				.arg(missing.size()).arg(ids));
+		}
+	}
 	if (!ctx.text) {
 		JsonReport::write(stdout, JsonReport::itemList(items));
 		return;
@@ -878,6 +1048,7 @@ void registerCommands(Registry &r)
 	registerLifecycleCommands(r);
 	registerExportCommands(r);
 	registerBootstrapCommand(r);
+	registerMtcCommands(r);
 
 	c = Command();
 	c.name = "list";
@@ -885,8 +1056,86 @@ void registerCommands(Registry &r)
 	c.options = QList<OptionSpec> {
 		opt("type", OptionSpec::string, "<type>",
 			QObject::tr("only %1").arg(objectTypes.join(", "))),
+		/* the inventory filters (BTD-162); they need --type */
+		opt("expires-before", OptionSpec::string, "<RFC 3339>",
+			QObject::tr("certificates whose notAfter is before the time")),
+		opt("expires-after", OptionSpec::string, "<RFC 3339>",
+			QObject::tr("certificates whose notAfter is at or after the "
+				"time")),
+		opt("next-update-before", OptionSpec::string, "<RFC 3339>",
+			QObject::tr("CRLs whose nextUpdate is before the time")),
+		opt("ca", OptionSpec::string, "<reference>",
+			QObject::tr("certificates and CRLs issued by this CA, by "
+				"any of its certificates with the same subject "
+				"name and key (a renewed CA)")),
+		opt("profile", OptionSpec::string, "<name>",
+			QObject::tr("certificates issued under this profile")),
+		opt("status", OptionSpec::string, "<status,...>",
+			QObject::tr("certificates in any of valid, expired, revoked, "
+				"not_yet_valid")),
+		opt("key-type", OptionSpec::string, "<type,...>",
+			QObject::tr("objects with any of these key types")),
+		opt("key-bits-min", OptionSpec::string, "<bits>",
+			QObject::tr("objects with a key of at least this size")),
+		opt("subject", OptionSpec::string, "<RFC 4514 DN>",
+			QObject::tr("certificates and requests with this subject")),
+		opt("subject-contains", OptionSpec::string, "<text>",
+			QObject::tr("subject contains the text (any case)")),
+		opt("san", OptionSpec::string, "<value>",
+			QObject::tr("certificates with this DNS name, IP address, "
+				"email address or URI")),
+		opt("used", OptionSpec::string, "<true|false>",
+			QObject::tr("keys a certificate uses, or not")),
+		opt("query", OptionSpec::string, "<name>",
+			QObject::tr("run a saved query (query-save)")),
 	};
 	c.handler = cmdList;
+	r.add(c);
+
+	/* saved queries (BTD-162) */
+	c = Command();
+	c.name = "query-save";
+	c.usage = "<name>";
+	c.summary = QObject::tr("save the filter options of list under a name");
+	c.options = QList<OptionSpec> {
+		opt("type", OptionSpec::string, "<type>", QObject::tr(
+			"the object type the query lists (key, certificate, "
+			"request, crl)")),
+	};
+	for (const auto &p : filterOptions)
+		for (const OptionSpec &o : r.find("list")->options)
+			if (o.name == p.first)
+				c.options << o;
+	c.minArgs = c.maxArgs = 1;
+	c.writes = true;
+	c.auditAction = "query.save";
+	c.auditObject = "query";
+	c.handler = cmdQuerySave;
+	r.add(c);
+
+	c = Command();
+	c.name = "query-delete";
+	c.usage = "<name>";
+	c.summary = QObject::tr("delete a saved query");
+	c.minArgs = c.maxArgs = 1;
+	c.writes = true;
+	c.auditAction = "query.delete";
+	c.auditObject = "query";
+	c.handler = cmdQueryDelete;
+	r.add(c);
+
+	c = Command();
+	c.name = "query-list";
+	c.summary = QObject::tr("list the saved queries");
+	c.handler = cmdQueryList;
+	r.add(c);
+
+	c = Command();
+	c.name = "query-show";
+	c.usage = "<name>";
+	c.summary = QObject::tr("show a saved query as JSON");
+	c.minArgs = c.maxArgs = 1;
+	c.handler = cmdQueryShow;
 	r.add(c);
 
 	c = Command();

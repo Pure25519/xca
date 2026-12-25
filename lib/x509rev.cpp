@@ -113,7 +113,6 @@ void x509rev::fromREVOKED(const X509_REVOKED *rev)
 		ivalDate = a1time(at);
 		ASN1_GENERALIZEDTIME_free(at);
 	}
-	qDebug() << *this;
 }
 
 QString crlBuild::injected;
@@ -170,7 +169,6 @@ X509_REVOKED *x509rev::toREVOKED(bool withReason) const
 			fail("reason");
 	}
 	ign_openssl_error();
-	qDebug() << *this;
 	return rev;
 }
 
@@ -229,7 +227,6 @@ x509rev::x509rev(QSqlRecord rec, int offset)
 	 * it; an unknown code is kept */
 	int bit = rec.value(offset +4).toInt();
 	reason = bit == 0 ? noReason : bit;
-	qDebug() << *this;
 }
 
 void x509rev::executeQuery(XSqlQuery &q)

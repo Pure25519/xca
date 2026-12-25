@@ -36,6 +36,7 @@
 #include "db_x509req.h"
 #include "db_temp.h"
 #include "audit.h"
+#include "cert_index.h"
 #include "test_seams.h"
 
 xca_db Database;
@@ -85,6 +86,8 @@ const QString &database_model::detect_provider()
 		{ "SELECT version()", "postgresql", "POSTGRES" },
 		{ "SELECT @@version", "mysql", "MARIADB" },
 		{ "SELECT @@version", "mariadb", "MARIADB" },
+		/* over ODBC; the version of MySQL is a mere "8.4.7" */
+		{ "SELECT @@version_comment", "mysql", "MARIADB" },
 		{ "SELECT @@version", "microsoft", "MICROSOFT" },
 	};
 	if (db_provider.isEmpty()) {
@@ -92,6 +95,10 @@ const QString &database_model::detect_provider()
 		if (!db.isOpen())
 			return db_provider;
 
+		if (db.driverName() == "QMYSQL" || db.driverName() == "QMARIADB") {
+			db_provider = "MARIADB";
+			return db_provider;
+		}
 		db_provider = "UNKNOWN";
 		XSqlQuery q;
 		foreach(QStringList probe, db_probes) {
@@ -145,7 +152,7 @@ QSqlError database_model::initSqlDB()
  */
 #define INITIAL_SCHEMA_VERSION "7"
 /* Migrations of the bxc-pki fork, counted in settings 'bxc_schema' */
-#define BXC_MAX_SCHEMAS 5
+#define BXC_MAX_SCHEMAS 6
 
 	QStringList schemas[MAX_SCHEMAS];
 	QStringList bxc_schemas[BXC_MAX_SCHEMAS];
@@ -210,8 +217,17 @@ QSqlError database_model::initSqlDB()
 			break;
 		foreach(QString sql, bxc_schemas[i]) {
 			sql.replace("_B64_BLOB_", b64_blob);
+			/* MySQL knows no IF NOT EXISTS for an index, MariaDB does:
+			 * for both, one that a stopped run left behind is fine */
+			bool index = detect_provider() == "MARIADB" &&
+				sql.startsWith("CREATE INDEX IF NOT EXISTS ");
+			if (index)
+				sql.remove("IF NOT EXISTS ");
 			qDebug("EXEC[bxc %d]: '%s'", i, CCHAR(sql));
 			if (!q.exec(sql) || q.lastError().isValid()) {
+				if (index && q.lastError().nativeErrorCode() ==
+						"1061")    /* ER_DUP_KEYNAME */
+					continue;
 				TransRollback();
 				return q.lastError();
 			}
@@ -491,6 +507,18 @@ database_model::database_model(const QString &name, const Passwd &pass)
 
 		if (dbkey && !read_only)
 			dbkey->updateKeyEncryptionScheme();
+		/* Certificates without their filter columns (BTD-162): of a
+		 * database before bxc_schema 6, or stored by an older fork
+		 * build or upstream XCA. Batches of their own transactions, so
+		 * a large database is not locked for long; an audit check and
+		 * an unverified or read-only open write nothing. */
+		if (ServiceContext::processPasswordVerified && !read_only &&
+		    !refuse_schema_upgrade && CertIndex::missing() > 0) {
+			int n = CertIndex::backfill();
+			if (n > 0)
+				qInfo().noquote() << "Filter columns written for"
+					<< n << "certificates";
+		}
 		reportSkippedRows(ServiceContext::processPasswordVerified &&
 				  !read_only);
 

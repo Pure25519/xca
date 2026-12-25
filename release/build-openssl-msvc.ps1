@@ -4,7 +4,7 @@ Builds OpenSSL 4.1 for Windows (x64, MSVC) from source, reproducibly (BTD-252).
 There is no official Windows binary distribution of OpenSSL 4.1, so the build of
 XCA with MSVC takes OpenSSL from this script:
 
-- the release tarball of openssl-4.1.0 from GitHub, checked against its pinned
+- the release tarball of openssl-4.1.1 from GitHub, checked against its pinned
   SHA-256 (the same pin as the Linux build image of bxc-pki);
 - Configure VC-WIN64A with the prefix given, shared libraries
   (libcrypto-4-x64.dll, libssl-4-x64.dll), no legacy module;
@@ -25,11 +25,11 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 
-$Version = 'openssl-4.1.0'
-$Sha256 = '50c17baf54cb008f6ce42d50deb4b28050a1aad711636cabd4b241c7e90cc2fd'
+$Version = 'openssl-4.1.1'
+$Sha256 = 'cb6a1080edd2f71fd0cf785d57df479fe67998aa166151f407cb50e50db8fc62'
 $Url = "https://github.com/openssl/openssl/releases/download/$Version/$Version.tar.gz"
-# 2026-10-23, the release date of OpenSSL 4.1.0
-$env:SOURCE_DATE_EPOCH = '1792713600'
+# 2026-12-01, the release date of OpenSSL 4.1.1
+$env:SOURCE_DATE_EPOCH = '1796083200'
 
 foreach ($tool in 'cl', 'nmake', 'perl', 'nasm') {
     if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) {

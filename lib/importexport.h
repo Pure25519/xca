@@ -108,7 +108,8 @@ class ExportSpec
 	QString publishedFile{};
 	/* The clipboard text of the items (Ctrl+C, drag) instead of
 	 * format: pki_base::pem() in the formats of the settings
-	 * KeyFormat and CertFormat */
+	 * KeyFormat and CertFormat. Never written to a file: with
+	 * fileName or publishedFile it is format_not_applicable */
 	bool clipboard{};
 	/* PKCS#12 encryption, a name of encAlgo::all_encAlgos, e.g.
 	 * PBE-SHA1-3DES for a legacy reader. Empty: the setting

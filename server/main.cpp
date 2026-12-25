@@ -50,6 +50,7 @@
 
 #include "auth.h"
 #include "config.h"
+#include "connections.h"
 #include "session.h"
 #include "tls.h"
 #include "worker.h"
@@ -128,16 +129,19 @@ int serve(const Config &config, const OperationTable &operations)
 	try {
 		lock.reset(new DatabaseLock(config.databasePath,
 				DatabaseLock::Exclusive));
+	} catch (serviceError &e) {
+		/* database_in_use or database_lock_unavailable */
+		return fail(e.code, e.getString(), exitConfig);
 	} catch (errorEx &e) {
-		return fail("database_in_use", e.getString(), exitConfig);
+		return fail("database_lock_unavailable", e.getString(),
+			exitConfig);
 	}
 
 	QString tlsPointer, tlsMessage;
-	httplib::SSLServer srv(httplib::tls::ContextSetupCallback(
-			[&](httplib::tls::ctx_t ctx) {
-		return setupTls(static_cast<SSL_CTX *>(ctx), config,
-				keyPassword, &tlsPointer, &tlsMessage);
-	}));
+	TlsServer srv(config.limits, [&](SSL_CTX *ctx) {
+		return setupTls(ctx, config, keyPassword, &tlsPointer,
+				&tlsMessage);
+	});
 	keyPassword.cleanse();
 	if (!srv.is_valid())
 		return configError(tlsPointer.isEmpty() ? ConfigError("/tls",
@@ -257,6 +261,10 @@ int run(const QStringList &args)
 	} catch (ConfigError &e) {
 		return configError(e);
 	}
+	/* also for --check-config: the start would fail */
+	if (!reserveDescriptors(config.limits, &error))
+		return configError(ConfigError("/limits/accept_queue_max",
+					error));
 	if (check)
 		return exitOk;
 	return serve(config, operations);

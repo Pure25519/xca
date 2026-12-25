@@ -4,7 +4,9 @@
  * and 11 of bxc-pki PLAN.md 8.4). One helper for every file the command
  * line writes: keys, requests, certificates, CRLs, exports, trust lists.
  *
- *  stage():   the target directory is checked and opened once (POSIX:
+ *  stage():   data with a PEM private key for a file that is not secret
+ *             is refused (write_failed, BTD-341);
+ *             the target directory is checked and opened once (POSIX:
  *             its canonical path from "/" component by component with
  *             O_NOFOLLOW; every later step is relative to that
  *             descriptor, BTD-210), temporary files of earlier killed

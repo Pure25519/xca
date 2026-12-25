@@ -33,7 +33,7 @@ cd "$WORK" || exit 1
 P="$WORK/pki"
 DB="$WORK/server.xdb"
 export XCA_SERVER_DB_PASSWORD="Server-Db-Pw-318"
-PORT=$((20000 + ($$ + 31) % 20000))
+PORT=$((27000 + $$ % 990))
 PID=""
 fails=0
 

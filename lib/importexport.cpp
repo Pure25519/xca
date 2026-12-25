@@ -5,6 +5,7 @@
 
 #include "importexport.h"
 #include "audit.h"
+#include "issuer_state.h"
 #include "database_model.h"
 #include "db_crl.h"
 #include "db_key.h"
@@ -379,6 +380,9 @@ ImportResult database_model::importItems(const ServiceContext &ctx,
 						static_cast<pki_key *>(pki),
 						completes);
 				} else {
+					/* mirrored after the audit of what the
+					 * import itself changes */
+					IssuerState::Deferred deferred;
 					stored = db->insert(pki);
 				}
 			} catch (...) {
@@ -401,13 +405,18 @@ ImportResult database_model::importItems(const ServiceContext &ctx,
 				for (pki_crl *c : Store.getAll<pki_crl>()) {
 					if (c->getIssuer() != ca)
 						continue;
-					model<db_crl>()->revokeCerts(c);
+					/* other generations: sync() below takes
+					 * the CRL with the log, which knows
+					 * what was released (BTD-342) */
+					if (IssuerState::ids(ca).size() < 2)
+						model<db_crl>()->revokeCerts(c);
 					linked << c;
 				}
 			}
-			if (revocations)
+			if (revocations) {
 				auditRevocationChanges(ctx, before,
 						readRevocations());
+			}
 			for (pki_crl *c : linked) {
 				AuditParams lp;
 				lp.set("name", c->getIntName());
@@ -421,6 +430,21 @@ ImportResult database_model::importItems(const ServiceContext &ctx,
 			if (crl && raiseCrlNumber(model<db_crl>(), crl, p,
 						&result.warnings))
 				raised << crl;
+
+			if (revocations) {
+				pki_crl *imported = dynamic_cast<pki_crl *>(stored);
+				pki_x509 *ca = imported ? imported->getIssuer() :
+					dynamic_cast<pki_x509 *>(stored);
+				if (ca && ca->isCA()) {
+					QStringList restored = IssuerState::sync(
+						ctx, ca, true);
+					/* a CRL alone brings its own entries */
+					if (!restored.isEmpty() && !imported)
+						result.warnings <<
+							IssuerState::restoredText(
+								restored);
+				}
+			}
 
 			p.set("name", stored->getIntName());
 			p.set("outcome", completes ? "completed" : "created");
@@ -478,6 +502,12 @@ void db_base::checkExportSpec(const ExportSpec &spec) const
 	if (spec.items.isEmpty())
 		throw serviceError("nothing_to_export",
 			tr("No item selected"));
+	/* the clipboard format of the user never decides what a file holds
+	 * (BTD-341) */
+	if (spec.clipboard && (!spec.fileName.isEmpty() ||
+			       !spec.publishedFile.isEmpty()))
+		throw serviceError("format_not_applicable",
+			tr("The clipboard text is not written to a file"));
 	foreach(pki_base *pki, spec.items) {
 		if (!pki || !pkitype.contains(pki->getType()))
 			throw serviceError("wrong_object_type",
@@ -603,6 +633,10 @@ QByteArray db_base::exportItems(const ServiceContext &ctx,
 		/* Resolved once for this export and passed to its writers,
 		 * never through static state (BTD-183) */
 		ExportOptions opts;
+		/* only the clipboard text follows the stored format of the
+		 * user (BTD-341) */
+		if (spec.clipboard)
+			opts.clipboardFormat = xport;
 		opts.pkcs12Algorithm = (spec.pkcs12Algorithm.isEmpty() ?
 			encAlgo::forExport() : encAlgo(spec.pkcs12Algorithm))
 			.getEncAlgoNid();

@@ -88,8 +88,11 @@ int a1time::set_asn1(const QString &str, int type) const
 
 a1time &a1time::operator = (const a1time &a)
 {
-	if (atime)
+	if (atime) {
 		ASN1_TIME_free(atime);
+		/* get() and the destructor use it again */
+		atime = NULL;
+	}
 	QDateTime::operator=(a);
 	return *this;
 }
