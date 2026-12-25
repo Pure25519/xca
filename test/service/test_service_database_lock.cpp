@@ -47,6 +47,7 @@ class test_service_database_lock : public ServiceTestCase
 	void init();
 	void cleanup();
 	void migrationKeepsTheWriteLock();
+	void migrationWithoutTheLockFails();
 #ifndef Q_OS_WIN
 	void copyKeepsMode();
 	void foreignLockFileRefused_data();
@@ -120,6 +121,37 @@ void test_service_database_lock::migrationKeepsTheWriteLock()
 	QCOMPARE(q.value(0).toInt(), 0);
 	QVERIFY(q.exec("PRAGMA integrity_check") && q.next());
 	QCOMPARE(q.value(0).toString(), QString("ok"));
+}
+
+/* Another process keeps the write lock longer than the busy timeout: the
+ * open fails and says so. Before, the failed BEGIN was no error and the
+ * open went on with the old schema. (Waits for the timeout twice.) */
+void test_service_database_lock::migrationWithoutTheLockFails()
+{
+	QVERIFY(QSqlQuery().exec("UPDATE settings SET value='5' "
+				"WHERE key_='bxc_schema'"));
+	Database.close();
+	QString text;
+	{
+		QSqlDatabase other = QSqlDatabase::addDatabase("QSQLITE",
+					"other");
+		other.setDatabaseName(dbFile);
+		QVERIFY(other.open());
+		QVERIFY(QSqlQuery(other).exec("BEGIN IMMEDIATE"));
+		pwdialog->expect(dbPassword);
+		try {
+			Database.open(dbFile);
+		} catch (errorEx &err) {
+			text = err.getString();
+		}
+		QVERIFY(QSqlQuery(other).exec("ROLLBACK"));
+		other.close();
+	}
+	QSqlDatabase::removeDatabase("other");
+	QVERIFY2(text.contains("Failed to update the database schema") &&
+		text.contains("locked"), CCHAR(text));
+	QVERIFY(!Database.isOpen());
+	openDatabase();
 }
 
 #ifndef Q_OS_WIN

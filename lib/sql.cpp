@@ -45,13 +45,22 @@ DbTransaction::~DbTransaction()
 		rollback("Destructor", 0);
 }
 
+static bool noSuchTable(const QSqlDatabase &db, const QSqlError &e)
+{
+	QString native = e.nativeErrorCode();
+	return db.driverName() == "QPSQL" ? native == "42P01" :
+		native == "1146";      /* ER_NO_SUCH_TABLE */
+}
+
 /* The BEGIN of the outermost transaction (BTD-274). Qt's transaction()
  * is a deferred BEGIN on SQLite, so a write transaction sends BEGIN
  * IMMEDIATE itself; the commit and rollback of Qt end it. On a database
  * file that cannot be written SQLite refuses BEGIN IMMEDIATE with
  * SQLITE_READONLY: there is no lock to wait for, the deferred BEGIN lets
  * the reads run and the first write fails typed (read_only_database), as
- * before. On the other drivers a no-op update locks the settings row. */
+ * before. On the other drivers a no-op update locks the settings row; an
+ * empty database has none yet, there the transaction that creates the
+ * tables runs without (BTD-346). */
 static bool beginOutermost(QSqlDatabase &db, bool read, QSqlError *e)
 {
 	if (db.driverName() != "QSQLITE") {
@@ -66,7 +75,14 @@ static bool beginOutermost(QSqlDatabase &db, bool read, QSqlError *e)
 		if (q.exec())
 			return true;
 		*e = q.lastError();
+		q.finish();
 		db.rollback();
+		if (!noSuchTable(db, *e))
+			return false;
+		/* PostgreSQL takes nothing more in the failed transaction */
+		if (db.transaction())
+			return true;
+		*e = db.lastError();
 		return false;
 	}
 	QSqlQuery q(db);

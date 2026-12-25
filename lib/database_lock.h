@@ -24,11 +24,25 @@
  * The lock file (BTD-315):
  * - its name comes from the canonical path of the database, so a database
  *   opened through a symlink shares the lock of its target;
- * - the first user creates it with mode 0644 (less the umask) and owns
- *   it; later users of any uid open it read-write if they may, else
+ * - the first user creates it; its owner, group and mode follow the
+ *   database (BTD-346): read and write for whoever may write the
+ *   database, nothing for the others, because flock() needs read access
+ *   only and any local user could keep the server out. A file made by an
+ *   older version (0644) and one narrower than the database are adapted by
+ *   the next open of their owner or root; any other mode is a choice and
+ *   stays. Where the creator cannot give it the owner or group of the
+ *   database (write access by an ACL), it is 0644 as before;
+ * - later users of any uid open it read-write if they may, else
  *   read-only: flock() locks a read-only descriptor too, only the hint
  *   needs write access. So a server as uid 1000 locks a file that a GUI
  *   run as root made, and the reverse;
+ * - a user who may read the database but not write it cannot open the lock
+ *   file and reads without a lock, also while the server runs: the locks
+ *   of SQLite keep each read consistent;
+ * - it is a regular file with one name: a symlink, a hard link, a FIFO or
+ *   a directory at its path is refused (database_lock_unavailable) and
+ *   not touched (POSIX hosts; Windows needs a privilege for symlinks and
+ *   opens the file as before);
  * - if it is missing and cannot be made (no write access to the
  *   directory), the open is refused (database_lock_unavailable, with the
  *   directory and the fix named), because
@@ -39,7 +53,10 @@
  * - it stays. Deleting it while a holder runs is not supported: the next
  *   user makes a new file and locks that one, and two holders then write
  *   the database. Operators delete it only when no server, GUI or command
- *   line has the database open.
+ *   line has the database open;
+ * - a second hard link to the database itself has its own path and so its
+ *   own lock: do not open one database under two hard-linked names. SQLite
+ *   does not support that either (its journal is named after the path).
  *
  * Network file systems: on NFS, Linux maps flock() to NFS byte-range
  * locks, which the NFS server coordinates between clients (NFSv4, or

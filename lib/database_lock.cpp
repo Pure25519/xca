@@ -7,6 +7,7 @@
 #include "database_lock.h"
 
 #include <QCoreApplication>
+#include <QDebug>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -49,6 +50,47 @@ QString systemError(int code)
 /* A byte far behind the hint: Windows byte-range locks are mandatory, a
  * lock on the hint itself would keep others from reading it */
 const DWORD lockOffsetHigh = 0x40000000;
+#else
+/* The mode that every version before BTD-346 made */
+const mode_t oldMode = 0644;
+
+/* Who may write the database may lock it, nobody else: flock() needs a
+ * mere read access, so a lock file that everybody can read lets any local
+ * user keep the server and the command line out (BTD-346). Owner, group
+ * and mode follow the database; only the owner of the lock file and root
+ * can change them, for the others it stays as it is. An existing mode is
+ * only ever widened, except the old default. */
+void shareLikeDatabase(int fd, const QByteArray &database, bool created)
+{
+	struct stat db, lock;
+	if (::stat(database.constData(), &db) != 0 || ::fstat(fd, &lock) != 0)
+		return;
+	uid_t me = ::geteuid();
+	if (me != 0 && me != lock.st_uid)
+		return;
+	mode_t now = lock.st_mode & 0777;
+	bool fresh = created || now == oldMode;
+	bool group = db.st_mode & S_IWGRP, all = db.st_mode & S_IWOTH;
+	mode_t mode = 0600 | (group ? 0060 : 0) | (all ? 0006 : 0);
+	if (!fresh && (now | mode) == now)
+		return;
+
+	bool owner = lock.st_uid == db.st_uid ||
+		(fresh && ::fchown(fd, db.st_uid, gid_t(-1)) == 0);
+	if (lock.st_gid != db.st_gid && (fresh || group) &&
+	    ::fchown(fd, uid_t(-1), db.st_gid) != 0)
+		group = false;
+	/* made by somebody else who cannot hand it over (write access by
+	 * an ACL or to the directory only): readable for all as before,
+	 * rather than shutting out the owner of the database */
+	if (!all && ((db.st_mode & S_IWGRP && !group) || (!owner && !group)))
+		mode = oldMode;
+	if (!fresh)
+		mode |= now;
+	if (mode != now && ::fchmod(fd, mode) != 0)
+		qWarning() << "The mode of the database lock file stays"
+			<< QString::number(now, 8);
+}
 #endif
 
 }
@@ -108,22 +150,31 @@ DatabaseLock::DatabaseLock(const QString &db, Mode m)
 	}
 #else
 	QByteArray path = QFile::encodeName(lock);
+	/* absolute, but not canonical: the same file */
+	QByteArray dbPath = QFile::encodeName(
+		QFileInfo(database).absoluteFilePath());
+	/* never through a symlink, and no wait at the open of a FIFO: who
+	 * may write in the directory chooses what is at the path, and the
+	 * file is emptied below (BTD-346) */
+	const int flags = O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;
 	int err = 0;
 	/* a few rounds: the file can be replaced between open and lock */
 	for (int round = 0; ; round++) {
+		bool created = false;
 		/* flock() works on a read-only descriptor, so a lock file
 		 * of another uid can be locked as long as it is readable;
 		 * only the hint needs write access (BTD-315) */
-		fd = ::open(path.constData(), O_RDWR | O_CLOEXEC);
+		fd = ::open(path.constData(), O_RDWR | flags);
 		err = fd < 0 ? errno : 0;
 		if (fd < 0 && (err == EACCES || err == EPERM || err == EROFS)) {
-			fd = ::open(path.constData(), O_RDONLY | O_CLOEXEC);
+			fd = ::open(path.constData(), O_RDONLY | flags);
 			err = fd < 0 ? errno : 0;
 		}
 		if (fd < 0 && err == ENOENT) {
 			fd = ::open(path.constData(),
-				O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+				O_RDWR | O_CREAT | O_EXCL | flags, 0600);
 			err = fd < 0 ? errno : 0;
+			created = fd >= 0;
 			if (fd < 0 && err == EEXIST && round < 5)
 				continue;
 			/* no lock file and none can be made here: another
@@ -132,8 +183,7 @@ DatabaseLock::DatabaseLock(const QString &db, Mode m)
 			 * a lock (BTD-315) */
 			if (fd < 0 && mode == Shared &&
 			    (err == EACCES || err == EPERM || err == EROFS) &&
-			    ::access(QFile::encodeName(QFileInfo(database)
-				.absoluteFilePath()).constData(), W_OK) != 0)
+			    ::access(dbPath.constData(), W_OK) != 0)
 				return;
 			if (fd < 0)
 				refuse(QObject::tr("The lock file '%1' of the "
@@ -143,17 +193,37 @@ DatabaseLock::DatabaseLock(const QString &db, Mode m)
 					"Make the directory '%3' writable for "
 					"this user, or create '%1' once with "
 					"read and write for the group of every "
-					"user of the database (chmod 664)")
+					"user of the database (chmod 660)")
 					.arg(lock, database,
 					QFileInfo(lock).absolutePath(),
 					systemError(err)));
 		}
+		/* the lock file of a database that this user cannot write
+		 * is not readable either: reading goes on without a lock */
+		if (fd < 0 && mode == Shared &&
+		    (err == EACCES || err == EPERM) &&
+		    ::access(dbPath.constData(), W_OK) != 0)
+			return;
+		struct stat locked, named;
+		if (err == ELOOP || err == EMLINK || err == EISDIR ||
+		    err == ENXIO ||
+		    (fd >= 0 && ::fstat(fd, &locked) == 0 &&
+		     (!S_ISREG(locked.st_mode) || locked.st_nlink > 1)))
+			refuse(QObject::tr("The lock file '%1' of the database "
+				"'%2' is a link or no regular file and is not "
+				"used. Check who can write in the directory "
+				"'%3', then delete it while no server, GUI or "
+				"command line has the database open")
+				.arg(lock, database,
+				QFileInfo(lock).absolutePath()));
 		if (fd < 0)
 			refuse(QObject::tr("The lock file '%1' of the database "
-				"'%2' cannot be opened: %3. Make it readable "
-				"for this user (chmod 644, or 664 with a group "
-				"of every user of the database)").arg(lock,
+				"'%2' cannot be opened: %3. Give it the owner, "
+				"the group and the write permissions of the "
+				"database (chmod 660 with a group of every "
+				"user of the database)").arg(lock,
 				database, systemError(err)));
+		shareLikeDatabase(fd, dbPath, created);
 		if (::flock(fd, (mode == Exclusive ? LOCK_EX : LOCK_SH) |
 				LOCK_NB) != 0) {
 			err = errno;
@@ -164,15 +234,14 @@ DatabaseLock::DatabaseLock(const QString &db, Mode m)
 			refuse(QObject::tr("The lock file '%1' of the "
 				"database '%2' cannot be locked: %3. On NFS "
 				"the lock file must be writable for every "
-				"user of the database (chmod 664 with a "
+				"user of the database (chmod 660 with a "
 				"common group)").arg(lock, database,
 				systemError(err)));
 		}
 		/* the path must still name the locked file: one deleted or
 		 * replaced between open and lock is tried again */
-		struct stat locked, named;
 		if (::fstat(fd, &locked) == 0 &&
-		    ::stat(path.constData(), &named) == 0 &&
+		    ::lstat(path.constData(), &named) == 0 &&
 		    locked.st_dev == named.st_dev &&
 		    locked.st_ino == named.st_ino)
 			break;

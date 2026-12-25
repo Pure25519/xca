@@ -8,6 +8,7 @@
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
+#include <QTemporaryFile>
 #include <QDebug>
 
 #include "XcaWarningCore.h"
@@ -128,17 +129,34 @@ static unsigned bxcSchemaVersion()
 
 /* A copy of the SQLite file before its schema is migrated, next to it
  * as <file>.bak-<UTC time> (BTD-70): no migration without the copy.
- * Remote databases are migrated as before. */
-void database_model::backupBeforeMigration()
+ * Remote databases are migrated as before.
+ * It runs under the write lock of the migration. source is the open
+ * database file and belongs to the caller, who closes it only after the
+ * transaction: POSIX drops all locks of the process on a file as soon as
+ * any descriptor of that file is closed, also those of SQLite, and then
+ * another process writes in the middle of the migration (BTD-346). For
+ * the same reason nothing else may open and close the file until then. */
+void database_model::backupBeforeMigration(QFile &source)
 {
 	if (isRemoteDB(dbName))
 		return;
 	QString copy = QString("%1.bak-%2").arg(dbName).arg(
 		QDateTime::currentDateTimeUtc().toString("yyyyMMddTHHmmss"));
-	if (!QFile::copy(dbName, copy))
+	/* readable for the owner only until it is complete and has its name;
+	 * rename() refuses an existing file */
+	QTemporaryFile file(dbName + ".XXXXXX.tmp");
+	bool ok = source.open(QIODevice::ReadOnly) && file.open();
+	while (ok && !source.atEnd()) {
+		QByteArray part = source.read(1 << 20);
+		ok = !part.isEmpty() && file.write(part) == part.size();
+	}
+	ok = ok && file.flush() && file.size() == source.size() &&
+		file.setPermissions(source.permissions()) && file.rename(copy);
+	if (!ok)
 		throw errorEx(tr("No copy of the database '%1' could be written "
 			"to '%2' before its schema upgrade; it was not upgraded")
 			.arg(dbName, copy));
+	file.setAutoRemove(false);
 	qInfo().noquote() << "Database copied to" << copy
 		<< "before the schema upgrade";
 }
@@ -171,9 +189,11 @@ QSqlError database_model::initSqlDB()
 	if (detect_provider() == "MARIADB")
 		b64_blob = "LONGTEXT";
 
+	/* before the transaction, so closed after it: backupBeforeMigration() */
+	QFile source(dbName);
 	Transaction;
 	if (!TransBegin())
-		return db.lastError();
+		return DbTransaction::lastFailure();
 
 	bool existing = XSqlQuery::schemaVersion() > 0;
 	bool auditCreated = false;
@@ -191,7 +211,7 @@ QSqlError database_model::initSqlDB()
 				.arg(XSqlQuery::schemaVersion())
 				.arg(bxcSchemaVersion()));
 		}
-		backupBeforeMigration();
+		backupBeforeMigration(source);
 #ifdef BXC_PKI_TEST_SEAMS
 		if (TestSeams::duringMigration)
 			TestSeams::duringMigration();

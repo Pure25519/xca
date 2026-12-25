@@ -23,6 +23,7 @@
 #include "lib/database_lock.h"
 #include "importexport.h"
 
+class QFile;
 class ServiceContext;
 
 typedef QMap<QString, QString> DbMap;
@@ -49,7 +50,7 @@ class database_model: public QObject
 		void openSqlDB();
 
 		QSqlError initSqlDB();
-		void backupBeforeMigration();
+		void backupBeforeMigration(QFile &source);
 		const QString &detect_provider();
 		bool checkForOldDbFormat(const QString &dbfile) const;
 		enum open_result verifyOldDbPass(const QString &dbname) const;

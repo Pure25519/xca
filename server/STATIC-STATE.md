@@ -79,12 +79,16 @@ for good, whatever its PID or host name was (a recreated container). The PID, ap
 into the file are only a hint for the `database_in_use` message.
 
 The lock file for operators (BTD-315): its name comes from the canonical path of the database, so a symlink to the
-database shares the lock. The first user creates it (mode 0644 less the umask) and owns it; later users of any uid
-lock it read-only if they may not write it, so a server running as uid 1000 locks a file that a GUI run as root
-made. If it is missing and cannot be created (the directory is not writable for that user), the open is refused
+database shares the lock. The first user creates it, and its owner, group and mode follow the database (BTD-346): read
+and write for whoever may write the database, nothing for the others, because a mere read access is enough to hold
+the lock and keep the server out. A server running as uid 1000 locks a file that a GUI run as root made, as long as
+it may write the database. A lock file of an older version (0644) is adapted by the next open of its owner or root;
+any other mode that is wide enough stays. After a `chown` of the database, `chown` the lock file too. If it is missing and cannot be created (the directory is not writable for that user), the open is refused
 with the error code `database_lock_unavailable`, the directory and the fix named (make the directory writable, or
-create the lock file once with group read and write, chmod 664); only a user who cannot write the database goes on
-without a lock. **Do not delete the
+create the lock file once with group read and write, chmod 660); only a user who cannot write the database goes on
+without a lock and reads it, also while the server runs. A symlink, a hard link or anything else than a regular file
+at its path is refused and not touched. A database opened under two hard-linked names has two locks: do not do
+that, SQLite does not support it either. **Do not delete the
 lock file while a server, a GUI or a command line has the database open**: the next user would create a new file
 and lock that one, and two holders would write the database. Delete it only when nothing has the database open.
 
