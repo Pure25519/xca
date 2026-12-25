@@ -1795,10 +1795,14 @@ void test_service_checkpoint::rowsBetweenTheParts_data()
 {
 	QTest::addColumn<QString>("seq");
 	QTest::addColumn<QString>("last");
-	QTest::newRow("the number again") << "1000" << "1000";
-	QTest::newRow("a number between two") << "1000.4" << "1000";
+	QTest::addColumn<qint64>("broken");
+	QTest::newRow("the number again") << "1000" << "1000"
+		<< qint64(1001);
+	QTest::newRow("a number between two") << "1000.4" << "1000"
+		<< qint64(1001);
 	/* both read as 1000, but the next part asks for seq >= 1000 */
-	QTest::newRow("behind a smaller number") << "999.7" << "999.6";
+	QTest::newRow("behind a smaller number") << "999.7" << "999.6"
+		<< qint64(1000);
 }
 
 /* Forged rows where two parts of the reading meet: behind the last entry of
@@ -1807,6 +1811,7 @@ void test_service_checkpoint::rowsBetweenTheParts()
 {
 	QFETCH(QString, seq);
 	QFETCH(QString, last);
+	QFETCH(qint64, broken);
 
 	appendSample(1200);
 	qint64 count = AuditLog::entries().size();
@@ -1818,7 +1823,7 @@ void test_service_checkpoint::rowsBetweenTheParts()
 		"prev_hash, hash FROM audit_log, n WHERE seq = 7").arg(seq));
 	AuditVerifyResult r = AuditLog::verify();
 	QCOMPARE(r.reason, QString("sequence"));
-	QCOMPARE(r.firstBrokenSeq, qint64(1001));
+	QCOMPARE(r.firstBrokenSeq, broken);
 	QCOMPARE(r.entries, count + 30);
 	/* the export shows them */
 	QCOMPARE(qint64(AuditLog::entries().size()), count + 30);
