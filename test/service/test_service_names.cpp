@@ -15,6 +15,8 @@
 #include <QSqlQuery>
 #include <QSqlRecord>
 
+#include <openssl/err.h>
+
 #include "lib/audit.h"
 #include "lib/database_model.h"
 #include "lib/db_key.h"
@@ -790,7 +792,8 @@ void test_service_names::uncheckableNames()
 	QCOMPARE(code(cn("allow", "(a+)+[bc]|.*"), withCn(slow)),
 		QString("policy_name_not_allowed"));
 
-	/* a DN value that does not decode: BMPString of three octets */
+	/* a DN value that does not decode (BMPString of three octets) gets
+	 * into no certificate */
 	X509 *bmp = X509_new();
 	X509_NAME *n = X509_NAME_new();
 	X509_NAME_ENTRY *odd = X509_NAME_ENTRY_new();
@@ -799,9 +802,10 @@ void test_service_names::uncheckableNames()
 			(const unsigned char *)"\0a\0", 3);
 	X509_NAME_add_entry(n, odd, -1, 0);
 	X509_NAME_ENTRY_free(odd);
-	X509_set_subject_name(bmp, n);
+	QCOMPARE(X509_set_subject_name(bmp, n), 0);
+	ERR_clear_error();
 	X509_NAME_free(n);
-	QCOMPARE(code(cn("deny", "evil"), bmp), QString("policy_name_not_allowed"));
+	X509_free(bmp);
 
 	/* a subjectAltName that does not decode */
 	X509 *x = withCn("plc1");
