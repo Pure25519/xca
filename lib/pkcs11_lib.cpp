@@ -289,7 +289,7 @@ bool pkcs11_lib_list::ask(const QString &name)
 		"loaded. If you trust it, accept it once on this computer: "
 		"in the options of XCA, or with the command "
 		"'bxc-pki token-library-accept' and its path")
-		.arg(AcceptedLibraries::printable(path)));
+		.arg(AcceptedLibraries::shortened(path)));
 	return false;
 }
 

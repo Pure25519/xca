@@ -25,7 +25,9 @@ if you accepted it on this computer, because its code runs with your rights:
   paths below its own directory without that directory.
 
 So whoever uses a token accepts its library once per computer, and once more when
-the path leads to another file, e.g. because a link points to a new version. The
+the path leads to another file, e.g. because a link points to a new version. On
+Windows this does not work for directory junctions and for links on a network share:
+XCA accepts the path as it is written and does not notice that it leads elsewhere. The
 accepted paths are in the file ``pkcs11-libraries.json`` in your data directory
 (Linux: ``~/.local/share/de.hohnstaedt.xca/``). Remove a path there to withdraw it.
 

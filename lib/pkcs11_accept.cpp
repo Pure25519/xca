@@ -49,7 +49,7 @@ QString AcceptedLibraries::canonical(const QString &name)
 	    path.contains(QChar(0)))
 		throw serviceError("token_library_refused", QObject::tr(
 			"The PKCS#11 library '%1' is not loaded: only absolute "
-			"paths are accepted").arg(printable(name)));
+			"paths are accepted").arg(shortened(name)));
 #if defined(Q_OS_WIN32)
 	/* a network share is not contacted before the user accepted it */
 	if (path.startsWith("//"))
@@ -59,13 +59,13 @@ QString AcceptedLibraries::canonical(const QString &name)
 	if (path.isEmpty() || !QFileInfo(path).isFile())
 		throw serviceError("token_library_missing", QObject::tr(
 			"The PKCS#11 library '%1' does not exist")
-			.arg(printable(name)));
+			.arg(shortened(name)));
 #if !defined(Q_OS_WIN32)
 	/* dlopen() replaces $ORIGIN, $LIB and $PLATFORM in a path */
 	if (path.contains('$'))
 		throw serviceError("token_library_refused", QObject::tr(
 			"The PKCS#11 library '%1' is not loaded: its path "
-			"contains a '$'").arg(printable(path)));
+			"contains a '$'").arg(shortened(path)));
 #endif
 	return path;
 }
@@ -126,17 +126,13 @@ void AcceptedLibraries::add(const QString &path)
 			"remove it").arg(file));
 	libs << path;
 	QDir().mkpath(QFileInfo(file).path());
-#if defined(Q_OS_WIN32)
-	/* no secret; the portable application is often on a volume without
-	 * access rights, where a secret file is refused */
-	bool ownerOnly = false;
-#else
-	bool ownerOnly = true;
-#endif
+	/* no secret: a secret file is refused on a volume without access
+	 * rights or with fixed ones (portable application, CIFS). read()
+	 * checks that nobody else can write it. */
 	StagedFile::writeFile(file, QJsonDocument(QJsonObject {
 			{ "version", 1 },
 			{ "libraries", QJsonArray::fromStringList(libs) },
-		}).toJson(), ownerOnly, true);
+		}).toJson(), false, true);
 }
 
 QString AcceptedLibraries::printable(const QString &path)
@@ -151,4 +147,13 @@ QString AcceptedLibraries::printable(const QString &path)
 						QChar('0'));
 	}
 	return s;
+}
+
+QString AcceptedLibraries::shortened(const QString &path)
+{
+	const int half = 100;
+	QString s = printable(path);
+
+	return s.size() <= 2 * half ? s :
+		s.left(half) + QChar(0x2026) + s.right(half);
 }

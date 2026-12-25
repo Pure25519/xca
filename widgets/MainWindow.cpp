@@ -614,14 +614,43 @@ enum open_result MainWindow::init_database(const QString &name,
 	return pw_ok;
 }
 
-/* The first line in the status bar, all of it as tooltip. No dialog: the
- * work goes on (BTD-148). */
+/* The start of the first notice and the number of further ones in the
+ * status bar, the notices as tooltip. The label is the minimum width of
+ * the window, so its text is limited. No dialog: the work goes on
+ * (BTD-148). */
 void MainWindow::showAuditNotice(const QString &msg)
 {
-	auditNotice->setText(msg.section('\n', 0, 0));
-	auditNotice->setToolTip("<p>" + msg.toHtmlEscaped()
-			.replace("\n", "<br>") + "</p>");
+	const int maxTips = 10, maxChars = 1000;
+
+	if (!auditNotices.contains(msg))
+		auditNotices << msg;
+
+	QFontMetrics fm = auditNotice->fontMetrics();
+	QString text = fm.elidedText(auditNotices[0].section('\n', 0, 0),
+			Qt::ElideRight, 60 * fm.averageCharWidth());
+	if (auditNotices.size() > 1)
+		text += QString(" (+%1)").arg(auditNotices.size() - 1);
+
+	QString tip;
+	for (const QString &n : auditNotices.mid(0, maxTips)) {
+		QString t = n.size() > maxChars ?
+			n.left(maxChars) + QChar(0x2026) : n;
+		tip += "<p>" + t.toHtmlEscaped().replace("\n", "<br>") + "</p>";
+	}
+	if (auditNotices.size() > maxTips)
+		tip += QString("<p>(+%1)</p>").arg(auditNotices.size() - maxTips);
+
+	auditNotice->setText(text);
+	auditNotice->setToolTip(tip);
 	auditNotice->show();
+}
+
+void MainWindow::clearAuditNotices()
+{
+	auditNotices.clear();
+	auditNotice->clear();
+	auditNotice->setToolTip(QString());
+	auditNotice->hide();
 }
 
 void MainWindow::showDatabaseName()
@@ -747,8 +776,11 @@ void MainWindow::set_geometry(QString geo)
 
 void MainWindow::close_database()
 {
-	if (!Database.isOpen())
+	if (!Database.isOpen()) {
+		/* of a database that could not be opened */
+		clearAuditNotices();
 		return;
+	}
 
 	Settings["mw_geometry"] = QString("%1,%2,%3")
 			.arg(size().width())
@@ -762,9 +794,7 @@ void MainWindow::close_database()
 
 	setItemEnabled(false);
 	dbindex->clear();
-	auditNotice->clear();
-	auditNotice->setToolTip(QString());
-	auditNotice->hide();
+	clearAuditNotices();
 	update_history_menu();
 	enableTokenMenu(pkcs11::libraries.loaded());
 }

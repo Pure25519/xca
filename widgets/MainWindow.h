@@ -94,14 +94,17 @@ class MainWindow: public QMainWindow, public Ui::MainWindow
 		static bool legacy_loaded;
 		int exitApp;
 		QLabel *dbindex;
-		/* A skipped automatic audit checkpoint (BTD-148) */
+		/* A skipped automatic audit checkpoint (BTD-148) or PKCS#11
+		 * library (BTD-370): the notices of the open database */
 		QLabel *auditNotice;
+		QStringList auditNotices{};
 		Help *helpdlg;
 		MainWindow();
 		virtual ~MainWindow();
 		void loadSettings();
 		void saveSettings();
 		void showAuditNotice(const QString &msg);
+		void clearAuditNotices();
 		void load_engine();
 		static OidResolver *getResolver()
 		{

@@ -8,7 +8,8 @@
  *   { "version": 1, "libraries": [ "/usr/lib/.../opensc-pkcs11.so" ] }
  *
  * The paths are canonical (no symbolic link, no ".."), and exactly the
- * path that was compared is loaded. pkcs11_lib checks it itself, so no
+ * path that was compared is loaded. Not resolved on Windows: junctions,
+ * and any link on a network share. pkcs11_lib checks it itself, so no
  * caller can go around the list.
  */
 
@@ -41,6 +42,9 @@ class AcceptedLibraries
 	/* A path for a message: characters that print nothing or change the
 	 * direction of the text are shown as \uXXXX */
 	static QString printable(const QString &path);
+	/* The same for a notice or an error: the middle of a long name is
+	 * left out, the database chooses its length */
+	static QString shortened(const QString &path);
 };
 
 #endif
