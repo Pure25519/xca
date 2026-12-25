@@ -17,6 +17,7 @@
 #include "db_x509.h"
 #include "exception.h"
 #include "issuance.h"
+#include "issuer_state.h"
 #include "pki_x509.h"
 #include "policy.h"
 #include "profile.h"
@@ -315,6 +316,19 @@ static void signatureFits(const QJsonObject &profile, pki_x509 *ca)
 			.arg(profile["id"].toString(), type, ca->getIntName()));
 }
 
+/* The owners whose assignments count for ca: every generation of the
+ * issuer, i.e. every CA item with its name and key (BTD-344), its own
+ * item first */
+static QStringList caOwners(const pki_x509 *ca)
+{
+	QString own = ca->getSqlItemId().toString();
+	QStringList owners { own };
+	for (const QVariant &id : IssuerState::ids(ca))
+		if (id.toString() != own)
+			owners << id.toString();
+	return owners;
+}
+
 static bool isAssigned(const QString &ownerType, const QString &owner,
 		const QString &kind, const QString &name)
 {
@@ -330,10 +344,13 @@ static bool isAssigned(const QString &ownerType, const QString &owner,
 	return q.next() && q.value(0).toInt() > 0;
 }
 
+/* owners: what counts as one owner; a new assignment goes to the first,
+ * one taken back goes from all of them */
 static void setAssigned(const ServiceContext &ctx, const QString &ownerType,
-		const QString &owner, const QString &kind, const QString &name,
-		bool on, std::function<void()> check)
+		const QStringList &owners, const QString &kind,
+		const QString &name, bool on, std::function<void()> check)
 {
+	const QString owner = owners.first();
 	QString action = kind + (on ? ".assign" : ".unassign");
 	AuditParams params;
 	params.set("name", name);
@@ -350,7 +367,10 @@ static void setAssigned(const ServiceContext &ctx, const QString &ownerType,
 				tr("The %1 '%2' is retired").arg(kind, name));
 		if (on && check)
 			check();
-		if (on == isAssigned(ownerType, owner, kind, name))
+		bool assigned = false;
+		for (const QString &o : owners)
+			assigned |= isAssigned(ownerType, o, kind, name);
+		if (on == assigned)
 			throw serviceError(on ? "already_assigned" : "not_assigned",
 				tr("The %1 '%2' is %3 assigned").arg(kind, name,
 					on ? tr("already") : tr("not")));
@@ -361,12 +381,14 @@ static void setAssigned(const ServiceContext &ctx, const QString &ownerType,
 		else
 			SQL_PREPARE(q, "DELETE FROM assignments WHERE owner_type=? "
 				"AND owner=? AND kind=? AND name=?");
-		q.bindValue(0, ownerType);
-		q.bindValue(1, owner);
-		q.bindValue(2, kind);
-		q.bindValue(3, name);
-		q.exec();
-		throwOnError(q);
+		for (const QString &o : on ? QStringList(owner) : owners) {
+			q.bindValue(0, ownerType);
+			q.bindValue(1, o);
+			q.bindValue(2, kind);
+			q.bindValue(3, name);
+			q.exec();
+			throwOnError(q);
+		}
 		AuditLog::append(ctx, action, kind, name, params);
 	});
 }
@@ -375,7 +397,7 @@ void ProfileStore::assign(const ServiceContext &ctx, pki_x509 *ca,
 		const QString &kind, const QString &name)
 {
 	table(kind);
-	setAssigned(ctx, "ca", ca->getSqlItemId().toString(), kind, name, true,
+	setAssigned(ctx, "ca", caOwners(ca), kind, name, true,
 		[&]() {
 			if (kind == "profile")
 				signatureFits(show(kind, name).document, ca);
@@ -386,14 +408,13 @@ void ProfileStore::unassign(const ServiceContext &ctx, pki_x509 *ca,
 		const QString &kind, const QString &name)
 {
 	table(kind);
-	setAssigned(ctx, "ca", ca->getSqlItemId().toString(), kind, name,
-			false, nullptr);
+	setAssigned(ctx, "ca", caOwners(ca), kind, name, false, nullptr);
 }
 
 void ProfileStore::assignToProfile(const ServiceContext &ctx,
 		const QString &profile, const QString &policy)
 {
-	setAssigned(ctx, "profile", profile, "policy", policy, true, [&]() {
+	setAssigned(ctx, "profile", { profile }, "policy", policy, true, [&]() {
 		show("profile", profile);
 	});
 }
@@ -417,7 +438,39 @@ static QStringList assignedTo(const QString &ownerType, const QString &owner,
 
 QStringList ProfileStore::assigned(const pki_x509 *ca, const QString &kind)
 {
-	return assignedTo("ca", ca->getSqlItemId().toString(), kind);
+	QStringList names;
+	for (const QString &owner : caOwners(ca))
+		names += assignedTo("ca", owner, kind);
+	names.removeDuplicates();
+	names.sort();
+	return names;
+}
+
+void ProfileStore::inherit(const ServiceContext &ctx, const pki_x509 *from,
+		pki_x509 *to)
+{
+	for (const QString &kind : { QString("profile"), QString("policy") }) {
+		QStringList has = assigned(to, kind);
+		for (const QString &name : assigned(from, kind)) {
+			if (has.contains(name))
+				continue;
+			/* copied as they are: no check of retired documents
+			 * or of the key, which would drop a restriction */
+			XSqlQuery q;
+			SQL_PREPARE(q, "INSERT INTO assignments (owner_type, "
+				"owner, kind, name) VALUES ('ca', ?, ?, ?)");
+			q.bindValue(0, to->getSqlItemId().toString());
+			q.bindValue(1, kind);
+			q.bindValue(2, name);
+			q.exec();
+			throwOnError(q);
+			AuditParams params;
+			params.set("name", name);
+			params.set("ca_id", to->getSqlItemId().toLongLong());
+			AuditLog::append(ctx, kind + ".assign", kind, name,
+					params);
+		}
+	}
 }
 
 QList<Policy> ProfileStore::policiesFor(const pki_x509 *ca,

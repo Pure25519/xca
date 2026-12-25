@@ -428,6 +428,18 @@ IssuanceSpec RenewalSpec::issuanceSpec() const
 			QCoreApplication::translate("RenewalSpec",
 			"The issuer of '%1' is not in the database")
 			.arg(predecessor->getIntName()));
+	/* the issuer of the database is a match of names and key
+	 * identifiers: a signature that cannot be checked (-1: not DER,
+	 * unknown or disabled algorithm) keeps its certificate there, but
+	 * only a positively verified one is renewed (BTD-344) */
+	EVP_PKEY *pub = X509_get0_pubkey(signer->getCert());
+	bool verified = pub && X509_verify(predecessor->getCert(), pub) == 1;
+	ign_openssl_error();
+	if (!verified)
+		throw serviceError("signature_not_verified",
+			QCoreApplication::translate("RenewalSpec",
+			"The signature of '%1' does not verify with the key of its issuer '%2'; such a certificate is never renewed")
+			.arg(predecessor->getIntName(), signer->getIntName()));
 	x509rev rev = predecessor->getRevocation();
 	if (predecessor->isRevoked() && !rekey() &&
 	    rev.getReasonBit() == CRL_REASON_KEY_COMPROMISE)

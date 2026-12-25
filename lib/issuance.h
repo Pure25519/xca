@@ -308,8 +308,10 @@ class RenewalSpec
 	bool rekey() const;
 	/* The issuance of the renewal. Throws serviceError
 	 * missing_certificate, unknown_issuer (the issuer is not in the
-	 * database) and key_compromised (the predecessor is revoked with
-	 * reason keyCompromise and its key would be used again). */
+	 * database), signature_not_verified (the signature of the
+	 * predecessor does not verify with the key of its issuer) and
+	 * key_compromised (the predecessor is revoked with reason
+	 * keyCompromise and its key would be used again). */
 	IssuanceSpec issuanceSpec() const;
 };
 

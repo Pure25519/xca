@@ -39,6 +39,21 @@ CertExtend::CertExtend(QWidget *parent, pki_x509 *s)
 	notAfter->setEndDate(true);
 }
 
+void CertExtend::setSignKey(pki_key *key)
+{
+	hashAlgo->setupHashes(key->possibleHashNids());
+	hashAlgo->setDefaultHash();
+}
+
+digest CertExtend::hashFor(const pki_key *key) const
+{
+	if (key && key->digestLess())
+		return digest(QString());
+	digest d = hashAlgo->current();
+	/* empty after a key without a digest */
+	return d.MD() ? d : digest::getDefault();
+}
+
 void CertExtend::on_applyTime_clicked()
 {
 	notAfter->setDiff(notBefore, validNumber->text().toInt(),
@@ -152,6 +167,7 @@ void CertTreeView::renewal(QModelIndexList indexes)
 		bool renew_myself = signer == oldcert;
 		dlg = new CertExtend(NULL, renew_myself ? NULL : signer);
 		dlg->revoke->setEnabled(!renew_myself);
+		dlg->setSignKey(signkey);
 		if (!dlg->exec()) {
 			delete dlg;
 			return;
@@ -175,7 +191,8 @@ void CertTreeView::renewal(QModelIndexList indexes)
 				spec.notAfter.setUndefined();
 			else
 				spec.notAfter = dlg->notAfter->getDate();
-			spec.hashAlgo = oldcert->getDigest();
+			pki_x509 *s = oldcert->getSigner();
+			spec.hashAlgo = dlg->hashFor(s ? s->getRefKey() : nullptr);
 			spec.keepSerial = dlg->keepSerial->isChecked();
 			specs << spec;
 		}

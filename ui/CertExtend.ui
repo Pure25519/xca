@@ -194,6 +194,19 @@
       <item row="0" column="0" colspan="2">
        <widget class="QLineEdit" name="validNumber"/>
       </item>
+      <item row="2" column="0">
+       <widget class="QLabel" name="hashLabel">
+        <property name="text">
+         <string>Signature algorithm</string>
+        </property>
+        <property name="buddy">
+         <cstring>hashAlgo</cstring>
+        </property>
+       </widget>
+      </item>
+      <item row="2" column="1" colspan="3">
+       <widget class="hashBox" name="hashAlgo"/>
+      </item>
      </layout>
     </widget>
    </item>
@@ -264,6 +277,11 @@
  </widget>
  <layoutdefault spacing="6" margin="9"/>
  <customwidgets>
+  <customwidget>
+   <class>hashBox</class>
+   <extends>QComboBox</extends>
+   <header>widgets/hashBox.h</header>
+  </customwidget>
   <customwidget>
    <class>Validity</class>
    <extends>QDateTimeEdit</extends>

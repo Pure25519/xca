@@ -522,9 +522,65 @@ static void recordRenewal(const IssuanceSpec &spec, pki_x509 *cert)
 			"not be stored"));
 }
 
+/* The authorityCertIssuer and serial of an AKI the predecessor had in that
+ * form, set to those of signcert (cert itself when self-signed, its
+ * serial drawn). A new key identifier was made before */
+static void renameAuthority(pki_x509 *predecessor, pki_x509 *cert,
+				pki_x509 *signcert)
+{
+	AUTHORITY_KEYID *old = (AUTHORITY_KEYID *)X509_get_ext_d2i(
+		predecessor->getCert(), NID_authority_key_identifier,
+		nullptr, nullptr);
+	bool named = old && (old->issuer || old->serial);
+	AUTHORITY_KEYID_free(old);
+	if (!named) {
+		ign_openssl_error();
+		return;
+	}
+	int crit = 0;
+	X509 *x = cert->getCert();
+	AUTHORITY_KEYID *aki = (AUTHORITY_KEYID *)X509_get_ext_d2i(x,
+		NID_authority_key_identifier, &crit, nullptr);
+	GENERAL_NAMES *names = sk_GENERAL_NAME_new_null();
+	GENERAL_NAME *name = GENERAL_NAME_new();
+	X509_NAME *dn = X509_NAME_dup(
+			X509_get_issuer_name(signcert->getCert()));
+	ASN1_INTEGER *serial = ASN1_INTEGER_dup(
+			X509_get0_serialNumber(signcert->getCert()));
+	bool ok = aki && names && name && dn && serial;
+	if (ok) {
+		GENERAL_NAME_set0_value(name, GEN_DIRNAME, dn);
+		dn = nullptr;
+		ok = sk_GENERAL_NAME_push(names, name) > 0;
+	}
+	if (ok) {
+		name = nullptr;
+		GENERAL_NAMES_free(aki->issuer);
+		ASN1_INTEGER_free(aki->serial);
+		aki->issuer = names;
+		aki->serial = serial;
+		names = nullptr;
+		serial = nullptr;
+		ok = X509_add1_ext_i2d(x, NID_authority_key_identifier, aki,
+				crit, X509V3_ADD_REPLACE) == 1;
+	}
+	GENERAL_NAMES_free(names);
+	GENERAL_NAME_free(name);
+	X509_NAME_free(dn);
+	ASN1_INTEGER_free(serial);
+	AUTHORITY_KEYID_free(aki);
+	if (!ok)
+		throw serviceError("invalid_extension", QString("%1\n%2")
+			.arg(QCoreApplication::translate("db_x509",
+			"The extension %1 cannot be made for the new certificate.")
+			.arg(OBJ_nid2sn(NID_authority_key_identifier)),
+			take_openssl_errors()));
+}
+
 /* The extensions of the predecessor in their order (BTD-56). A new key
  * gets its own subject key identifier and, when it signs itself, its
- * own authority key identifier; everything else is copied as it is. */
+ * own authority key identifier; everything else is copied as it is (the
+ * issuer form of an AKI follows in renameAuthority()). */
 static void predecessorExtensions(const IssuanceSpec &spec, pki_x509 *cert,
 				X509V3_CTX *ctx)
 {
@@ -1122,6 +1178,12 @@ pki_x509 *db_x509::issue(const IssuanceSpec &spec, AuditParams &params,
 		}
 	}
 
+	/* a renewal keeps an authority key identifier in the issuer form:
+	 * it names the certificate that signs now, for a self-signed one
+	 * the new certificate itself (BTD-344) */
+	if (spec.predecessor)
+		renameAuthority(spec.predecessor, cert, signcert);
+
 	// and finally sign the request
 	cert->sign(signkey, spec.hashAlgo);
 	/* the issuer is the CA that signed, not the latest one with its DN */
@@ -1159,6 +1221,12 @@ pki_x509 *db_x509::issue(const IssuanceSpec &spec, AuditParams &params,
 		recordProfile(named, stored);
 	if (spec.predecessor)
 		recordRenewal(spec, stored);
+	/* a CA with a new key is a new issuer: its rules go with it; the
+	 * same key shares them anyway (BTD-344) */
+	if (spec.predecessor && stored->isCA() &&
+	    EVP_PKEY_eq(X509_get0_pubkey(spec.predecessor->getCert()),
+			X509_get0_pubkey(stored->getCert())) != 1)
+		ProfileStore::inherit(ctx, spec.predecessor, stored);
 	AuditLog::append(ctx, action, "certificate",
 			stored->getSqlItemId().toString(), params);
 	TransCommitThrow();

@@ -19,6 +19,7 @@
 
 #include "exception.h"
 #include "issuance.h"
+#include "issuer_state.h"
 #include "pki_base.h"
 #include "pki_x509.h"
 #include "sql.h"
@@ -600,8 +601,14 @@ void Policy::check(const IssuanceSpec &spec, const pki_x509 *cert,
 		revoked << q.value(0).toString() + ":" + q.value(1).toString();
 	qlonglong predecessor = spec.predecessor ?
 			spec.predecessor->getSqlItemId().toLongLong() : 0;
-	qlonglong signer = spec.signer ?
-			spec.signer->getSqlItemId().toLongLong() : 0;
+	/* the issuer is every CA item with the name and key of the signer:
+	 * a renewal of the CA does not empty the scope (BTD-344) */
+	QSet<qlonglong> signers;
+	if (spec.signer) {
+		signers << spec.signer->getSqlItemId().toLongLong();
+		for (const QVariant &id : IssuerState::ids(spec.signer))
+			signers << id.toLongLong();
+	}
 	SQL_PREPARE(q, "SELECT c.item, c.issuer, c.serial, c.cert, i.name "
 			"FROM certs c JOIN items i ON i.id = c.item "
 			"WHERE i.del = 0");
@@ -612,7 +619,8 @@ void Policy::check(const IssuanceSpec &spec, const pki_x509 *cert,
 		if (predecessor && q.value(0).toLongLong() == predecessor)
 			continue;
 		/* the scope of a CA's certificate: its issuer column */
-		if (byIssuer && signer && q.value(1).toLongLong() != signer)
+		if (byIssuer && spec.signer &&
+		    !signers.contains(q.value(1).toLongLong()))
 			continue;
 		QByteArray der = QByteArray::fromBase64(q.value(3).toByteArray());
 		const unsigned char *p =
@@ -626,7 +634,7 @@ void Policy::check(const IssuanceSpec &spec, const pki_x509 *cert,
 		 * of the same key (a root issued again), not every certificate
 		 * whose signer is unknown (BTD-201) */
 		bool counted = statuses.contains(st) && (!byIssuer ||
-			signer || (selfSigned(o) && EVP_PKEY_eq(
+			spec.signer || (selfSigned(o) && EVP_PKEY_eq(
 				X509_get0_pubkey(o), X509_get0_pubkey(x)) == 1));
 		QString field = counted ? sameField(fields, o, x) : QString();
 		X509_free(o);
