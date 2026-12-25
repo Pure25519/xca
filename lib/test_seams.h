@@ -46,11 +46,11 @@ namespace TestSeams
 	 * right after the copy of the old file, inside the transaction */
 	extern std::function<void()> duringMigration;
 	/* AuditLog::verify() (BTD-346): called after the end of the log
-	 * is read, before the audit keys and the revocations, inside the
+	 * is reached, before the audit keys and the revocations, inside the
 	 * read transaction */
 	extern std::function<void()> duringAuditVerify;
-	/* AuditLog::verify() (BTD-346): called after that transaction,
-	 * before the entries are read and computed */
+	/* AuditLog::verify() (BTD-346): called before that transaction,
+	 * after the entries were read and computed */
 	extern std::function<void()> duringAuditCompute;
 	/* AuditLog::verify() (BTD-156): called for every entry, before it
 	 * is computed */

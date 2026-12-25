@@ -922,7 +922,11 @@ static bool canonicalParams(const QString &stored, QVariantMap *params)
  * returns false. canonical: its params column is the canonical JSON of an
  * object. Reads a part at a time, so that a large log is not held in memory,
  * and calls each between the queries: another process can write while a long
- * verification computes. The log only grows at its end, so the parts fit. */
+ * verification computes. The log only grows at its end, so the parts fit.
+ * The end is where these reads end: a number from another query may come from
+ * an index of a changed file and be too small. Ends as well when seq does not
+ * grow, with rows of another type or a damaged index: each has seen those rows
+ * and finds the order broken. */
 static void eachEntry(qint64 fromSeq, qint64 limit,
 		const std::function<bool(const AuditEntry &, bool canonical)> &each)
 {
@@ -965,10 +969,12 @@ static void eachEntry(qint64 fromSeq, qint64 limit,
 			if (!each(e.first, e.second))
 				return;
 		}
-		if (entries.size() < part ||
-		    entries.last().first.seq == std::numeric_limits<qint64>::max())
+		if (entries.size() < part)
 			return;
-		fromSeq = entries.last().first.seq + 1;
+		qint64 last = entries.last().first.seq;
+		if (last < fromSeq || last == std::numeric_limits<qint64>::max())
+			return;
+		fromSeq = last + 1;
 		if (left > 0)
 			left -= part;
 	}
@@ -1524,50 +1530,6 @@ AuditVerifyResult AuditLog::verify(const AuditVerifyPins &pins)
 	qint64 expected = 1;
 	CheckpointCheck checkpoints(r);
 
-	/* The end of the log, its keys and the revocations of one moment: a
-	 * revocation between two reads was reported as unaudited (BTD-346).
-	 * The entries up to last never change, so they are read afterwards,
-	 * in parts and without the transaction, which would keep other
-	 * processes from committing (BTD-156). */
-	qint64 last = 0;
-	QStringList keys;
-	/* caId, serial, date, invaldate, crlNo, reasonBit */
-	QList<QList<QVariant> > revocations;
-	{
-		ReadTransaction;
-		TransThrow();
-		XSqlQuery q;
-		SQL_PREPARE(q, "SELECT MAX(seq) FROM audit_log");
-		q.exec();
-		throwOnError(q);
-		last = q.next() ? q.value(0).toLongLong() : 0;
-#ifdef BXC_PKI_TEST_SEAMS
-		if (TestSeams::duringAuditVerify)
-			TestSeams::duringAuditVerify();
-#endif
-		SQL_PREPARE(q, "SELECT key_id FROM audit_keys");
-		q.exec();
-		throwOnError(q);
-		while (q.next())
-			keys << q.value(0).toString();
-		throwOnError(q);
-		SQL_PREPARE(q, "SELECT caId, serial, date, invaldate, "
-			"crlNo, reasonBit FROM revocations");
-		q.exec();
-		throwOnError(q);
-		while (q.next())
-			revocations << QList<QVariant> { q.value(0),
-				q.value(1), q.value(2), q.value(3),
-				q.value(4), q.value(5) };
-		throwOnError(q);
-		q.finish();
-		TransCommitThrow();
-	}
-#ifdef BXC_PKI_TEST_SEAMS
-	if (TestSeams::duringAuditCompute)
-		TestSeams::duringAuditCompute();
-#endif
-
 	/* What the intact part of the chain says about revocations */
 	QMap<revKey, revocationState> state;
 	auto replay = [&state](const AuditEntry &e) {
@@ -1619,8 +1581,6 @@ AuditVerifyResult AuditLog::verify(const AuditVerifyPins &pins)
 		if (TestSeams::duringAuditEntry)
 			TestSeams::duringAuditEntry();
 #endif
-		if (e.seq > last)
-			return false;
 		r.entries++;
 		if (!r.reason.isEmpty())
 			return true;
@@ -1650,11 +1610,66 @@ AuditVerifyResult AuditLog::verify(const AuditVerifyPins &pins)
 		replay(e);
 		return true;
 	};
+	/* The entries never change, so they are read in parts and without a
+	 * transaction, which would keep other processes from committing
+	 * (BTD-156) */
 	eachEntry(1, 0, check);
-	/* the end was there a moment ago: its entries are gone since */
-	if (r.reason.isEmpty() && expected <= last) {
-		r.reason = "missing";
-		r.firstBrokenSeq = expected;
+#ifdef BXC_PKI_TEST_SEAMS
+	if (TestSeams::duringAuditCompute)
+		TestSeams::duringAuditCompute();
+#endif
+
+	/* What others wrote meanwhile, the keys and the revocations of one
+	 * moment: a revocation between two reads was reported as unaudited
+	 * (BTD-346). The reading goes on where it ended, there is no query
+	 * for the end of the log: an index of a changed file can answer it
+	 * with a small number, and the rest was never checked. */
+	QStringList keys;
+	/* caId, serial, date, invaldate, crlNo, reasonBit */
+	QList<QList<QVariant> > revocations;
+	{
+		ReadTransaction;
+		TransThrow();
+		if (r.reason.isEmpty()) {
+			/* begin with the last entry that was read: it must
+			 * still be there */
+			bool again = expected > 1;
+			eachEntry(again ? expected - 1 : 1, 0,
+				[&](const AuditEntry &e, bool canonical) {
+				if (!again)
+					return check(e, canonical);
+				if (e.seq != expected - 1 || e.hash != prev)
+					return false;
+				again = false;
+				return true;
+			});
+			if (again) {
+				r.reason = "missing";
+				r.firstBrokenSeq = expected - 1;
+			}
+		}
+#ifdef BXC_PKI_TEST_SEAMS
+		if (TestSeams::duringAuditVerify)
+			TestSeams::duringAuditVerify();
+#endif
+		XSqlQuery q;
+		SQL_PREPARE(q, "SELECT key_id FROM audit_keys");
+		q.exec();
+		throwOnError(q);
+		while (q.next())
+			keys << q.value(0).toString();
+		throwOnError(q);
+		SQL_PREPARE(q, "SELECT caId, serial, date, invaldate, "
+			"crlNo, reasonBit FROM revocations");
+		q.exec();
+		throwOnError(q);
+		while (q.next())
+			revocations << QList<QVariant> { q.value(0),
+				q.value(1), q.value(2), q.value(3),
+				q.value(4), q.value(5) };
+		throwOnError(q);
+		q.finish();
+		TransCommitThrow();
 	}
 	checkpoints.finish(keys);
 
