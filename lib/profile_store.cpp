@@ -347,10 +347,10 @@ static bool isAssigned(const QString &ownerType, const QString &owner,
 /* owners: what counts as one owner; a new assignment goes to the first,
  * one taken back goes from all of them */
 static void setAssigned(const ServiceContext &ctx, const QString &ownerType,
-		const QStringList &owners, const QString &kind,
-		const QString &name, bool on, std::function<void()> check)
+		const QString &owner, const QString &kind,
+		const QString &name, bool on, std::function<void()> check,
+		const pki_x509 *ca = nullptr)
 {
-	const QString owner = owners.first();
 	QString action = kind + (on ? ".assign" : ".unassign");
 	AuditParams params;
 	params.set("name", name);
@@ -367,6 +367,10 @@ static void setAssigned(const ServiceContext &ctx, const QString &ownerType,
 				tr("The %1 '%2' is retired").arg(kind, name));
 		if (on && check)
 			check();
+		/* read in the transaction: another process may have added
+		 * a generation */
+		const QStringList owners = ca ? caOwners(ca) :
+						QStringList { owner };
 		bool assigned = false;
 		for (const QString &o : owners)
 			assigned |= isAssigned(ownerType, o, kind, name);
@@ -397,24 +401,25 @@ void ProfileStore::assign(const ServiceContext &ctx, pki_x509 *ca,
 		const QString &kind, const QString &name)
 {
 	table(kind);
-	setAssigned(ctx, "ca", caOwners(ca), kind, name, true,
+	setAssigned(ctx, "ca", ca->getSqlItemId().toString(), kind, name, true,
 		[&]() {
 			if (kind == "profile")
 				signatureFits(show(kind, name).document, ca);
-		});
+		}, ca);
 }
 
 void ProfileStore::unassign(const ServiceContext &ctx, pki_x509 *ca,
 		const QString &kind, const QString &name)
 {
 	table(kind);
-	setAssigned(ctx, "ca", caOwners(ca), kind, name, false, nullptr);
+	setAssigned(ctx, "ca", ca->getSqlItemId().toString(), kind, name,
+			false, nullptr, ca);
 }
 
 void ProfileStore::assignToProfile(const ServiceContext &ctx,
 		const QString &profile, const QString &policy)
 {
-	setAssigned(ctx, "profile", { profile }, "policy", policy, true, [&]() {
+	setAssigned(ctx, "profile", profile, "policy", policy, true, [&]() {
 		show("profile", profile);
 	});
 }

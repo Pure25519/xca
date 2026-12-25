@@ -43,6 +43,10 @@ void CertExtend::setSignKey(pki_key *key)
 {
 	hashAlgo->setupHashes(key->possibleHashNids());
 	hashAlgo->setDefaultHash();
+	/* a configured default the key does not offer leaves the first
+	 * entry of the box: never preselect SHA-1 or MD5 */
+	if (hashAlgo->current().isInsecure())
+		hashAlgo->setCurrent(digest::getBuiltinDefault());
 }
 
 digest CertExtend::hashFor(const pki_key *key) const

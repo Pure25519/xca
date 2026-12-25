@@ -440,7 +440,11 @@ export password, PKCS#12 included; `--interactive` asks for a new password twice
   and key has all of them, so a renewed or imported generation keeps them; where generations
   differ, all assignments count (every policy applies). Unassigning removes them from all. A
   re-key of a CA copies them to the new CA (`profile.assign`, `policy.assign`). The uniqueness
-  rule of scope `issuer` counts the certificates of all generations, too.
+  rule of scope `issuer` counts the certificates of all generations, too. A new key is a new
+  issuer: the rule does not count what the old key signed. A profile assigned to any generation
+  is allowed on all of them; `unassign` takes it from all. A re-key copies a profile even when
+  it has no signature for the new key type: issuance under it is then refused until the profile
+  or the assignment is changed.
 - An authority key identifier with issuer and serial names the certificate that signs now, for a
   self-signed certificate the new one. The digest is the default of the signing key or `--hash`
   (dialog: the digest box); the digest of the old certificate is not taken over.

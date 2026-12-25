@@ -76,6 +76,7 @@ class test_service_ca_renewal : public ServiceTestCase
 	void renewedCaKeepsPolicies();
 	void rekeyedCaKeepsAssignments();
 	void importedGenerationKeepsAssignments();
+	void deletionSeesGenerationsOfOthers();
 	void uniquenessCountsAllGenerations();
 	void rootAkiOfIssuerSerialForm();
 	void rekeyedRootAkiOfIssuerSerialForm();
@@ -413,6 +414,23 @@ void test_service_ca_renewal::importedGenerationKeepsAssignments()
 	/* and it can still be taken back */
 	ProfileStore::unassign(ctx, next, "policy", "labonly");
 	QCOMPARE(renewCode(old), QString("<renewed>"));
+}
+
+/* a generation another process stored is not in memory yet: deleting
+ * the old one must not take the rules with it */
+void test_service_ca_renewal::deletionSeesGenerationsOfOthers()
+{
+	pki_x509 *ca = issue(caSpec("Shared Root"));
+	QVERIFY(ca);
+	policy(ca, labOnly);
+	pki_x509 *nu = nullptr;
+	QCOMPARE(renewCode(ca, &nu, nullptr, "P2Y"), QString("<renewed>"));
+	QVariant id = nu->getSqlItemId();
+	Store.remove(id);
+	certs()->deleteItems(ctx, { ca });
+	Store.add(id, nu);
+	QCOMPARE(ProfileStore::assigned(nu, "policy"),
+		QStringList{ "labonly" });
 }
 
 /* uniqueness of the scope issuer is one of the CA's rules, too */

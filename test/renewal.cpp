@@ -205,18 +205,23 @@ void test_main::renewalDigest_data()
 	QTest::addColumn<int>("oldDigest");
 	/* what the user picks in the dialog, empty: nothing */
 	QTest::addColumn<QString>("choice");
+	/* the default digest of the database */
+	QTest::addColumn<QString>("configured");
 	QTest::addColumn<int>("signature");
 	QTest::newRow("SHA-1 is not taken over")
-		<< "RSA:2048" << (int)NID_sha1 << ""
+		<< "RSA:2048" << (int)NID_sha1 << "" << "SHA256"
 		<< (int)NID_sha256WithRSAEncryption;
 	QTest::newRow("MD5 is not taken over")
-		<< "RSA:2048" << (int)NID_md5 << ""
+		<< "RSA:2048" << (int)NID_md5 << "" << "SHA256"
 		<< (int)NID_sha256WithRSAEncryption;
 	QTest::newRow("the default digest of an EC key")
-		<< "EC:secp384r1" << (int)NID_sha384 << ""
+		<< "EC:secp384r1" << (int)NID_sha384 << "" << "SHA256"
 		<< (int)NID_ecdsa_with_SHA256;
+	QTest::newRow("an insecure default is not preselected")
+		<< "RSA:2048" << (int)NID_sha256 << "" << "SHA1"
+		<< (int)NID_sha256WithRSAEncryption;
 	QTest::newRow("an explicit choice")
-		<< "EC:secp384r1" << (int)NID_sha256 << "SHA384"
+		<< "EC:secp384r1" << (int)NID_sha256 << "SHA384" << "SHA256"
 		<< (int)NID_ecdsa_with_SHA384;
 }
 
@@ -227,6 +232,7 @@ void test_main::renewalDigest()
 	QFETCH(QString, caKey);
 	QFETCH(int, oldDigest);
 	QFETCH(QString, choice);
+	QFETCH(QString, configured);
 	QFETCH(int, signature);
 	try {
 		openDB();
@@ -263,12 +269,14 @@ void test_main::renewalDigest()
 		QVERIFY(old);
 		QCOMPARE(old->getSigner(), ca);
 
+		digest::setDefault(configured);
 		whenShown<CertExtend>("CertExtend", [choice](CertExtend *dlg) {
 			if (!choice.isEmpty())
 				dlg->hashAlgo->setCurrent(digest(choice));
 			renewAsIs(dlg);
 		});
 		mainwin->certView->renewal({ certs->index(old) });
+		digest::setDefault("SHA256");
 
 		QList<pki_x509 *> l = getcerts("digest leaf");
 		QCOMPARE(l.size(), 2);

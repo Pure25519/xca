@@ -181,9 +181,11 @@ QSqlError pki_x509::deleteSqlData()
 	/* another generation of the issuer keeps the CRLs (BTD-342) and the
 	 * assignments (BTD-344) */
 	QVariant next;
-	foreach(pki_x509 *g, IssuerState::generations(this)) {
-		if (g != this) {
-			next = g->getSqlItemId();
+	/* ids(), not the objects in memory: another process may have
+	 * stored one that is not loaded here (BTD-344) */
+	foreach(const QVariant &id, IssuerState::ids(this)) {
+		if (id.toULongLong() != sqlItemId.toULongLong()) {
+			next = id;
 			break;
 		}
 	}
