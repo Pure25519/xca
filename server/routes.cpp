@@ -24,6 +24,7 @@
 #include "lib/json_report.h"
 
 #include "auth.h"
+#include "connections.h"
 #include "read.h"
 #include "config.h"
 #include "session.h"
@@ -230,14 +231,15 @@ DeniedEvent deniedEvent(const httplib::Request &req, const QString &code,
 
 /* auth.denied for the request, then the problem. The answer waits for the
  * entry, but not that of /v1/health, which has no share of the workers
- * (connections.h). */
+ * (connections.h), nor that of a client that has proved nothing: it would
+ * hold a worker and its connection. */
 void deny(Context &ctx, const httplib::Request &req, httplib::Response &res,
 		int status, const QString &code, const QString &detail,
 		const Identity &id, const Operation *op, const QString &reason,
 		const QVariantMap &extra = QVariantMap())
 {
 	ctx.audit.denied(deniedEvent(req, code, id, op, reason, extra),
-			req.path != "/v1/health");
+			req.path != "/v1/health" && id.kind != Identity::none);
 	problem(res, status, code, detail);
 }
 
@@ -796,6 +798,15 @@ void installRoutes(httplib::Server &srv, DbWorker &worker,
 				"The request header has %1 bytes, more than "
 				"the limit of %2").arg(size)
 				.arg(limits.headerMaxBytes));
+			return httplib::Server::HandlerResponse::Handled;
+		}
+		/* its client may have gone; before anything that needs the
+		 * database */
+		if (TlsServer::waitedTooLong()) {
+			res.set_header("Retry-After", "1");
+			problem(res, 503, "queue_full", QObject::tr(
+				"Too many requests of this client wait for the "
+				"database; try again later"));
 			return httplib::Server::HandlerResponse::Handled;
 		}
 		QString method = QString::fromStdString(req.method);

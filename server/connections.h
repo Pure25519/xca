@@ -64,6 +64,9 @@
  * server's own time. A job never gets more read time than read_timeout_s,
  * the credit only makes up for the waiting. With bodies that do not come,
  * J is read_timeout_s: read_timeout_s * (1 + 2 R) + 1 s in all.
+ * The wait of a request with its whole header for the share of its client is
+ * added in full and not part of this bound. A request that has waited longer
+ * than job_timeout_s for its share is answered 503 at its turn (routes.cpp).
  *
  * A stop closes every waiting connection at once and ends a read in
  * progress; a request that is being handled gets its response.
@@ -98,6 +101,9 @@ class TlsServer : public httplib::Server
 			const std::function<bool(SSL_CTX *)> &setup);
 	~TlsServer() override;
 	bool is_valid() const override;
+	/* In a handler: whether the request waited longer than
+	 * limits.job_timeout_s for its share of the workers */
+	static bool waitedTooLong();
 
   private:
 	class Connection;
@@ -111,6 +117,8 @@ class TlsServer : public httplib::Server
 	const size_t queue;
 	const size_t perPeer;
 	const size_t headerMax;
+	const long long jobTimeout;
+	static thread_local bool waited;
 	/* the task queue of the running listen, owned by the library */
 	Front *front{};
 };
