@@ -349,6 +349,7 @@ class TlsServer::Front final : public httplib::TaskQueue
 		: server(s),
 		  headerCap(std::max<size_t>(2 * s.headerMax, 65536)),
 		  readTimeout(s.read_timeout_sec_),
+		  jobTimeout(s.jobTimeout),
 		  maxRequests(s.threads > 2 ? s.threads - 1 : s.threads),
 		  maxPerClient(s.threads > 2 ? s.threads / 2 : s.threads),
 		  maxCredit(s.read_timeout_sec_ *
@@ -703,11 +704,14 @@ class TlsServer::Front final : public httplib::TaskQueue
 			}
 			/* the wait for a worker is the server's time, not the
 			 * peer's. Limited: a peer that sends a byte at a time
-			 * is queued for each one */
-			Clock::duration wait = std::min(c->credit,
-					Clock::now() - c->queued);
+			 * is queued for each one. Not limited once the header
+			 * is there: the peer waits for its share then */
+			Clock::duration wait = Clock::now() - c->queued;
+			if (!c->whole) {
+				wait = std::min(c->credit, wait);
+				c->credit -= wait;
+			}
 			c->deadline += wait;
-			c->credit -= wait;
 			run(std::move(c));
 		}
 	}
@@ -840,6 +844,7 @@ class TlsServer::Front final : public httplib::TaskQueue
 		if (counted) {
 			std::lock_guard<std::mutex> lock(mutex);
 			c->whole = true;
+			c->queued = Clock::now();
 			if (!stopping && !mayRun(*c)) {
 				queueLocked(std::move(c));
 				return;
@@ -853,6 +858,7 @@ class TlsServer::Front final : public httplib::TaskQueue
 	 * share, which ends here */
 	void answer(std::unique_ptr<Connection> c, bool counted)
 	{
+		waited = c->whole && Clock::now() - c->queued > jobTimeout;
 		Stream strm(*c, stopPipe[0], stopping, writeTimeout);
 		/* also after a long wait for this worker the bytes that are
 		 * there are read */
@@ -899,6 +905,7 @@ class TlsServer::Front final : public httplib::TaskQueue
 	/* more without the end of a header is not a request */
 	const size_t headerCap;
 	const std::chrono::seconds readTimeout;
+	const std::chrono::seconds jobTimeout;
 	/* the workers all requests, and those of one client, may hold. With
 	 * one or two workers there is no share */
 	const size_t maxRequests;
@@ -936,7 +943,8 @@ TlsServer::TlsServer(const Limits &limits,
 	: threads(size_t(limits.workerThreads)),
 	  queue(size_t(limits.acceptQueueMax)),
 	  perPeer(size_t(limits.connectionsPerPeerMax)),
-	  headerMax(size_t(limits.headerMaxBytes))
+	  headerMax(size_t(limits.headerMaxBytes)),
+	  jobTimeout(limits.jobTimeoutS)
 {
 	ctx = static_cast<SSL_CTX *>(httplib::tls::create_server_context());
 	if (ctx && !setup(ctx)) {
@@ -950,6 +958,13 @@ TlsServer::~TlsServer()
 {
 	if (ctx)
 		httplib::tls::free_context(ctx);
+}
+
+thread_local bool TlsServer::waited;
+
+bool TlsServer::waitedTooLong()
+{
+	return waited;
 }
 
 bool TlsServer::is_valid() const

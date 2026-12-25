@@ -161,6 +161,8 @@ BOTH_C=$(id_of both-c 3)
     die "the key of a-nokey is in the database"
 # as the GUI writes it for a public key taken from a certificate
 sql "UPDATE items SET comment = 'Extracted from Certificate both-c' WHERE id = $BOTH_KEY"
+# a renewal request that no CA has signed yet, with the key of certificates
+sql "UPDATE requests SET signed = 0 WHERE item = $BOTH_REQ"
 # documents bound to ca-c: a policy through a profile (by-assignment), a
 # profile and a policy by the certificate both-c; a_c differs from a-c only
 # in a wildcard character of LIKE
@@ -450,6 +452,14 @@ for c in "requests $BOTH_REQ" "keys $BOTH_KEY"; do
     # shellcheck disable=SC2086
     same "comment of $c, ca-a" "$(comment scoped $c | sed 's/: */:/')" '"comment":""'
 done
+# signed is the stored value for every role
+signed() {
+    get "$R/z-$1" "$1" "/v1/requests/$2"
+    grep -o '"signed": *[a-z]*' "$R/z-$1.body" | sed 's/.*: *//'
+}
+same "signed of a waiting request, ca-a" "$(signed scoped "$BOTH_REQ")" false
+same "signed of a waiting request, every CA" "$(signed admin "$BOTH_REQ")" false
+same "signed of a signed request, ca-a" "$(signed scoped "${A_REQS%% *}")" true
 # crl_expiration is the nextUpdate of a CRL
 crl_expiration() { grep -o '"crl_expiration": *[^,}]*' "$1" | sed 's/"crl_expiration": *//'; }
 get "$R/x-all" admin "/v1/certificates/$ID_C"
@@ -737,14 +747,19 @@ conf() {
                  $(xs_role auditor "\"client_certs\": [ $(cc auditor) ]") ]" > "$WORK/xca-server.json" ||
         die "no configuration"
 }
-conf 7 ca-admin
+conf 20 ca-admin
 start places
 # the lock is waited for at most 10 s
-hold 8
+hold 7
 # four threads: three for requests, two of them for one client
 jobs=""
 for i in $(seq 1 8); do
     get "$R/place$i" auditor /v1/status &
+    jobs="$jobs $!"
+done
+# a second client takes the last share of the requests, not the last thread
+for i in 9 10; do
+    get "$R/place$i" admin /v1/status &
     jobs="$jobs $!"
 done
 sleep 3
@@ -756,12 +771,7 @@ get "$R/place-admin" admin /v1/status
 expect "another client has a thread" "$R/place-admin" 200
 # shellcheck disable=SC2086
 wait $jobs "$hold"
-late=0
-for i in $(seq 1 8); do
-    code_is "$R/place$i" job_timeout && late=$((late + 1)) && continue
-    expect "read $i after the wait" "$R/place$i" 200
-done
-[ "$late" -le 2 ] || fail "$late of 8 requests of one client had a thread, expected 2"
+for i in $(seq 1 10); do expect "read $i after the wait" "$R/place$i" 200; done
 ok "F1 one client leaves threads to the others"
 
 # one verification of the whole log at a time
@@ -782,17 +792,37 @@ get "$R/verify-again" auditor /v1/audit/verify
 expect "a verification after the first one" "$R/verify-again" 200
 hangup 4
 hangup 5
+stop places
 # an export that has started when its caller gives up records that
+conf 4 ca-admin
+start giveup
 open 4 auditor
 given_up() { sql "SELECT COUNT(*) FROM audit_log WHERE action = 'audit.export' AND result = 'failure' AND error_code = 'job_timeout'"; }
-hold 8
+hold 7
 say 4 "/v1/audit?limit=2"
 wait "$hold"
 for _ in $(seq 1 60); do [ "$(given_up)" -ge 1 ] && break; sleep 0.5; done
 [ "$(given_up)" = 1 ] || fail "$(given_up) exports recorded as given up, expected 1"
 grep -q '"job_timeout"' "$R/open4" || fail "export with a held database: $(tail -c 300 "$R/open4")"
 hangup 4
-stop places
+# two have a thread, two get it after the job timeout, and the last two have
+# waited for longer than that
+hold 7
+jobs=""
+for i in $(seq 1 6); do
+    get "$R/wait$i" auditor /v1/status &
+    jobs="$jobs $!"
+done
+# shellcheck disable=SC2086
+wait $jobs "$hold"
+full=0
+for i in $(seq 1 6); do
+    code_is "$R/wait$i" queue_full || continue
+    full=$((full + 1))
+    [ "$(header "$R/wait$i" retry-after)" = 1 ] || fail "queue_full without Retry-After"
+done
+[ "$full" -ge 2 ] || fail "$full of 6 requests that waited too long got queue_full, expected 2 or more"
+stop giveup
 ok "F2 one verification at a time"
 
 # a read that waited behind a reload has the rights of the new configuration

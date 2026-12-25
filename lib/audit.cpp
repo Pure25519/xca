@@ -1480,7 +1480,8 @@ class CheckpointCheck
 		if (!reason.isEmpty())
 			r.failedCheckpointSeq = e.seq;
 	}
-	void finish()
+	/* keys: the content of audit_keys */
+	void finish(const QStringList &keys)
 	{
 		if (!reason.isEmpty()) {
 			r.firstBrokenSeq = anchored + 1;
@@ -1491,14 +1492,9 @@ class CheckpointCheck
 		if (!r.reason.isEmpty())
 			return;
 
-		XSqlQuery q;
 		bool unannounced = false;
-		SQL_PREPARE(q, "SELECT key_id FROM audit_keys");
-		q.exec();
-		throwOnError(q);
-		while (q.next())
-			unannounced |= !announced.contains(
-						q.value(0).toString());
+		for (const QString &key : keys)
+			unannounced |= !announced.contains(key);
 		if (unannounced || tailTooLong(unanchoredTail(entries,
 					anchored, baseline.seq), interval)) {
 			r.firstBrokenSeq = anchored + 1;
@@ -1573,7 +1569,9 @@ AuditVerifyResult AuditLog::verify(const AuditVerifyPins &pins)
 		}
 	};
 
-	eachEntry(1, 0, [&](const AuditEntry &e, bool canonical) {
+	qint64 last = 0;
+	auto check = [&](const AuditEntry &e, bool canonical) {
+		last = e.seq;
 		r.entries++;
 		if (!r.reason.isEmpty())
 			return true;
@@ -1602,18 +1600,45 @@ AuditVerifyResult AuditLog::verify(const AuditVerifyPins &pins)
 		checkpoints.add(e);
 		replay(e);
 		return true;
-	});
-	checkpoints.finish();
+	};
+	/* The keys and the revocations belong to the entries read before
+	 * them: if another process has written meanwhile, its entries are
+	 * checked too and both are read again */
+	QStringList keys;
+	QList<QList<QVariant> > revocations;
+	eachEntry(1, 0, check);
+	for (;;) {
+		XSqlQuery q;
+		keys.clear();
+		revocations.clear();
+		SQL_PREPARE(q, "SELECT key_id FROM audit_keys");
+		q.exec();
+		throwOnError(q);
+		while (q.next())
+			keys << q.value(0).toString();
+		SQL_PREPARE(q, "SELECT caId, serial, date, invaldate, crlNo, "
+				"reasonBit FROM revocations");
+		q.exec();
+		throwOnError(q);
+		while (q.next()) {
+			QList<QVariant> row;
+			for (int i = 0; i < 6; i++)
+				row << q.value(i);
+			revocations << row;
+		}
+		SQL_PREPARE(q, "SELECT MAX(seq) FROM audit_log");
+		q.exec();
+		throwOnError(q);
+		if (!q.next() || q.value(0).toLongLong() <= last)
+			break;
+		q.finish();
+		eachEntry(last + 1, 0, check);
+	}
+	checkpoints.finish(keys);
 
-	XSqlQuery q;
 	QSet<revKey> seen;
-	SQL_PREPARE(q, "SELECT caId, serial, date, invaldate, crlNo, reasonBit "
-			"FROM revocations");
-	q.exec();
-	throwOnError(q);
-	while (q.next()) {
-		revKey key(q.value(0).toLongLong(),
-			q.value(1).toString().toUpper());
+	for (const QList<QVariant> &row : revocations) {
+		revKey key(row[0].toLongLong(), row[1].toString().toUpper());
 		seen << key;
 		AuditStateMismatch m;
 		m.caId = key.first;
@@ -1639,12 +1664,12 @@ AuditVerifyResult AuditLog::verify(const AuditVerifyPins &pins)
 			continue;
 		}
 		QList<QPair<QString, QPair<QString, QString> > > fields {
-			{ "date", { s.date, revocationDate(q.value(2)) } },
-			{ "invaldate", { s.invaldate, revocationDate(q.value(3)) } },
+			{ "date", { s.date, revocationDate(row[2]) } },
+			{ "invaldate", { s.invaldate, revocationDate(row[3]) } },
 			{ "crlNo", { QString::number(s.crlNo),
-				QString::number(q.value(4).toLongLong()) } },
+				QString::number(row[4].toLongLong()) } },
 			{ "reasonBit", { QString::number(s.reasonBit),
-				QString::number(q.value(5).toLongLong()) } },
+				QString::number(row[5].toLongLong()) } },
 		};
 		for (const auto &f : fields) {
 			if (f.second.first == f.second.second)
