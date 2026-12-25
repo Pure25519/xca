@@ -502,8 +502,9 @@ class AuditLog
 	/* Signs the newest entry; the first call creates the audit key.
 	 * Throws serviceError: audit_key_unavailable (no database password),
 	 * audit_key_missing (a key was announced, but no usable current key
-	 * is left, or the log does not lead to it; no new key is created), audit_checkpoint_missing (too long
-	 * an unsigned tail, see adoptUnanchored()),
+	 * is left, or the log does not lead to it; no new key is created),
+	 * audit_checkpoint_missing (too long an unsigned tail, see
+	 * adoptUnanchored()),
 	 * audit_chain_broken (the entries
 	 * since the last checkpoint do not chain, nothing is signed),
 	 * empty_audit_log. */

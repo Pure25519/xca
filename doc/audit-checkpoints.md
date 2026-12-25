@@ -46,7 +46,8 @@ the caller's transaction. An entry outside any transaction, such as the failure 
 function appends after its rollback, is already committed: the checkpoint failure is only logged,
 the caller keeps its own error code, and the next entry tries again (BTD-143).
 
-Entries after a change that does not chain are never signed (`audit_chain_broken`). Once the chain
+Entries after a change that does not chain are never signed (`audit_chain_broken`), nor is anything
+after a last checkpoint that is not valid itself (BTD-351). Once the chain
 announced a key, a checkpoint without a usable current key (row deleted, retired without
 successor, private part gone) fails with `audit_key_missing` and creates no new key (BTD-110).
 
@@ -73,12 +74,12 @@ xca --no-gui --database pki.xdb --password file:db.pass --audit-adopt --audit-ve
 
 In a log that has its key, the process that wrote the entries itself, one after the other, is not
 bound by the limit: a bulk writer (`AuditBatch`, e.g. a CRL imported with many revocations), a
-checkpoint that failed with a database error, or entries written before the password was there. The process
-keeps the hashes of its own entries; since each covers everything before it, one that is still in its
-place proves that nothing before it changed. The checkpoint then carries their number as
-`own_entries`, and what was unsigned before them still has to be within the limit. A single entry of
-another process at the moment a checkpoint is due is covered by this too. More entries of a process
-without the password, e.g. a series of `xca --no-gui` calls, need `--audit-adopt`.
+checkpoint that failed with a database error, or entries written before the password was there. The
+process keeps the hashes of its own entries; since each covers everything before it, one that is
+still in its place proves that nothing before it changed. The checkpoint then carries their number
+as `own_entries`, and what was unsigned before them still has to be within the limit. A single entry
+of another process at the moment a checkpoint is due is covered by this too. More entries of a
+process without the password, e.g. a series of `xca --no-gui` calls, need `--audit-adopt`.
 
 An `audit.key_create` and the checkpoint after it are written together. One without the other proves
 a deletion, however short the log is. And only the key the chain leads to signs: if the current key
@@ -93,10 +94,10 @@ one `Notice:` line on stderr per command. The notice names the code and the next
 
 | Code | Next step named in the notice |
 |---|---|
-| `audit_key_unavailable` | open the database with its password |
+| `audit_key_unavailable` | open the database with its password; the next entry is signed then, or after more entries than the interval allows `--audit-adopt` |
 | `audit_password_rejected` | check the password source |
 | `audit_checkpoint_missing` | check the log with `--audit-verify`, then sign it with `--audit-adopt` |
-| `audit_key_missing` | run `--audit-verify`; restore the audit key from a backup of the database |
+| `audit_key_missing` | run `--audit-verify`; restore the audit key, or the entries that announced it, from a backup of the database |
 | `audit_signing_failed`, `audit_key_failed`, any other | run `--audit-verify`; the message carries the OpenSSL reason |
 
 The exit code of the command stays 0: its own operation succeeded and its entry is stored. Scripts
@@ -112,9 +113,10 @@ itself when the log has a key. The checkpoint covers both, so the mark cannot be
 
 After the insert, and before its transaction can end, the writer reads the entry back and compares
 every column. If the row is missing or differs, e.g. because a trigger in the database file drops it
-with `RAISE(IGNORE)`, the operation fails with `audit_entry_not_stored` and is rolled back. On SQLite
-the same error refuses a schema that can remove a stored entry with a later write: a trigger on
-another table that names `audit_log`, a view called `audit_log`, or a second table on its page. XCA creates neither. On a
+with `RAISE(IGNORE)`, the operation fails with `audit_entry_not_stored` and is rolled back. On
+SQLite the same error refuses a schema that can remove a stored entry with a later write: a trigger
+on another table that names `audit_log`, a view called `audit_log`, or a second table on its first
+page. XCA creates none of them; other changes of the file format itself are outside this check. On a
 database server only the row is compared; who may create triggers there is a matter of its
 permissions.
 
@@ -293,20 +295,20 @@ otherwise intact. The report always carries `pinned_keys` (empty without `--audi
 hash), so a stored report shows which anchor it was checked against. A rewritten log (new first key)
 fails with the key pinned. A log that was cut off, or replaced by an older copy of the database,
 fails with the number pinned only until it has grown past that number again, since the program goes
-on signing it with the same key; with the hash pinned it always fails. Keep the pins outside the database host, e.g. with the
-exports.
+on signing it with the same key; with the hash pinned it always fails. Keep the pins outside the
+database host, e.g. with the exports.
 
 ## The check in the GUI (BTD-103)
 
 **Extra > Verify audit log** (`act_extra_verifyAudit`) runs the same `AuditLog::verify()` as
-`--audit-verify` and shows its report: result, entries, first entry not anchored, reason,
-valid checkpoints with the last one and its hash, entries not signed in time (`checkpoint_gaps`),
-unanchored entries, audit keys, adopted entries, unaudited
-revocations and the revocation state mismatches. The fields "Pinned audit key ids" and
-"Minimum checkpoint" are the trust anchor of `--audit-key` and `--audit-min-checkpoint`;
-**Verify** runs the check again with them, and "Pinned checkpoint" says whether only the number was
-pinned. When verify reports `checkpoint_missing`, **Adopt unanchored entries** does what
-`--audit-adopt` does, after a question that names the number of entries (id `audit.adopt`). The dialog is not modal and needs an open database.
+`--audit-verify` and shows its report: result, entries, first entry not anchored, reason, valid
+checkpoints with the last one and its hash, entries not signed in time (`checkpoint_gaps`),
+unanchored entries, audit keys, adopted entries, unaudited revocations and the revocation state
+mismatches. The fields "Pinned audit key ids" and "Minimum checkpoint" are the trust anchor of
+`--audit-key` and `--audit-min-checkpoint`; **Verify** runs the check again with them, and "Pinned
+checkpoint" says whether only the number was pinned. When verify reports `checkpoint_missing`,
+**Adopt unanchored entries** does what `--audit-adopt` does, after a question that names the number
+of entries (id `audit.adopt`). The dialog is not modal and needs an open database.
 
 ## Checking an export with the OpenSSL CLI
 
