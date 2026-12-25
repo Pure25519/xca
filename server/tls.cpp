@@ -75,9 +75,9 @@ bool verifyWith(X509_STORE_CTX *x, const ClientCrls *crls)
 /* What OpenSSL lets pass in a verified chain. It checks no CRL for a
  * self-signed certificate, so a client certificate that is itself in
  * tls.client_ca could never be revoked. And for a certificate it also takes
- * the CRL of another CA in the chain with the name of the issuer, and prefers
- * it to an expired one of the issuer itself: each CA needs the CRL of its
- * own key, in force now */
+ * the CRL of another CA in the chain with the name of the issuer if that fits
+ * better than the one of the issuer itself, which may have expired: the CRL
+ * of the issuer's own key decides, and it must be in force now */
 int chainError(X509_STORE_CTX *x, const ClientCrls *crls)
 {
 	X509 *leaf = X509_STORE_CTX_get0_cert(x);
@@ -90,8 +90,14 @@ int chainError(X509_STORE_CTX *x, const ClientCrls *crls)
 			crls->issuer(sk_X509_value(chain, i)) : nullptr;
 		if (!issuer)
 			return X509_V_ERR_UNABLE_TO_GET_CRL;
+		if (now < issuer->starts)
+			return X509_V_ERR_CRL_NOT_YET_VALID;
 		if (now >= issuer->expires)
 			return X509_V_ERR_CRL_HAS_EXPIRED;
+		X509_REVOKED *entry = nullptr;
+		if (X509_CRL_get0_by_cert(issuer->crl, &entry,
+				sk_X509_value(chain, i - 1)))
+			return X509_V_ERR_CERT_REVOKED;
 	}
 	return X509_V_OK;
 }
@@ -156,6 +162,7 @@ QString unusable(const X509_CRL *crl, bool *distPoint)
 				idp->onlyCA > 0 || idp->onlyattr > 0 ||
 				idp->indirectCRL > 0 || idp->onlysomereasons);
 			*distPoint = idp && idp->distpoint;
+			bool empty = readable && !part && !*distPoint;
 			ISSUING_DIST_POINT_free(idp);
 			if (!readable)
 				return QObject::tr("has an issuing distribution "
@@ -164,6 +171,9 @@ QString unusable(const X509_CRL *crl, bool *distPoint)
 				return QObject::tr("covers only a part of the "
 					"certificates of its CA (issuing "
 					"distribution point)");
+			if (empty)
+				return QObject::tr("has an empty issuing "
+					"distribution point");
 		} else if (nid != NID_authority_key_identifier &&
 				X509_EXTENSION_get_critical(ext)) {
 			return QObject::tr("has an unknown critical extension");
@@ -437,6 +447,17 @@ std::shared_ptr<const ClientCas> loadClientCas(const QString &file,
 		 * without them it finds no difference */
 		X509_check_purpose(c, -1, 0);
 		cas->certs.push_back(c);
+		if ((X509_get_extension_flags(c) & EXFLAG_SS) &&
+		    X509_self_signed(c, 1) != 1) {
+			BIO_free(bio);
+			ERR_clear_error();
+			*message = QObject::tr("the client CA '%1' has the same "
+				"issuer and subject and no authority key "
+				"identifier, but is not self-signed: its "
+				"revocation could not be checked").arg(
+				rfc4514(X509_get_subject_name(c)));
+			return nullptr;
+		}
 	}
 	BIO_free(bio);
 	if (!endOfPem() || cas->certs.empty()) {
@@ -483,6 +504,7 @@ std::shared_ptr<const ClientCrls> loadClientCrls(const QString &crlFile,
 	std::vector<bool> covered(cas.certs.size(), false);
 	QStringList distPoints;
 	const time_t now = std::time(nullptr);
+	time_t earliest = 0;
 	ERR_clear_error();
 	while (X509_CRL *crl = PEM_read_bio_X509_CRL(bio, nullptr, nullptr,
 							nullptr)) {
@@ -498,7 +520,7 @@ std::shared_ptr<const ClientCrls> loadClientCrls(const QString &crlFile,
 		/* OpenSSL finds the CRL of a certificate by the name and the
 		 * authority key identifier, not by the signature: both have
 		 * to say the same for every client CA of this name */
-		bool named = true, others = false;
+		bool named = true, others = false, shared = false;
 		auto *akid = static_cast<AUTHORITY_KEYID *>(
 			X509_CRL_get_ext_d2i(crl, NID_authority_key_identifier,
 					nullptr, nullptr));
@@ -510,6 +532,7 @@ std::shared_ptr<const ClientCrls> loadClientCrls(const QString &crlFile,
 			bool match = X509_check_akid(ca, akid) == X509_V_OK;
 			if (X509_CRL_verify(crl, X509_get0_pubkey(ca)) != 1) {
 				others = others || match;
+				shared = true;
 				continue;
 			}
 			known = ca;
@@ -553,11 +576,19 @@ std::shared_ptr<const ClientCrls> loadClientCrls(const QString &crlFile,
 			return refuse(QObject::tr("the CRL of '%1' has a time "
 				"that cannot be read").arg(issuer));
 		const time_t expires = timegm(&tm);
+		QString name = issuer;
+		const ASN1_OCTET_STRING *skid = X509_get0_subject_key_id(known);
+		if (skid)
+			name += QString(" (key identifier %1)").arg(
+				QString::fromLatin1(QByteArray(
+				reinterpret_cast<const char *>(
+				ASN1_STRING_get0_data(skid)),
+				int(ASN1_STRING_get_length(skid))).toHex()));
 		const ClientCrls::Issuer *old = inUse ?
 					inUse->issuer(known) : nullptr;
 		if (now >= expires && (!old || now < old->expires))
 			return refuse(QObject::tr("the CRL of '%1' expired at "
-				"%2").arg(issuer, isoTime(next)));
+				"%2").arg(name, isoTime(next)));
 		/* ASN1_TIME_cmp_time_t: -1 before, 0 equal, 1 after, -2 error */
 		int lastCmp = last ? ASN1_TIME_cmp_time_t(last, now) : -2;
 		if (lastCmp == 1 || lastCmp == -2)
@@ -568,13 +599,18 @@ std::shared_ptr<const ClientCrls> loadClientCrls(const QString &crlFile,
 		if (!why.isEmpty())
 			return refuse(QObject::tr("the CRL of '%1' %2")
 				.arg(issuer, why));
+		if (distPoint && shared)
+			return refuse(QObject::tr("the CRL of '%1' has a "
+				"distribution point, which cannot be used while "
+				"two client CAs have this name").arg(name));
 		if (distPoint)
 			distPoints << issuer;
+		ASN1_TIME_to_tm(last, &tm);
 		X509_up_ref(known);
-		set->issuers.push_back({ known, issuer, isoTime(next),
-					expires });
-		if (set->nextUpdate.isEmpty() || expires < set->expires) {
-			set->expires = expires;
+		set->issuers.push_back({ crl, known, name, isoTime(next),
+					timegm(&tm), expires });
+		if (set->issuers.size() == 1 || expires < earliest) {
+			earliest = expires;
 			set->nextUpdate = isoTime(next);
 		}
 	}

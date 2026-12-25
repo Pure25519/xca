@@ -20,8 +20,8 @@
  * server.stop and closes the database, the lock is released, exit 0.
  *
  * SIGHUP is the reload of POST /v1/reload without a client: the way back in
- * after a client CRL has expired, when no client gets a handshake any more
- * (BTD-313). The expiry and the result of the SIGHUP go to stderr. One that
+ * after a client CRL has expired, when the clients of its CA get no handshake
+ * any more (BTD-313). The expiry and the result of the SIGHUP go to stderr. One that
  * comes while the server starts is done after the start.
  *
  * Exit codes: 0 ok, 1 an error at run time, 2 a refused configuration or
@@ -248,7 +248,8 @@ int serve(const Config &config, const OperationTable &operations)
 	std::atomic<bool> listening{ true };
 	/* stop() is not async-signal-safe: a thread watches the flag; it
 	 * also ends the minutes of the auth.denied rate limit, runs the
-	 * reload of SIGHUP and says once for each CRL in use that it has expired */
+	 * reload of SIGHUP and names each CRL
+	 * that has expired, once and after every reload that keeps it so */
 	std::thread watcher([&]() {
 		std::shared_ptr<const ClientCrls> crls;
 		time_t checked = 0;

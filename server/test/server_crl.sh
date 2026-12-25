@@ -33,7 +33,10 @@
 #      old key (one name, a chain through both CAs, the CRL of the old key in
 #      force); a reload still brings a revocation of another CA and the
 #      removal of an API key; an expired CRL does not replace one in force
-#      and is refused at the start
+#      and is refused at the start. What would make OpenSSL prefer the CRL of
+#      the old key for another reason is refused at the start: a distribution
+#      point while two client CAs have one name, an empty issuing distribution
+#      point; so is a client CA that only looks self-signed
 #  H10. SIGHUP while the server still starts: it goes on and reloads then
 # Environment: SERVER, BXC_PKI, SQL_EXEC, OPENSSL, WORK, CMAKE and
 # SERVER_TEST_DIR (the base config, BTD-320). POSIX sh (dash).
@@ -133,6 +136,12 @@ onlysomereasons = keyCompromise
 issuingDistributionPoint = critical,@idp_indirect
 [ idp_indirect ]
 indirectCRL = TRUE
+[ empty ]
+authorityKeyIdentifier = keyid:always
+2.5.29.28 = critical,DER:3000
+[ akiuri ]
+authorityKeyIdentifier = keyid:always
+issuingDistributionPoint = critical,@idp_uri
 [ uri ]
 issuingDistributionPoint = critical,@idp_uri
 [ idp_uri ]
@@ -268,16 +277,16 @@ stop() {
     [ "$rc" -eq 0 ] || fail "$1: xca-server exit $rc after SIGTERM: $(cat "$WORK/srv/$1.err")"
     START=$(sql "SELECT MAX(seq) FROM audit_log WHERE action = 'server.start'")
 }
-# refused_start <label> <client_ca> <client_crl> <text of the detail>
+# refused_start <label> <client_ca> <client_crl> <text of the detail> [<pointer>]
 refused_start() {
     config $((BASE + 9)) "$2" "$3" "$ALL" > "$WORK/$1.json"
     timeout 20 "$SERVER" --config "$WORK/$1.json" > "$WORK/srv/$1.out" 2> "$WORK/srv/$1.err"
     rc=$?
     if [ "$rc" = 2 ] && grep -q '"code": *"invalid_config"' "$WORK/srv/$1.err" &&
-        grep -q '/tls/client_crl' "$WORK/srv/$1.err" && grep -q "$4" "$WORK/srv/$1.err"; then
+        grep -q "${5:-/tls/client_crl}" "$WORK/srv/$1.err" && grep -q "$4" "$WORK/srv/$1.err"; then
         ok "start refused: $1"
     else
-        fail "$1: exit $rc, expected 2 with invalid_config /tls/client_crl ($4): $(cat "$WORK/srv/$1.err")"
+        fail "$1: exit $rc, expected 2 with invalid_config ${5:-/tls/client_crl} ($4): $(cat "$WORK/srv/$1.err")"
     fi
 }
 
@@ -370,7 +379,7 @@ fi
 
 # === H4: CRLs no handshake could use =====================================================
 for x in delta:"delta CRL" unknown:"critical extension" onlyuser:"only a part" \
-    onlyca:"only a part" reasons:"only a part" indirect:"only a part" uri:"cannot be used"; do
+    empty:"an empty issuing" onlyca:"only a part" reasons:"only a part" indirect:"only a part" uri:"cannot be used"; do
     n=${x%%:*}
     crl root "h4-$n-root" -crlexts "$n"
     both "h4-$n-root" sub-crl "h4-$n"
@@ -589,18 +598,21 @@ if start h9 "$WORK/h9.json"; then
     send "$R/h9-unlisted" unlistedclient GET /v1/status -cert_chain "$P/unlisted.pem"
     refused "H9 a renewed CA that only the client sends" "$R/h9-unlisted"
 
-    crl sub3 h9-sub -crlsec 15
-    crl next h9-next -crlexts aki -crlsec 15
     made=$(date +%s)
+    crl sub3 h9-sub -crlsec 30
+    crl next h9-next -crlexts aki -crlsec 30
     h9crl h9-crl
     send "$R/h9-short" admin POST /v1/reload
     expect "H9 reload of CRLs that expire soon" "$R/h9-short" 200
-    left=$((made + 17 - $(date +%s)))
+    warned() { [ "$(grep '"client_crl_expired"' "$WORK/srv/h9.err" | grep -c "$SUB")" = "$1" ]; }
+    left=$((made + 34 - $(date +%s)))
     [ "$left" -gt 0 ] && sleep "$left"
     for n in subclient nextclient nextrevoked; do
         send "$R/h9-exp-$n" "$n" GET /v1/status
         refused "H9 the CRL of the CA expired: $n" "$R/h9-exp-$n"
     done
+
+    until_true 10 warned 1 || fail "H9: no log line client_crl_expired that names $SUB: $(cat "$WORK/srv/h9.err")"
 
     # beside the expired CRLs: a revocation of root, a role that is taken away
     xs_revoke "$P" root demoted || fail "revoking demoted failed"
@@ -619,8 +631,7 @@ if start h9 "$WORK/h9.json"; then
         send "$R/h9-still-$n" "$n" GET /v1/status
         refused "H9 still expired: $n" "$R/h9-still-$n"
     done
-    grep '"client_crl_expired"' "$WORK/srv/h9.err" | grep -q "$SUB" ||
-        fail "H9: no log line client_crl_expired that names $SUB: $(cat "$WORK/srv/h9.err")"
+    until_true 10 warned 2 || fail "H9: no warning about the expired CRL a reload has taken: $(cat "$WORK/srv/h9.err")"
 
     # new CRLs, then the expired ones again
     cp "$P/h9-crl.pem" "$P/h9-expired.pem"
@@ -638,6 +649,18 @@ if start h9 "$WORK/h9.json"; then
     have "H9 crl_expired" +6 "action = 'auth.denied' AND $(pj reason) = 'crl_expired' AND $(pj subject) IN ('CN=subclient', 'CN=nextclient', 'CN=nextrevoked')"
     have "H9 crl_missing" 1 "action = 'auth.denied' AND $(pj reason) = 'crl_missing' AND $(pj subject) = 'CN=unlistedclient'"
     refused_start h9-expired h9 h9-expired "expired at"
+    crl next h9-next -crlexts akiuri
+    h9crl h9-uri
+    refused_start h9-uri h9 h9-uri "distribution point"
+    # as next, but without an authority key identifier: issuer and subject are
+    # the same, so it looks self-signed and its revocation by root is not seen
+    printf 'basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=none\n' > "$P/noaki.ext"
+    leaf noaki "crl test root" root noaki
+    crlexts noaki
+    crl noaki noaki-crl -crlexts aki
+    cat "$P/root.pem" "$P/noaki.pem" > "$P/h9-noaki.pem"
+    both h9-root noaki-crl h9-noaki-crl
+    refused_start h9-noaki h9-noaki h9-noaki-crl "not self-signed" /tls/client_ca
     ok "H9 several client CAs, some with an expired CRL"
 fi
 

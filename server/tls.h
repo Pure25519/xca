@@ -24,7 +24,7 @@
  * crl_invalid) for auth.denied. Each CA certificate of the chain needs the
  * CRL of its own key: OpenSSL alone would take one of another CA with the
  * same name in the chain (a CA renewed with a new key and certified with the
- * old one), also when the right one has expired.
+ * old one) if that fits better, for example when the right one has expired.
  * A self-signed client certificate is refused even if it is in
  * tls.client_ca, because OpenSSL checks no CRL for it.
  * A handshake is not the only check: an open connection has its certificate
@@ -82,8 +82,11 @@ class ClientCas
 	std::vector<X509 *> certs{};
 };
 
-/* nullptr with the message for a file without a CA certificate or with
- * PEM data that cannot be read (the pointer is /tls/client_ca) */
+/* nullptr with the message for a file without a CA certificate, with PEM data
+ * that cannot be read or with a certificate that OpenSSL takes for
+ * self-signed (issuer and subject are the same, no authority key identifier)
+ * while another key has signed it: a chain would end there, and the
+ * revocation of this certificate would never be seen (the pointer is /tls/client_ca) */
 std::shared_ptr<const ClientCas> loadClientCas(const QString &file,
 		QString *message);
 
@@ -96,14 +99,17 @@ class ClientCrls
 	ClientCrls &operator=(const ClientCrls &) = delete;
 	~ClientCrls();
 	STACK_OF(X509_CRL) *crls{};
-	/* What a CRL covers: the client CA (all its certificates with this
-	 * name and key) and how long */
+	/* A CRL and what it covers: the client CA (all its certificates with
+	 * this name and key) from starts to expires. name: the DN with the
+	 * key identifier, which tells two keys of one CA apart */
 	class Issuer
 	{
 	  public:
+		X509_CRL *crl{};
 		X509 *ca{};
 		QString name{};
 		QString nextUpdate{};
+		time_t starts{};
 		time_t expires{};
 	};
 	std::vector<Issuer> issuers{};
@@ -111,7 +117,6 @@ class ClientCrls
 	const Issuer *issuer(const X509 *ca) const;
 	/* the earliest nextUpdate, ISO 8601 UTC (crl_next_update) */
 	QString nextUpdate{};
-	time_t expires{};
 };
 
 /* Reads the CRL file crlFile for the client CAs: every CRL parses, is
@@ -119,7 +124,8 @@ class ClientCrls
  * every CA has exactly one. What counts is the issuer, its name and key: a
  * CRL covers every certificate of a renewed CA with the same key.
  * A CRL that would load and then refuse every client is an error too: a
- * delta CRL, one limited to some certificates or reasons, an unknown
+ * delta CRL, one limited to some certificates or reasons, one with a
+ * distribution point while two client CAs have its name, an unknown
  * critical extension, a CA whose key usage does not allow it, an authority
  * key identifier that does not fit the CA certificates, or one that
  * OpenSSL refuses for the certificates of the CAs themselves. nullptr with
