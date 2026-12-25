@@ -18,6 +18,7 @@
 #include <QPair>
 #include <QSet>
 #include <cmath>
+#include <functional>
 
 #if !defined(Q_OS_WIN32)
 #include <pwd.h>
@@ -915,13 +916,13 @@ static bool canonicalParams(const QString &stored, QVariantMap *params)
 	}
 }
 
-/* badParams collects the entries whose params column is not the
- * canonical JSON of an object; limit 0: all entries from fromSeq on */
-static QList<AuditEntry> readEntries(QSet<qint64> *badParams,
-					qint64 fromSeq = 1, qint64 limit = 0)
+/* Calls each for the entries from fromSeq on (at most limit, 0: all) until it
+ * returns false; only one entry is in memory at a time. canonical: its params
+ * column is the canonical JSON of an object */
+static void eachEntry(qint64 fromSeq, qint64 limit,
+		const std::function<bool(const AuditEntry &, bool canonical)> &each)
 {
 	XSqlQuery q;
-	QList<AuditEntry> list;
 
 	SQL_PREPARE(q, "SELECT seq, created, actor, channel, action, "
 			"object_type, object_id, params, result, error_code, "
@@ -940,21 +941,26 @@ static QList<AuditEntry> readEntries(QSet<qint64> *badParams,
 		e.action = q.value(4).toString();
 		e.objectType = q.value(5).toString();
 		e.objectId = q.value(6).toString();
-		if (!canonicalParams(q.value(7).toString(), &e.params) &&
-		    badParams)
-			*badParams << e.seq;
+		bool canonical = canonicalParams(q.value(7).toString(),
+						&e.params);
 		e.result = q.value(8).toString();
 		e.errorCode = q.value(9).toString();
 		e.prevHash = q.value(10).toString().toLatin1();
 		e.hash = q.value(11).toString().toLatin1();
-		list << e;
+		if (!each(e, canonical))
+			return;
 	}
-	return list;
+	throwOnError(q);
 }
 
 QList<AuditEntry> AuditLog::entries()
 {
-	return readEntries(nullptr);
+	QList<AuditEntry> list;
+	eachEntry(1, 0, [&list](const AuditEntry &e, bool) {
+		list << e;
+		return true;
+	});
+	return list;
 }
 
 QVariantMap AuditLog::lastParams(const QString &action)
@@ -983,12 +989,11 @@ QByteArray AuditLog::checkpointPayload(const QVariantMap &params)
  * signed: a checkpoint never anchors a chain that is already broken */
 static qint64 checkUnsignedTail(qint64 fromSeq)
 {
-	QSet<qint64> badParams;
 	QByteArray prev = fromSeq == 1 ? AuditLog::genesisHash : QByteArray();
 	qint64 expected = fromSeq;
 
-	for (const AuditEntry &e : readEntries(&badParams, fromSeq)) {
-		bool ok = e.seq == expected && !badParams.contains(e.seq) &&
+	eachEntry(fromSeq, 0, [&](const AuditEntry &e, bool canonical) {
+		bool ok = e.seq == expected && canonical &&
 			(prev.isEmpty() || e.prevHash == prev);
 		try {
 			ok = ok && e.computeHash() == e.hash;
@@ -1001,7 +1006,8 @@ static qint64 checkUnsignedTail(qint64 fromSeq)
 				"is signed; run --audit-verify").arg(expected));
 		prev = e.hash;
 		expected++;
-	}
+		return true;
+	});
 	return expected - fromSeq;
 }
 
@@ -1009,28 +1015,48 @@ static qint64 checkUnsignedTail(qint64 fromSeq)
  * start of the chain (written without a checkpoint, before the database
  * was unlocked), 0 if there is none or its count is not the number of
  * baseline rows before it */
-static qint64 baselineEnd(const QList<AuditEntry> &list)
+namespace {
+class BaselineEnd
 {
-	qint64 rows = 0;
+	qint64 rows{};
+	bool known{};
 
-	for (const AuditEntry &e : list) {
-		if (e.action == AuditLog::actionInit)
-			return e.params.value("count").toLongLong() == rows ?
-				e.seq : 0;
-		if (e.action != AuditLog::actionRevocationBaseline)
-			break;
-		rows++;
+  public:
+	qint64 seq{};
+	/* every entry in order; false once seq is known */
+	bool add(const AuditEntry &e)
+	{
+		if (known)
+			return false;
+		if (e.action == AuditLog::actionRevocationBaseline) {
+			rows++;
+			return true;
+		}
+		known = true;
+		if (e.action == AuditLog::actionInit &&
+		    e.params.value("count").toLongLong() == rows)
+			seq = e.seq;
+		return false;
 	}
-	return 0;
+};
 }
 
-/* The entries of list after the anchored ones that count against the
- * unsigned tail: a writer with the database password never leaves more
+/* Of the entries of the log, those after the anchored ones that count
+ * against the unsigned tail: a writer with the database password never leaves more
  * than tailInterval() + 1. The one rule of verify() and of the first
  * checkpoint (BTD-110, BTD-133). */
-static qint64 unanchoredTail(const QList<AuditEntry> &list, qint64 anchored)
+static qint64 unanchoredTail(qint64 entries, qint64 anchored, qint64 baseline)
 {
-	return list.size() - qMax(anchored, baselineEnd(list));
+	return entries - qMax(anchored, baseline);
+}
+
+static qint64 entryCount()
+{
+	XSqlQuery q;
+	SQL_PREPARE(q, "SELECT COUNT(*) FROM audit_log");
+	q.exec();
+	throwOnError(q);
+	return q.next() ? q.value(0).toLongLong() : 0;
 }
 
 static bool tailTooLong(qint64 tail, int signedInterval)
@@ -1121,7 +1147,11 @@ static AuditEntry writeCheckpoint(const ServiceContext &ctx, bool rotate,
 	 * an explicit adoption signs it, and records that it did. */
 	qint64 adopted = 0;
 	if (key.isEmpty()) {
-		qint64 tail = unanchoredTail(AuditLog::entries(), 0);
+		BaselineEnd baseline;
+		eachEntry(1, 0, [&baseline](const AuditEntry &e, bool) {
+			return baseline.add(e);
+		});
+		qint64 tail = unanchoredTail(entryCount(), 0, baseline.seq);
 		/* no key: no checkpoint signed an interval */
 		if (tailTooLong(tail, 0) && !adopt)
 			throw serviceError("audit_checkpoint_missing",
@@ -1194,37 +1224,35 @@ QByteArray AuditLog::exportJsonLines(qint64 *unsignedEntries,
 			skipped);
 }
 
-/* The lines of entries as every export writes them */
-static QByteArray jsonLines(const QList<AuditEntry> &entries)
+/* The line of an entry as every export writes it */
+static QByteArray jsonLine(const AuditEntry &e)
 {
-	QByteArray out;
-	for (const AuditEntry &e : entries) {
-		try {
-			out += AuditLog::canonicalJson(e.toMap(true)) + "\n";
-		} catch (errorEx &err) {
-			throw errorEx(QString("Audit entry %1 cannot be exported, "
-				"run --audit-verify: %2").arg(e.seq)
-				.arg(err.getString()));
-		}
+	try {
+		return AuditLog::canonicalJson(e.toMap(true)) + "\n";
+	} catch (errorEx &err) {
+		throw errorEx(QString("Audit entry %1 cannot be exported, "
+			"run --audit-verify: %2").arg(e.seq)
+			.arg(err.getString()));
 	}
-	return out;
 }
 
 AuditRange AuditLog::exportRange(qint64 after, qint64 limit)
 {
 	AuditRange r;
-	QList<AuditEntry> list = readEntries(nullptr, after + 1, limit);
-	r.lines = jsonLines(list);
-	r.count = list.size();
-	if (!list.isEmpty()) {
-		r.first = list.first().seq;
-		r.last = list.last().seq;
-	}
-	XSqlQuery q;
-	SQL_PREPARE(q, "SELECT COUNT(*) FROM audit_log");
-	q.exec();
-	throwOnError(q);
-	r.unanchored = (q.next() ? q.value(0).toLongLong() : 0) -
+	/* one more than asked: whether the log goes on */
+	eachEntry(after + 1, limit > 0 ? limit + 1 : 0,
+			[&r, limit](const AuditEntry &e, bool) {
+		if (limit > 0 && r.count == limit) {
+			r.more = true;
+			return false;
+		}
+		r.lines += jsonLine(e);
+		if (!r.count++)
+			r.first = e.seq;
+		r.last = e.seq;
+		return true;
+	});
+	r.unanchored = entryCount() -
 		lastParams(actionCheckpoint).value("checkpoint_seq").toLongLong();
 	return r;
 }
@@ -1275,7 +1303,10 @@ QByteArray AuditLog::exportJsonLines(const ServiceContext &ctx,
 						.toLongLong();
 	if (unsignedEntries)
 		*unsignedEntries = list.size() - lastCheckpoint;
-	return jsonLines(list);
+	QByteArray lines;
+	for (const AuditEntry &e : list)
+		lines += jsonLine(e);
+	return lines;
 }
 
 void AuditLog::writeBaseline()
@@ -1336,102 +1367,125 @@ static QString auditDate(const QVariant &rfc)
 	return AuditLog::rfc3339(t);
 }
 
-/* Checks the checkpoints of the intact chain list (seq 1, 2, ...) in
- * order: each one signed by the current key over the hash of the entry
+/* Checks the checkpoints of the intact chain (every entry from seq 1 on, in
+ * order): each one signed by the current key over the hash of the entry
  * just before it. An entry is anchored up to the checkpoint_seq of the
  * last valid checkpoint; the checkpoint row itself only by the next one.
- * Sets the checkpoint fields of r and, at the first invalid checkpoint,
- * firstBrokenSeq to the first entry that is not anchored. A chain that
- * passes still fails with checkpoint_missing when audit_keys holds a key
+ * finish() sets the checkpoint fields of r and, at the first invalid
+ * checkpoint, firstBrokenSeq to the first entry that is not anchored. A chain
+ * that passes still fails with checkpoint_missing when audit_keys holds a key
  * the chain never announced, or when more entries are unanchored than a
  * writer with the database password leaves (interval + 1). */
-static void verifyCheckpoints(const QList<AuditEntry> &list,
-				AuditVerifyResult &r)
+namespace {
+class CheckpointCheck
 {
-	QMap<QString, QByteArray> announced;	// key id -> public PEM
-	QString signer;
-	qint64 anchored = 0, lastValid = 0;
-	int interval = 0;	// signed by the last valid checkpoint
-	qint64 baseline = baselineEnd(list);
+	AuditVerifyResult &r;
+	QMap<QString, QByteArray> announced{};	// key id -> public PEM
+	QString signer{}, reason{};
+	qint64 anchored{}, lastValid{}, entries{};
+	int interval{};		// signed by the last valid checkpoint
+	BaselineEnd baseline{};
 
-	for (const AuditEntry &e : list) {
-		QString reason;
+	void keyCreate(const AuditEntry &e)
+	{
 		const QVariantMap &p = e.params;
-
-		if (e.action == AuditLog::actionKeyCreate) {
-			QString id = p.value("key_id").toString();
-			QByteArray pem = p.value("public_key").toString().toLatin1();
-			/* only the first key adopts, exactly the unsigned
-			 * entries before it */
-			bool adopts = p.contains("adopted_entries");
-			if (id.isEmpty() || AuditKey::keyId(pem) != id ||
-			    (adopts && (!signer.isEmpty() ||
-			     p.value("adopted_entries").toLongLong() !=
-					e.seq - 1 - baseline))) {
-				reason = "checkpoint_key";
-			} else {
-				if (adopts)
-					r.adoptedEntries = p.value(
-						"adopted_entries").toLongLong();
-				announced[id] = pem;
-				/* the first key is trusted on first use */
-				if (signer.isEmpty()) {
-					signer = id;
-					r.auditKeys << id;
-				}
-			}
-		} else if (e.action == AuditLog::actionCheckpoint) {
-			QString key = p.value("key_id").toString();
-			QString next = p.value("next_key_id").toString();
-			qint64 n = p.value("checkpoint_seq").toLongLong();
-			QByteArray hash = p.value("checkpoint_hash").toString().toLatin1();
-			QByteArray sig = QByteArray::fromBase64(
-				p.value("signature").toString().toLatin1());
-
-			if (key.isEmpty() || key != signer)
-				reason = "checkpoint_key";
-			else if (!AuditKey::verify(announced[key],
-					AuditLog::checkpointPayload(p), sig))
-				reason = "checkpoint_signature";
-			else if (n < 1 || n != e.seq - 1 || list[n - 1].hash != hash)
-				reason = "checkpoint_hash";
-			else if (!next.isEmpty() && !announced.contains(next))
-				reason = "checkpoint_key";
-			if (reason.isEmpty()) {
-				anchored = n;
-				lastValid = e.seq;
-				interval = signedInterval(p);
-				r.checkpoints++;
-				if (!next.isEmpty()) {
-					signer = next;
-					r.auditKeys << next;
-				}
-			}
+		QString id = p.value("key_id").toString();
+		QByteArray pem = p.value("public_key").toString().toLatin1();
+		/* only the first key adopts, exactly the unsigned
+		 * entries before it */
+		bool adopts = p.contains("adopted_entries");
+		if (id.isEmpty() || AuditKey::keyId(pem) != id ||
+		    (adopts && (!signer.isEmpty() ||
+		     p.value("adopted_entries").toLongLong() !=
+				e.seq - 1 - baseline.seq))) {
+			reason = "checkpoint_key";
+			return;
 		}
+		if (adopts)
+			r.adoptedEntries = p.value("adopted_entries")
+						.toLongLong();
+		announced[id] = pem;
+		/* the first key is trusted on first use */
+		if (signer.isEmpty()) {
+			signer = id;
+			r.auditKeys << id;
+		}
+	}
+	void checkpoint(const AuditEntry &e)
+	{
+		const QVariantMap &p = e.params;
+		QString key = p.value("key_id").toString();
+		QString next = p.value("next_key_id").toString();
+		qint64 n = p.value("checkpoint_seq").toLongLong();
+		QByteArray hash = p.value("checkpoint_hash").toString().toLatin1();
+		QByteArray sig = QByteArray::fromBase64(
+			p.value("signature").toString().toLatin1());
+
+		if (key.isEmpty() || key != signer)
+			reason = "checkpoint_key";
+		else if (!AuditKey::verify(announced[key],
+				AuditLog::checkpointPayload(p), sig))
+			reason = "checkpoint_signature";
+		/* the chain is intact: prevHash is the hash of entry seq - 1 */
+		else if (n < 1 || n != e.seq - 1 || e.prevHash != hash)
+			reason = "checkpoint_hash";
+		else if (!next.isEmpty() && !announced.contains(next))
+			reason = "checkpoint_key";
+		if (!reason.isEmpty())
+			return;
+		anchored = n;
+		lastValid = e.seq;
+		interval = signedInterval(p);
+		r.checkpoints++;
+		if (!next.isEmpty()) {
+			signer = next;
+			r.auditKeys << next;
+		}
+	}
+
+  public:
+	explicit CheckpointCheck(AuditVerifyResult &res) : r(res)
+	{
+	}
+	void add(const AuditEntry &e)
+	{
+		entries++;
+		baseline.add(e);
+		if (!reason.isEmpty())
+			return;
+		if (e.action == AuditLog::actionKeyCreate)
+			keyCreate(e);
+		else if (e.action == AuditLog::actionCheckpoint)
+			checkpoint(e);
+		if (!reason.isEmpty())
+			r.failedCheckpointSeq = e.seq;
+	}
+	void finish()
+	{
 		if (!reason.isEmpty()) {
 			r.firstBrokenSeq = anchored + 1;
 			r.reason = reason;
-			r.failedCheckpointSeq = e.seq;
-			break;
+		}
+		r.lastCheckpointSeq = lastValid;
+		r.unanchoredEntries = r.entries - anchored;
+		if (!r.reason.isEmpty())
+			return;
+
+		XSqlQuery q;
+		bool unannounced = false;
+		SQL_PREPARE(q, "SELECT key_id FROM audit_keys");
+		q.exec();
+		throwOnError(q);
+		while (q.next())
+			unannounced |= !announced.contains(
+						q.value(0).toString());
+		if (unannounced || tailTooLong(unanchoredTail(entries,
+					anchored, baseline.seq), interval)) {
+			r.firstBrokenSeq = anchored + 1;
+			r.reason = "checkpoint_missing";
 		}
 	}
-	r.lastCheckpointSeq = lastValid;
-	r.unanchoredEntries = r.entries - anchored;
-	if (!r.reason.isEmpty())
-		return;
-
-	XSqlQuery q;
-	bool unannounced = false;
-	SQL_PREPARE(q, "SELECT key_id FROM audit_keys");
-	q.exec();
-	throwOnError(q);
-	while (q.next())
-		unannounced |= !announced.contains(q.value(0).toString());
-	if (unannounced ||
-	    tailTooLong(unanchoredTail(list, anchored), interval)) {
-		r.firstBrokenSeq = anchored + 1;
-		r.reason = "checkpoint_missing";
-	}
+};
 }
 
 namespace {
@@ -1449,55 +1503,18 @@ AuditVerifyResult AuditLog::verify(const AuditVerifyPins &pins)
 {
 	typedef QPair<qint64, QString> revKey;
 	AuditVerifyResult r;
-	QSet<qint64> badParams;
-	QList<AuditEntry> list = readEntries(&badParams);
-	QList<AuditEntry> verified;
 	QByteArray prev = genesisHash;
 	qint64 expected = 1;
+	CheckpointCheck checkpoints(r);
 
-	r.entries = list.size();
-	for (const AuditEntry &e : list) {
-		if (e.seq != expected) {
-			r.firstBrokenSeq = expected;
-			r.reason = e.seq > expected ? "missing" : "sequence";
-			break;
-		}
-		if (e.prevHash != prev) {
-			r.firstBrokenSeq = e.seq;
-			r.reason = "prev_hash";
-			break;
-		}
-		if (badParams.contains(e.seq)) {
-			r.firstBrokenSeq = e.seq;
-			r.reason = "params";
-			break;
-		}
-		bool hashOk = false;
-		try {
-			hashOk = e.computeHash() == e.hash;
-		} catch (errorEx &) {
-			/* fail closed: no canonical form, no valid entry */
-		}
-		if (!hashOk) {
-			r.firstBrokenSeq = e.seq;
-			r.reason = "hash";
-			break;
-		}
-		prev = e.hash;
-		expected++;
-		verified << e;
-	}
-	r.verifiedEntries = verified.size();
-	verifyCheckpoints(verified, r);
-
-	/* Replay what the intact part of the chain says about revocations */
+	/* What the intact part of the chain says about revocations */
 	QMap<revKey, revocationState> state;
-	for (const AuditEntry &e : verified) {
+	auto replay = [&state](const AuditEntry &e) {
 		qint64 ca = e.params.value("ca_id").toLongLong();
 		revKey key(ca, e.params.value("serial").toString().toUpper());
 
 		if (e.result != "success")
-			continue;
+			return;
 		if (e.action == actionRevoke ||
 		    e.action == actionRevocationBaseline) {
 			revocationState s;
@@ -1534,7 +1551,40 @@ AuditVerifyResult AuditLog::verify(const AuditVerifyPins &pins)
 				}
 			}
 		}
-	}
+	};
+
+	/* one entry at a time: the log may be larger than the memory */
+	eachEntry(1, 0, [&](const AuditEntry &e, bool canonical) {
+		r.entries++;
+		if (!r.reason.isEmpty())
+			return true;
+		bool hashOk = false;
+		try {
+			hashOk = e.computeHash() == e.hash;
+		} catch (errorEx &) {
+			/* fail closed: no canonical form, no valid entry */
+		}
+		if (e.seq != expected)
+			r.reason = e.seq > expected ? "missing" : "sequence";
+		else if (e.prevHash != prev)
+			r.reason = "prev_hash";
+		else if (!canonical)
+			r.reason = "params";
+		else if (!hashOk)
+			r.reason = "hash";
+		if (!r.reason.isEmpty()) {
+			r.firstBrokenSeq = r.reason == "missing" ||
+				r.reason == "sequence" ? expected : e.seq;
+			return true;
+		}
+		prev = e.hash;
+		expected++;
+		r.verifiedEntries++;
+		checkpoints.add(e);
+		replay(e);
+		return true;
+	});
+	checkpoints.finish();
 
 	XSqlQuery q;
 	QSet<revKey> seen;

@@ -31,6 +31,7 @@ class test_denied_limit: public QObject
 	void tableBound();
 	void totalCap();
 	void noRoom();
+	void notQueued();
 	void manyPeersOneMinute();
 	void drain();
 };
@@ -85,6 +86,22 @@ void test_denied_limit::noRoom()
 	QCOMPARE(s.size(), 1);
 	QVERIFY(s[0].total);
 	QCOMPARE(s[0].suppressed, qint64(1));
+}
+
+/* an entry of its own that could not be queued is counted in the minute of
+ * now, also when that has just begun */
+void test_denied_limit::notQueued()
+{
+	DeniedLimit l(10, 10, 1000);
+	QList<DeniedLimit::Summary> ended;
+	QVERIFY(l.admit("10.0.0.1", t0, "t0", &ended));
+	l.notQueued(t0, "t0", &ended);
+	QVERIFY(ended.isEmpty());
+	l.notQueued(t0 + DeniedLimit::window, "t1", &ended);
+	QCOMPARE(ended.size(), 1);
+	QVERIFY(ended[0].total);
+	QCOMPARE(ended[0].suppressed, qint64(1));
+	QCOMPARE(suppressed(l.drain()), qint64(1));
 }
 
 /* one peer, the total cap below its own limit */

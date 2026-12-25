@@ -268,6 +268,8 @@ class AuditRange
 	qint64 first{};
 	qint64 last{};
 	qint64 count{};
+	/* whether the log goes on after last */
+	bool more{};
 	/* of the whole log: like unanchored_entries of verify() */
 	qint64 unanchored{};
 };

@@ -12,12 +12,16 @@
  *                      request a certificate was issued from), whether the
  *                      key is in the database or not;
  *   a profile, policy  unbound (no assignment to a CA, no certificate
- *                      issued under it), or bound to a CA of its scope;
+ *                      issued under it, also none deleted since), or bound
+ *                      to a CA of its scope;
  *   the index          the entries of the certificates it sees.
  * An object outside the scope is unknown_reference (404), so its existence
- * does not leak; a document that names one (issuer_item, the issuer of a
- * hierarchy node) has null there, and its counters (certificate_count,
- * use_count) count the visible objects only. Tokens and the audit log
+ * does not leak (the refusal is an auth.denied of routes.cpp); a document that
+ * names one (issuer_item, the issuer of a hierarchy node) has null there, as
+ * has crl_expiration of a CA whose CRLs are outside; its counters
+ * (certificate_count, use_count) count the visible objects only, and the
+ * comment of a key or request, where XCA writes the names of the CAs that
+ * signed it, is empty. Tokens and the audit log
  * belong to no CA and are not filtered: routes.cpp refuses them for a
  * restricted identity (ca_scope_unfiltered).
  *
@@ -29,12 +33,19 @@
 #ifndef __XCA_SERVER_READ_H
 #define __XCA_SERVER_READ_H
 
+#include <atomic>
+
+#include <QByteArray>
 #include <QJsonObject>
 #include <QString>
 
 #include "session.h"
 
 namespace xcaserver {
+
+/* The error code of a job for an object or document that exists outside the
+ * scope; the answer to the client is that for one that does not exist */
+extern const char outsideScope[];
 
 /* listObjects: the item list (kind items) of a collection (keys,
  * requests, certificates, crls) with next */
@@ -59,12 +70,14 @@ QJsonObject indexJob(bool hierarchy, const CaScope &scope);
 QJsonObject tokensJob();
 /* verifyAudit: {"report": <the canonical JSON of --audit-verify>} */
 QJsonObject verifyAuditJob();
-/* exportAudit: {"lines": <JSON Lines>, "unanchored": n} of at most limit
- * (0: all) entries after the sequence number after. Never signs a checkpoint
- * (GET is safe; the export is that of --audit-export without a password
- * source), then writes audit.export with the actor, the range and the count,
- * or with the error of an export that failed. */
-QJsonObject exportAuditJob(const QString &actor, qint64 after, qint64 limit);
+/* exportAudit: *lines gets the JSON Lines of at most limit entries after the
+ * sequence number after; {"unanchored": n, "next": the last sequence number,
+ * null at the end of the log}. Never signs a checkpoint (GET is safe; the
+ * export is that of --audit-export without a password source), then writes
+ * audit.export with the actor, the range and the count, or with the error of
+ * an export that failed: job_timeout if the caller has given up waiting. */
+QJsonObject exportAuditJob(const QString &actor, qint64 after, qint64 limit,
+		QByteArray *lines, const std::atomic<bool> &givenUp);
 
 }
 

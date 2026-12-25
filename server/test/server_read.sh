@@ -449,12 +449,12 @@ for c in "requests $BOTH_REQ" "keys $BOTH_KEY"; do
     same "comment of $c, ca-a" "$(comment scoped $c | sed 's/: */:/')" '"comment":""'
 done
 # crl_expiration is the nextUpdate of a CRL
-bscoped_ca() { grep -o '"crl_expiration": *[^,}]*' "$1" | sed 's/.*: *//'; }
+crl_expiration() { grep -o '"crl_expiration": *[^,}]*' "$1" | sed 's/"crl_expiration": *//'; }
 get "$R/x-all" admin "/v1/certificates/$ID_C"
-case "$(bscoped_ca "$R/x-all.body")" in '"'2*) ;; *) fail "crl_expiration of ca-c: $(bscoped_ca "$R/x-all.body")" ;; esac
+case "$(crl_expiration "$R/x-all.body")" in '"'2*) ;; *) fail "crl_expiration of ca-c: $(crl_expiration "$R/x-all.body")" ;; esac
 get "$R/x-b" bscoped "/v1/certificates/$ID_C"
 expect "ca-c as its issuer" "$R/x-b" 200
-same "crl_expiration of ca-c, ca-b" "$(bscoped_ca "$R/x-b.body")" null
+same "crl_expiration of ca-c, ca-b" "$(crl_expiration "$R/x-b.body")" null
 ok "C2 nothing of the issuer outside the scope"
 # doc <who> <status> <path>
 doc() {
@@ -599,7 +599,7 @@ n=$(sql "SELECT COUNT(*) FROM audit_log WHERE actor LIKE 'cert:%' AND action NOT
 [ "$n" = 0 ] || fail "$n entries of clients without db_unlock_verified"
 # an entry that no export can write
 sql "INSERT INTO audit_log (seq, created, actor, channel, action, object_type, object_id, params, result, error_code, prev_hash, hash) SELECT seq + 1, created, actor, channel, action, object_type, object_id, '{\"count\":1.5}', result, error_code, prev_hash, hash FROM audit_log ORDER BY seq DESC LIMIT 1"
-get "$R/export-broken" auditor /v1/audit
+get "$R/export-broken" auditor "/v1/audit?limit=10000"
 expect "audit export of a broken entry" "$R/export-broken" 500
 n=$(sql "SELECT COUNT(*) FROM audit_log WHERE action = 'audit.export' AND result = 'failure' AND error_code <> ''")
 [ "$n" = 1 ] || fail "failed audit export: $n entries"
@@ -767,9 +767,8 @@ for _ in $(seq 1 20); do grep -q 'verification' "$R/open5" && break; sleep 0.1; 
 grep -q 'Another verification' "$R/open5" || fail "a second verification was not refused: $(tail -c 300 "$R/open5")"
 wait "$block" "$hold"
 for _ in $(seq 1 60); do grep -q '"entries"' "$R/open4" && break; sleep 0.5; done
-say 5 /v1/audit/verify
-for _ in $(seq 1 60); do grep -q '"entries"' "$R/open5" && break; sleep 0.5; done
-grep -q '"entries"' "$R/open5" || fail "no verification after the first one: $(tail -c 300 "$R/open5")"
+get "$R/verify-again" auditor /v1/audit/verify
+expect "a verification after the first one" "$R/verify-again" 200
 hangup 4
 hangup 5
 stop places
