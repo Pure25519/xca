@@ -175,9 +175,6 @@ QJsonObject scopedDocument(const pki_base *pki, const Scope &scope)
 		o["issuer_item"] = QJsonValue();
 	if (const pki_x509req *req = dynamic_cast<const pki_x509req *>(pki))
 		o["certificate_count"] = visibleCerts(req, scope);
-	/* visible because of a visible certificate, whoever signed it */
-	if (o.contains("signed"))
-		o["signed"] = true;
 	/* "Signed on ... by '<CA>'", in any language and editable: a line of
 	 * another CA cannot be told apart, and it outlives the certificate */
 	if (dynamic_cast<const pki_x509req *>(pki) ||
@@ -298,19 +295,21 @@ QJsonObject getObjectJob(const QString &collection, qint64 id,
 	SQL_PREPARE(q, "SELECT type FROM items WHERE id = ? AND del = 0");
 	q.bindValue(0, id);
 	execOrThrow(q, "read");
-	if (!q.next())
-		throw serviceError("unknown_reference", QObject::tr(
-			"No object with the id %1").arg(id));
-	bool ofCollection = types.contains(
+	bool exists = q.next();
+	bool ofCollection = exists && types.contains(
 			static_cast<enum pki_type>(q.value(0).toInt()));
 	/* before the type, so that a restricted identity learns nothing of
-	 * an object outside the scope */
+	 * an object outside the scope; the scope is read for a missing one
+	 * too, else the time would tell */
 	serviceError hidden(ofCollection ? outsideScope : "unknown_reference",
 		QObject::tr("No object with the id %1").arg(id));
 	QString cond = scopeCondition(collection, scope);
-	if (!cond.isEmpty() && ids(QString("SELECT items.id FROM items WHERE "
-			"items.id = ? AND %1").arg(cond), { id }).isEmpty())
+	if (!cond.isEmpty() && ids(QString("SELECT items.id FROM (SELECT ? "
+			"AS id) items WHERE %1").arg(cond), { id }).isEmpty())
 		throw hidden;
+	if (!exists)
+		throw serviceError("unknown_reference", QObject::tr(
+			"No object with the id %1").arg(id));
 	if (!ofCollection)
 		throw serviceError("wrong_object_type", QObject::tr(
 			"The object %1 is not in %2").arg(id).arg(collection));

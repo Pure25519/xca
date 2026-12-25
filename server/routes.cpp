@@ -117,8 +117,7 @@ void answer(httplib::Response &res, const JobResult &r)
 	case JobResult::queueFull:
 		res.set_header("Retry-After", "1");
 		problem(res, 503, "queue_full", QObject::tr("The job queue "
-			"of the database is full, or too many requests wait "
-			"for it; try again later"));
+			"of the database is full; try again later"));
 		return;
 	case JobResult::timedOut:
 		res.set_header("Retry-After", "1");
@@ -144,7 +143,6 @@ class Context
 	RoleHolder &roles;
 	AuthAudit &audit;
 	qint64 timeout;
-	WaitPlaces places;
 	/* a verification of the whole log is queued or running */
 	std::shared_ptr<std::atomic<bool>> verifying{
 				std::make_shared<std::atomic<bool>>(false) };
@@ -167,22 +165,12 @@ class Authorized
 };
 const char authorizationOld[] = "authorization_old";
 
-JobResult noPlace()
-{
-	JobResult r;
-	r.state = JobResult::queueFull;
-	return r;
-}
-
-/* A read for id on the worker, if a thread may wait for it */
-JobResult readFor(Context &ctx, Authorized &authorized, const Identity &id,
+/* A read on the worker */
+JobResult readFor(Context &ctx, Authorized &authorized,
 		std::function<QJsonObject()> job,
 		std::shared_ptr<std::atomic<bool>> givenUp =
 				std::make_shared<std::atomic<bool>>(false))
 {
-	std::shared_ptr<void> place = ctx.places.enter(id.actor);
-	if (!place)
-		return noPlace();
 	RoleHolder *holder = &ctx.roles;
 	JobResult r = ctx.worker.read([job = std::move(job), holder,
 			roles = authorized.roles, crls = authorized.crls]() {
@@ -241,15 +229,15 @@ DeniedEvent deniedEvent(const httplib::Request &req, const QString &code,
 }
 
 /* auth.denied for the request, then the problem. The answer waits for the
- * entry if a thread may wait for the worker. */
+ * entry, but not that of /v1/health, which has no share of the workers
+ * (connections.h). */
 void deny(Context &ctx, const httplib::Request &req, httplib::Response &res,
 		int status, const QString &code, const QString &detail,
 		const Identity &id, const Operation *op, const QString &reason,
 		const QVariantMap &extra = QVariantMap())
 {
-	std::shared_ptr<void> place = ctx.places.enter(id.actor);
 	ctx.audit.denied(deniedEvent(req, code, id, op, reason, extra),
-			bool(place));
+			req.path != "/v1/health");
 	problem(res, status, code, detail);
 }
 
@@ -354,8 +342,7 @@ bool caReference(const Operation &op, const httplib::Request &req,
 void reload(Context &ctx, const Identity &id, const httplib::Request &req,
 		httplib::Response &res)
 {
-	std::shared_ptr<void> place = ctx.places.enter(id.actor);
-	JobResult r = !place ? noPlace() : reloadConfiguration(ctx.worker, ctx.config, ctx.cas,
+	JobResult r = reloadConfiguration(ctx.worker, ctx.config, ctx.cas,
 			ctx.roles, id.actor, peerCertificate(sslOf(req)),
 			ctx.timeout);
 	if (r.state == JobResult::done && r.body.contains("invalid_config")) {
@@ -448,7 +435,7 @@ bool readOperation(Context &ctx, Authorized &authorized, const Operation &op,
 		    !queryInt(req, res, "after", 0, maxJsonInteger, 0, &after))
 			return true;
 		QString collection = params.value("collection");
-		r = readFor(ctx, authorized, id, [=]() {
+		r = readFor(ctx, authorized, [=]() {
 			return listObjectsJob(collection, scope, after,
 					int(limit));
 		});
@@ -456,20 +443,21 @@ bool readOperation(Context &ctx, Authorized &authorized, const Operation &op,
 		QString collection = params.value("collection");
 		bool ok = false;
 		qint64 item = params.value("id").toLongLong(&ok);
-		if (!ok || item < 1) {
+		/* above maxJsonInteger auth.denied cannot name it */
+		if (!ok || item < 1 || item > 9007199254740991LL) {
 			problem(res, 404, "unknown_reference", QObject::tr(
 				"No object with the id '%1'").arg(
 				params.value("id").left(64)));
 			return true;
 		}
-		r = readFor(ctx, authorized, id, [=]() {
+		r = readFor(ctx, authorized, [=]() {
 			return getObjectJob(collection, item, scope);
 		});
 		hideOutsideScope(ctx, op, req, id, scope, "unknown_reference",
 			QVariantMap{ { "item_id", item } }, &r);
 	} else if (o == "listProfiles" || o == "listPolicies") {
 		QString kind = o == "listProfiles" ? "profile" : "policy";
-		r = readFor(ctx, authorized, id, [=]() {
+		r = readFor(ctx, authorized, [=]() {
 			return listDocumentsJob(kind, scope);
 		});
 		if (r.state == JobResult::done) {
@@ -480,11 +468,11 @@ bool readOperation(Context &ctx, Authorized &authorized, const Operation &op,
 		QString kind = o == "getProfile" ? "profile" : "policy";
 		QString name = params.value(o == "getProfile" ? "profileId" :
 				"policyId");
-		r = readFor(ctx, authorized, id, [=]() {
+		r = readFor(ctx, authorized, [=]() {
 			return getDocumentJob(kind, name, scope);
 		});
 		hideOutsideScope(ctx, op, req, id, scope, "document_not_found",
-			QVariantMap{ { "name", name } }, &r);
+			QVariantMap{ { "name", name.left(128) } }, &r);
 	} else if (o == "exportIndex") {
 		QString h = req.has_param("hierarchy") ? QString::fromStdString(
 			req.get_param_value("hierarchy")) : QString("false");
@@ -495,11 +483,11 @@ bool readOperation(Context &ctx, Authorized &authorized, const Operation &op,
 			return true;
 		}
 		bool hierarchy = h == "true";
-		r = readFor(ctx, authorized, id, [=]() {
+		r = readFor(ctx, authorized, [=]() {
 			return indexJob(hierarchy, scope);
 		});
 	} else if (o == "listTokens") {
-		r = readFor(ctx, authorized, id, []() { return tokensJob(); });
+		r = readFor(ctx, authorized, []() { return tokensJob(); });
 		if (r.state == JobResult::done) {
 			jsonArray(res, r.body["slots"].toArray());
 			return true;
@@ -513,7 +501,7 @@ bool readOperation(Context &ctx, Authorized &authorized, const Operation &op,
 			return true;
 		}
 		auto one = std::make_shared<Verification>(ctx.verifying);
-		r = readFor(ctx, authorized, id, [one]() {
+		r = readFor(ctx, authorized, [one]() {
 			/* before the answer, not when the job is destroyed */
 			std::shared_ptr<void> end(nullptr, [one](void *) {
 				one->end();
@@ -539,7 +527,7 @@ bool readOperation(Context &ctx, Authorized &authorized, const Operation &op,
 		QString actor = id.actor;
 		auto lines = std::make_shared<QByteArray>();
 		auto givenUp = std::make_shared<std::atomic<bool>>(false);
-		r = readFor(ctx, authorized, id, [=]() {
+		r = readFor(ctx, authorized, [=]() {
 			return exportAuditJob(actor, after, limit, lines.get(),
 					*givenUp);
 		}, givenUp);
@@ -646,7 +634,7 @@ void run(Context &ctx, Authorized &authorized, const Operation &op,
 		 * ambiguous one: which it is, is only in auth.denied */
 		QString notThisCa = QObject::tr("The roles of %1 do not allow "
 				"%2 for this CA").arg(id.actor, op.id);
-		JobResult r = readFor(ctx, authorized, id, [=]() {
+		JobResult r = readFor(ctx, authorized, [=]() {
 			return caScopeJob(ref, issuerOf);
 		});
 		if (r.state == JobResult::failed &&
@@ -675,7 +663,7 @@ void run(Context &ctx, Authorized &authorized, const Operation &op,
 	if (op.id == "getStatus") {
 		QString actor = id.actor;
 		CaScope scope{ access.allCas, access.cas };
-		answer(res, readFor(ctx, authorized, id, [=]() {
+		answer(res, readFor(ctx, authorized, [=]() {
 			return statusJob(actor, scope);
 		}));
 		return;
@@ -786,8 +774,7 @@ void installRoutes(httplib::Server &srv, DbWorker &worker,
 	srv.set_keep_alive_max_count(size_t(limits.keepAliveMaxCount));
 
 	std::shared_ptr<Context> ctx(new Context{ worker, config,
-		operations, cas, roles, audit, limits.jobTimeoutS,
-		WaitPlaces(int(limits.workerThreads)) });
+		operations, cas, roles, audit, limits.jobTimeoutS });
 
 	srv.set_pre_routing_handler([ctx, limits](const httplib::Request &req,
 					httplib::Response &res) {
@@ -847,10 +834,7 @@ void installRoutes(httplib::Server &srv, DbWorker &worker,
 		}
 		if (!health && !loggedIn(sslOf(req), id.actor.toStdString())) {
 			/* no work without its login entry */
-			std::shared_ptr<void> place =
-						ctx->places.enter(id.actor);
-			JobResult r = place ? ctx->audit.login(id, peerOf(req)) :
-						noPlace();
+			JobResult r = ctx->audit.login(id, peerOf(req));
 			if (r.state != JobResult::done) {
 				answer(res, r);
 				return httplib::Server::HandlerResponse::Handled;

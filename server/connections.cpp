@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <cctype>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -174,6 +175,11 @@ class TlsServer::Connection
 	/* since when it waits for a worker */
 	Clock::time_point queued{};
 	size_t served{};
+	/* whose requests share the workers: the client certificate, without
+	 * one the peer group; set after the handshake */
+	std::string client{};
+	/* the whole header has arrived: it waits only for its share */
+	bool whole{};
 	/* plaintext read ahead of the parser, from offset on */
 	std::string buffer{};
 	size_t offset{};
@@ -343,6 +349,8 @@ class TlsServer::Front final : public httplib::TaskQueue
 		: server(s),
 		  headerCap(std::max<size_t>(2 * s.headerMax, 65536)),
 		  readTimeout(s.read_timeout_sec_),
+		  maxRequests(s.threads > 2 ? s.threads - 1 : s.threads),
+		  maxPerClient(s.threads > 2 ? s.threads / 2 : s.threads),
 		  maxCredit(s.read_timeout_sec_ *
 				  time_t((2 * s.threads + s.queue - 1) /
 					 s.threads)),
@@ -554,6 +562,43 @@ class TlsServer::Front final : public httplib::TaskQueue
 		cv.notify_one();
 	}
 
+	/* Whether a worker may take c now: a request within the share of its
+	 * client, and one worker stays free for the handshakes, the headers
+	 * and /v1/health (BTD-156). The mutex is held */
+	bool mayRun(const Connection &c) const
+	{
+		if (!c.whole)
+			return true;
+		auto it = running.find(c.client);
+		return requests < maxRequests &&
+			(it == running.end() || it->second < maxPerClient);
+	}
+	Held::iterator nextLocked()
+	{
+		return std::find_if(ready.begin(), ready.end(),
+			[this](const std::unique_ptr<Connection> &c) {
+				return mayRun(*c);
+			});
+	}
+	/* the mutex is held */
+	void beginRequest(const Connection &c)
+	{
+		requests++;
+		running[c.client]++;
+	}
+	void endRequest(const Connection &c)
+	{
+		{
+			std::lock_guard<std::mutex> lock(mutex);
+			requests--;
+			auto it = running.find(c.client);
+			if (!--it->second)
+				running.erase(it);
+		}
+		/* a request that waited for its share may run now */
+		cv.notify_all();
+	}
+
 	/* the gate thread */
 	void loop()
 	{
@@ -645,12 +690,16 @@ class TlsServer::Front final : public httplib::TaskQueue
 			{
 				std::unique_lock<std::mutex> lock(mutex);
 				cv.wait(lock, [this]() {
-					return stopping || !ready.empty();
+					return stopping ||
+						nextLocked() != ready.end();
 				});
 				if (stopping)
 					return;
-				c = std::move(ready.front());
-				ready.pop_front();
+				Held::iterator it = nextLocked();
+				c = std::move(*it);
+				ready.erase(it);
+				if (c->whole)
+					beginRequest(*c);
 			}
 			/* the wait for a worker is the server's time, not the
 			 * peer's. Limited: a peer that sends a byte at a time
@@ -674,6 +723,10 @@ class TlsServer::Front final : public httplib::TaskQueue
 	/* on a worker: bytes have arrived (or room to send) */
 	void run(std::unique_ptr<Connection> c)
 	{
+		if (c->whole) {
+			answer(std::move(c), true);
+			return;
+		}
 		ERR_clear_error();
 		if (c->state == Connection::handshake) {
 			int r = SSL_accept(c->ssl);
@@ -691,8 +744,9 @@ class TlsServer::Front final : public httplib::TaskQueue
 			}
 			/* without a certificate it stays evictable while it
 			 * waits */
-			c->certificate =
-				SSL_get0_peer_certificate(c->ssl) != nullptr;
+			X509 *cert = SSL_get0_peer_certificate(c->ssl);
+			c->certificate = cert != nullptr;
+			c->client = clientOf(cert, c->group);
 			c->events = POLLIN;
 			expire(*c, readTimeout);
 			if (!SSL_has_pending(c->ssl)) {
@@ -744,7 +798,33 @@ class TlsServer::Front final : public httplib::TaskQueue
 		}
 	}
 
-	/* on a worker, in the state request: one request */
+	static std::string clientOf(X509 *cert, const std::string &group)
+	{
+		unsigned char md[EVP_MAX_MD_SIZE];
+		unsigned int len = 0;
+		if (!cert || !X509_digest(cert, EVP_sha256(), md, &len))
+			return "peer:" + group;
+		return "cert:" + std::string(
+				reinterpret_cast<const char *>(md), len);
+	}
+
+	/* A /v1/health without a body: its answer waits for nothing, so it
+	 * needs no share of the workers */
+	static bool isHealth(const Connection &c)
+	{
+		std::string head = c.buffer.substr(0,
+					c.buffer.find("\r\n\r\n"));
+		if (head.compare(0, 15, "GET /v1/health ") &&
+		    head.compare(0, 16, "HEAD /v1/health "))
+			return false;
+		std::transform(head.begin(), head.end(), head.begin(),
+			[](unsigned char ch) { return char(std::tolower(ch)); });
+		return head.find("\ncontent-length") == std::string::npos &&
+			head.find("\ntransfer-encoding") == std::string::npos;
+	}
+
+	/* on a worker, in the state request: the header, then the request if
+	 * its client has a share left */
 	void serve(std::unique_ptr<Connection> c)
 	{
 		Collected got = collect(*c);
@@ -756,6 +836,23 @@ class TlsServer::Front final : public httplib::TaskQueue
 			drop(std::move(c));
 			return;
 		}
+		bool counted = !isHealth(*c);
+		if (counted) {
+			std::lock_guard<std::mutex> lock(mutex);
+			c->whole = true;
+			if (!stopping && !mayRun(*c)) {
+				queueLocked(std::move(c));
+				return;
+			}
+			beginRequest(*c);
+		}
+		answer(std::move(c), counted);
+	}
+
+	/* on a worker: one request with its whole header; counted: it has a
+	 * share, which ends here */
+	void answer(std::unique_ptr<Connection> c, bool counted)
+	{
 		Stream strm(*c, stopPipe[0], stopping, writeTimeout);
 		/* also after a long wait for this worker the bytes that are
 		 * there are read */
@@ -771,6 +868,9 @@ class TlsServer::Front final : public httplib::TaskQueue
 					req.ssl = c->ssl;
 				});
 		});
+		c->whole = false;
+		if (counted)
+			endRequest(*c);
 		c->served++;
 		if (!ok || closed || last || stopping) {
 			drop(std::move(c));
@@ -799,6 +899,10 @@ class TlsServer::Front final : public httplib::TaskQueue
 	/* more without the end of a header is not a request */
 	const size_t headerCap;
 	const std::chrono::seconds readTimeout;
+	/* the workers all requests, and those of one client, may hold. With
+	 * one or two workers there is no share */
+	const size_t maxRequests;
+	const size_t maxPerClient;
 	const std::chrono::seconds maxCredit;
 	const std::chrono::seconds writeTimeout;
 	const std::chrono::seconds idleTimeout;
@@ -818,6 +922,9 @@ class TlsServer::Front final : public httplib::TaskQueue
 	/* by peerGroup(), and all of them */
 	std::map<std::string, size_t> peers{};
 	size_t open{};
+	/* the requests that have a worker, all and by client */
+	size_t requests{};
+	std::map<std::string, size_t> running{};
 	unsigned long long numbers{};
 
 	std::thread gate{};

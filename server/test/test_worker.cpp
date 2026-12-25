@@ -10,7 +10,6 @@
 #include <future>
 #include <stdexcept>
 #include <thread>
-#include <vector>
 #include <unistd.h>
 
 #include <QElapsedTimer>
@@ -110,8 +109,6 @@ class test_worker: public QObject
 	void stopEndsAfterAFailedKeptJob();
 	void tickDoesNotWait();
 	void refusalWithoutPlaceIsCounted();
-	void places();
-	void placesTurnOver();
 };
 
 /* a stop runs the queued audit entries, in order, and refuses the rest */
@@ -233,61 +230,6 @@ void test_worker::refusalWithoutPlaceIsCounted()
 	worker.call([]() { return QJsonObject(); }, 0, true);
 	QCOMPARE(err.text().count("(rate_limited_total)"), 1);
 	worker.shutdown([]() { return QJsonObject(); });
-}
-
-/* the threads that may wait: all but one, half of them for one identity */
-void test_worker::places()
-{
-	const std::chrono::milliseconds patience(200);
-	WaitPlaces p(8, patience);
-	QList<std::shared_ptr<void>> held;
-	for (int i = 0; i < 4; i++) {
-		held << p.enter("a");
-		QVERIFY(held.last());
-	}
-	QVERIFY(!p.enter("a"));
-	for (int i = 0; i < 3; i++) {
-		held << p.enter("b");
-		QVERIFY(held.last());
-	}
-	QVERIFY(!p.enter("b"));
-	QVERIFY(!p.enter("c"));
-	held.removeFirst();
-	QVERIFY(p.enter("a"));
-	/* one thread: it has to wait */
-	WaitPlaces one(1, patience);
-	std::shared_ptr<void> place = one.enter("a");
-	QVERIFY(place);
-	QVERIFY(!one.enter("b"));
-	place.reset();
-	QVERIFY(one.enter("b"));
-}
-
-/* many requests at once are served one after the other while the jobs are
- * fast; once a job is slow, a request without a place is refused at once */
-void test_worker::placesTurnOver()
-{
-	WaitPlaces p(4, std::chrono::seconds(10));
-	std::atomic<int> served{ 0 };
-	std::vector<std::thread> threads;
-	for (int i = 0; i < 30; i++)
-		threads.emplace_back([&p, &served]() {
-			std::shared_ptr<void> place = p.enter("a");
-			std::this_thread::sleep_for(
-					std::chrono::milliseconds(5));
-			served += place ? 1 : 0;
-		});
-	for (std::thread &t : threads)
-		t.join();
-	QCOMPARE(served.load(), 30);
-
-	WaitPlaces slow(2, std::chrono::seconds(1));
-	std::shared_ptr<void> place = slow.enter("a");
-	std::this_thread::sleep_for(std::chrono::milliseconds(1100));
-	QElapsedTimer t;
-	t.start();
-	QVERIFY(!slow.enter("b"));
-	QVERIFY2(t.elapsed() < 500, qPrintable(QString::number(t.elapsed())));
 }
 
 QTEST_GUILESS_MAIN(test_worker)

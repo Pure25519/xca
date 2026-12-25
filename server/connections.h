@@ -30,6 +30,14 @@
  *                  refused one is answered without it, the role check comes
  *                  after it), and for the peer to take the response. After
  *                  each request the connection goes behind those that wait.
+ *                  With three or more workers at most worker_threads - 1
+ *                  of them handle requests, half of worker_threads those
+ *                  of one client (its certificate, without one its peer);
+ *                  a request beyond that waits in the queue and holds no
+ *                  worker. So one client whose requests wait for the
+ *                  database stops neither the handshakes nor /v1/health,
+ *                  which is not counted (BTD-156). With one or two workers
+ *                  it can.
  *                  A refused handshake does not wait for the DB worker,
  *                  which writes its auth.denied entry
  *

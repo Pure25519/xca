@@ -497,6 +497,17 @@ for c in "item_id $B_LEAF ca_scope" "name 'b-profile' ca_scope" \
     # shellcheck disable=SC2086
     [ "$(denials $c)" -ge 1 ] || fail "no auth.denied for $c"
 done
+# an id the canonical JSON of the log cannot hold is no entry that gets lost
+get "$R/h-big" scoped /v1/certificates/9007199254740992
+expect "an id above 2^53 - 1" "$R/h-big" 404 unknown_reference
+# the client chooses the name of a missing document: only its start is logged
+LONG=$(printf 'n%.0s' $(seq 1 1000))
+get "$R/h-long" scoped "/v1/profiles/$LONG"
+expect "a long name" "$R/h-long" 404 document_not_found
+names() { sql "SELECT MAX(LENGTH(json_extract(CAST(params AS TEXT), '\$.name'))) FROM audit_log WHERE action = 'auth.denied' AND json_extract(CAST(params AS TEXT), '\$.name') LIKE 'nnn%'"; }
+for _ in $(seq 1 60); do [ "$(names)" = 128 ] && break; sleep 0.5; done
+[ "$(names)" = 128 ] || fail "the name of a missing document in auth.denied has $(names) characters, expected 128"
+grep -q 'audit_entry_lost' "$WORK"/srv/*.err && fail "an auth.denied was lost: $(grep -h audit_entry_lost "$WORK"/srv/*.err)"
 ok "C3 documents bound to a CA, one answer for hidden and missing"
 
 # === D. the audit log ===================================================================
@@ -693,7 +704,7 @@ ok "E the database worker is busy"
 # open <n> <cert>: a kept connection that has its auth.login; say <n> <target>: a
 # request on it; hangup <n>
 open() {
-    rm -f "$WORK/pipe$1"
+    rm -f "$WORK/pipe$1" "$R/open$1"
     mkfifo "$WORK/pipe$1"
     timeout 90 "$OPENSSL" s_client -quiet -connect "127.0.0.1:$PORT" -CAfile "$P/ca.pem" \
         -cert "$P/$2.pem" -key "$P/$2.key" < "$WORK/pipe$1" > "$R/open$1" 2> /dev/null &
@@ -730,7 +741,7 @@ conf 7 ca-admin
 start places
 # the lock is waited for at most 10 s
 hold 8
-# four threads: three may wait, two of them for one identity
+# four threads: three for requests, two of them for one client
 jobs=""
 for i in $(seq 1 8); do
     get "$R/place$i" auditor /v1/status &
@@ -742,19 +753,16 @@ get "$R/place-health" admin /v1/health
 expect "health while reads wait" "$R/place-health" 200
 [ $(($(date +%s) - t0)) -le 2 ] || fail "waiting reads held every thread: health after $(($(date +%s) - t0)) s"
 get "$R/place-admin" admin /v1/status
-expect "another identity has a place" "$R/place-admin" 200
+expect "another client has a thread" "$R/place-admin" 200
 # shellcheck disable=SC2086
 wait $jobs "$hold"
-full=0
+late=0
 for i in $(seq 1 8); do
-    code_is "$R/place$i" queue_full || continue
-    full=$((full + 1))
-    [ "$(header "$R/place$i" retry-after)" = 1 ] || fail "queue_full without Retry-After"
+    code_is "$R/place$i" job_timeout && late=$((late + 1)) && continue
+    expect "read $i after the wait" "$R/place$i" 200
 done
-[ "$full" = 6 ] || fail "$full of 8 requests of one identity had no place, expected 6"
-get "$R/place-free" auditor /v1/status
-expect "the places are free again" "$R/place-free" 200
-ok "F1 places of the waiting threads"
+[ "$late" -le 2 ] || fail "$late of 8 requests of one client had a thread, expected 2"
+ok "F1 one client leaves threads to the others"
 
 # one verification of the whole log at a time
 open 4 auditor
@@ -777,7 +785,7 @@ hangup 5
 # an export that has started when its caller gives up records that
 open 4 auditor
 given_up() { sql "SELECT COUNT(*) FROM audit_log WHERE action = 'audit.export' AND result = 'failure' AND error_code = 'job_timeout'"; }
-hold 9
+hold 8
 say 4 "/v1/audit?limit=2"
 wait "$hold"
 for _ in $(seq 1 60); do [ "$(given_up)" -ge 1 ] && break; sleep 0.5; done

@@ -21,7 +21,10 @@
  * has crl_expiration of a CA whose CRLs are outside; its counters
  * (certificate_count, use_count) count the visible objects only, and the
  * comment of a key or request, where XCA writes the names of the CAs that
- * signed it, is empty. Tokens and the audit log
+ * signed it, is empty. Two values stay as they
+ * are: signed of a request, which is also true if another CA signed it, and
+ * the name of a key, which the GUI takes from the certificate a public key
+ * came from. Tokens and the audit log
  * belong to no CA and are not filtered: routes.cpp refuses them for a
  * restricted identity (ca_scope_unfiltered).
  *
