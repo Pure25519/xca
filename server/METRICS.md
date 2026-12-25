@@ -44,7 +44,7 @@ Labels hold ids, serials and fingerprints, never a subject or a name.
 |---|---|---|---|
 | `xca_audit_entries_total` | counter | `action`, `channel`, `result` | entries of the audit log |
 | `xca_issuances_total` | counter | `channel` | `certificate.issue` and `certificate.renew` with result `success` |
-| `xca_revocations_total` | counter | `channel` | `certificate.revoke` with result `success` |
+| `xca_revocations_total` | counter | `channel` | `certificate.revoke` with result `success`, without the entries that repeat one of the log (`restored_from` is `sibling` or `audit`: a renewed CA takes over the revocations of its predecessor) |
 | `xca_errors_total` | counter | `channel`, `action` | entries with result `failure` or `denied` |
 | `xca_ca_certificate_expiry_seconds` | gauge | `ca_id`, `fingerprint` | seconds until a CA certificate expires (negative: expired) |
 | `xca_certificate_expiry_seconds` | gauge | `ca_id` (issuer), `serial`, `fingerprint` | the same for every certificate, only up to `metrics.certificates_max` certificates |

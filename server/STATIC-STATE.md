@@ -115,7 +115,7 @@ on a volume of one host (one Docker host for the container).
 
 | State | Where | Status |
 |---|---|---|
-| Audit counters, last counted seq, time of the last count (`Metrics::audit`, `auditSeq`, `auditAt`) | `server/metrics.cpp` | only touched on the DB worker (`databaseText()` runs in a worker job) |
+| Audit counters, last counted seq, time of the last count (`Metrics::audit`, `restored`, `auditSeq`, `auditAt`) | `server/metrics.cpp` | only touched on the DB worker (`databaseText()` runs in a worker job) |
 | Request latency histograms (`Metrics::latency`) | `server/metrics.cpp` | thread-safe: under `latencyMutex`; pool threads write, the metrics request reads |
 | Calls of the worker by how they ended (`DbWorker::ended`) | `server/worker.h` | thread-safe: `std::atomic` counters |
 | Readiness (`Readiness::started`, `pending`) | `server/health.cpp` | thread-safe: `std::atomic`; `pending` lets one readiness job wait at a time |

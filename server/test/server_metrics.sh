@@ -99,7 +99,9 @@ done
 cli sign short --ca "Metrics CA A" --validity P5D || die "sign short: $(cat "$WORK/cli.err")"
 cli sign gone --ca "Metrics CA A" --validity P3D || die "sign gone: $(cat "$WORK/cli.err")"
 cli revoke gone --reason superseded || die "revoke gone: $(cat "$WORK/cli.err")"
-cli sign expired --ca "Metrics CA A" --not-before 2025-01-01T00:00:00Z --not-after 2025-02-01T00:00:00Z ||
+# expired when the server starts: a certificate cannot start before its CA
+EXPIRES=$(($(date +%s) + 20))
+cli sign expired --ca "Metrics CA A" --not-after "$(date -u -d "@$EXPIRES" +%Y-%m-%dT%H:%M:%SZ)" ||
     die "sign expired: $(cat "$WORK/cli.err")"
 cli renew "Metrics CA A" --name "Metrics CA A 2" || die "renew: $(cat "$WORK/cli.err")"
 cli sign second --ca "Metrics CA A 2" || die "sign second: $(cat "$WORK/cli.err")"
@@ -170,6 +172,7 @@ stop() {
     [ "$rc" -eq 0 ] || fail "xca-server exit $rc after SIGTERM: $(cat "$WORK/server.err")"
 }
 
+while [ "$(date +%s)" -le "$EXPIRES" ]; do sleep 1; done
 config 100 > "$WORK/xca-server.json" || die "no configuration"
 start
 send "$R/status" admin /v1/status

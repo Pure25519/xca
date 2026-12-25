@@ -50,6 +50,8 @@ class Metrics
 	/* the audit counters; on the DB worker only */
 	using Key = std::tuple<QString, QString, QString>;  // action, channel, result
 	std::map<Key, qint64> audit{};
+	/* certificate.revoke entries that repeat another one, by channel */
+	std::map<QString, qint64> restored{};
 	qint64 auditSeq{};
 	bool auditCounted{};
 	std::chrono::steady_clock::time_point auditAt{};

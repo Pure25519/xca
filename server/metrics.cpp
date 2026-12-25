@@ -90,10 +90,14 @@ void Metrics::refreshAudit()
 	if (last < auditSeq) {
 		/* another database or a rewritten log: count again */
 		audit.clear();
+		restored.clear();
 		auditSeq = 0;
 	}
 	/* the log is append-only: only the entries after the last count */
-	SQL_PREPARE(q, "SELECT action, channel, result, COUNT(*), MAX(seq) "
+	SQL_PREPARE(q, "SELECT action, channel, result, COUNT(*), MAX(seq), "
+		"SUM(CASE WHEN action = 'certificate.revoke' AND "
+		"(params LIKE '%\"restored_from\":\"sibling\"%' OR "
+		"params LIKE '%\"restored_from\":\"audit\"%') THEN 1 ELSE 0 END) "
 		"FROM audit_log WHERE seq > ? GROUP BY action, channel, result");
 	q.bindValue(0, auditSeq);
 	execOrThrow(q, "audit counters");
@@ -102,6 +106,8 @@ void Metrics::refreshAudit()
 		Key k{ q.value(0).toString(), q.value(1).toString(),
 			q.value(2).toString() };
 		audit[k] += q.value(3).toLongLong();
+		if (std::get<2>(k) == "success")
+			restored[std::get<1>(k)] += q.value(5).toLongLong();
 		seen = std::max(seen, q.value(4).toLongLong());
 	}
 	auditSeq = seen;
@@ -137,13 +143,18 @@ QString Metrics::databaseText()
 		if (result != "success")
 			errors[{ channel, action }] += e.second;
 	}
+	/* rows copied to another generation of the CA or repaired from the
+	 * log: these revocations are in the log already (IssuerState) */
+	for (auto &e : revoked)
+		e.second -= restored[e.first];
 	family(out, "xca_issuances_total", "counter",
 		"Certificates issued, by channel (audit actions certificate.issue and certificate.renew).");
 	for (const auto &e : issued)
 		out << QString("xca_issuances_total{channel=%1} %2")
 			.arg(label(e.first)).arg(e.second);
 	family(out, "xca_revocations_total", "counter",
-		"Certificates revoked, by channel (audit action certificate.revoke).");
+		"Certificates revoked, by channel (audit action certificate.revoke, "
+		"without copies for other generations of a CA).");
 	for (const auto &e : revoked)
 		out << QString("xca_revocations_total{channel=%1} %2")
 			.arg(label(e.first)).arg(e.second);
