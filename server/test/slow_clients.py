@@ -238,14 +238,30 @@ def proven(src):
     return c
 
 
+def sockets(server):
+    """How many sockets the server process holds, whatever their state."""
+    n = 0
+    for fd in os.listdir("/proc/%d/fd" % server.pid):
+        try:
+            n += os.readlink("/proc/%d/fd/%s" % (server.pid, fd)).startswith("socket:")
+        except OSError:
+            pass  # closed meanwhile
+    return n
+
+
 def settle():
     """Waits until the server has closed every connection; the client has
-    closed them all. A closed connection is counted until a worker has read
-    its end. The pause covers the server between close() and its count."""
-    server = endpoint(("127.0.0.1", PORT))
+    closed them all. A closed connection is counted until a worker has handled
+    its end. Two conditions: /proc/net/tcp shows the ones the server has not
+    accepted yet, but not one whose client answered the alert of a broken
+    handshake with a reset, while the server still writes its auth.denied
+    entry; the server's own descriptors show that one. The pause covers the
+    server between close() and its count."""
+    end = endpoint(("127.0.0.1", PORT))
     # established, or closed by the client only
-    wait(lambda: not any(local == server and state in ("01", "08")
-                         for local, _, state, _, _ in tcp_table()),
+    wait(lambda: not any(local == end and state in ("01", "08")
+                         for local, _, state, _, _ in tcp_table()) and
+         sockets(server) <= 1,
          "the server closed the connections of the last check")
     time.sleep(0.1)
 
