@@ -76,8 +76,9 @@ static ProfileStore::Document read(XSqlQuery &q, const QString &kind)
 /* The stored policy as rules. One that an earlier build stored with a
  * mistake is refused wherever it would decide (BTD-347); show(), update(),
  * retire() and unassign() do not ask for it. */
-static Policy usablePolicy(const ProfileStore::Document &d)
+Policy ProfileStore::policy(const QString &name)
 {
+	Document d = show("policy", name);
 	try {
 		return Policy::fromJson(d.document);
 	} catch (serviceError &err) {
@@ -421,7 +422,7 @@ void ProfileStore::assign(const ServiceContext &ctx, pki_x509 *ca,
 			if (kind == "profile")
 				signatureFits(show(kind, name).document, ca);
 			else
-				usablePolicy(show(kind, name));
+				policy(name);
 		}, ca);
 }
 
@@ -438,7 +439,7 @@ void ProfileStore::assignToProfile(const ServiceContext &ctx,
 {
 	setAssigned(ctx, "profile", profile, "policy", policy, true, [&]() {
 		show("profile", profile);
-		usablePolicy(show("policy", policy));
+		ProfileStore::policy(policy);
 	});
 }
 
@@ -508,21 +509,28 @@ void ProfileStore::inherit(const ServiceContext &ctx, const pki_x509 *from,
 	}
 }
 
+QStringList ProfileStore::policyNamesFor(const pki_x509 *ca,
+		const QString &profile)
+{
+	QStringList names;
+	if (!ca)
+		return names;
+	names = assigned(ca, "policy");
+	if (!profile.isEmpty())
+		names += assignedTo("profile", profile, "policy");
+	names.removeDuplicates();
+	names.removeIf([](const QString &name) {
+		return show("policy", name).retired;
+	});
+	return names;
+}
+
 QList<Policy> ProfileStore::policiesFor(const pki_x509 *ca,
 		const QString &profile)
 {
 	QList<Policy> policies;
-	if (!ca)
-		return policies;
-	QStringList names = assigned(ca, "policy");
-	if (!profile.isEmpty())
-		names += assignedTo("profile", profile, "policy");
-	names.removeDuplicates();
-	for (const QString &name : names) {
-		Document p = show("policy", name);
-		if (!p.retired)
-			policies << usablePolicy(p);
-	}
+	for (const QString &name : policyNamesFor(ca, profile))
+		policies << policy(name);
 	return policies;
 }
 

@@ -105,6 +105,11 @@ namespace ProfileStore
 	 * stored profile, to the profile; retired ones are left out. Empty
 	 * before bxc_schema 4 or without assignments: today's behaviour. */
 	QList<Policy> policiesFor(const pki_x509 *ca, const QString &profile);
+	/* their names, also of a policy that policiesFor() refuses */
+	QStringList policyNamesFor(const pki_x509 *ca, const QString &profile);
+	/* The newest version as rules; invalid_policy with the policy and the
+	 * member if it was stored with a mistake (BTD-347) */
+	Policy policy(const QString &name);
 
 	pki_x509 *issue(const ServiceContext &ctx, pki_x509 *ca,
 			const QString &profile, pki_x509req *request,

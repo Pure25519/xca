@@ -80,6 +80,7 @@ class test_service_names : public ServiceTestCase
 	void ruleBoundaries();
 	void spellings_data();
 	void spellings();
+	void uncheckableNames();
 };
 
 IssuanceSpec test_service_names::caSpec(const QString &cn, pki_x509 *signer)
@@ -674,7 +675,23 @@ void test_service_names::spellings_data()
 	const char *urn = R"({"type":"prefix","value":"urn:bxc:lab"})";
 	row("uri", urn, "URI:URN:BXC:lab", denied, "");
 	row("uri", urn, "URI:urn:bxc:lab:1", denied, no);
-	row("uri", urn, "URI:urn:bxc:LAB", "", no);
+	row("uri", urn, "URI:urn:bxc:LAB", denied, no);
+	row("uri", urn, "URI:urn:bxc%3Alab", no, no);
+	const char *one = R"({"type":"exact","value":"urn:bxc:one"})";
+	for (const char *same : { "urn:bxc:one?=a", "urn:bxc:one?+a",
+			"urn:bxc:one#f", "urn:bxc:ONE" })
+		row("uri", one, QString("URI:") + same, denied, no);
+	row("uri", one, "URI:urn:bxc:one2", "", no);
+	const char *port = R"({"type":"prefix","value":"opc.tcp://plc1:4840"})";
+	row("uri", port, "URI:opc.tcp://plc1:4840/x", denied, "");
+	row("uri", port, "URI:opc.tcp://plc1:4841/", "", no);
+	row("uri", port, "URI:opc.tcp://plc10:4840/", "", no);
+	/* a URI that hides its host from a host rule */
+	const char *sub = R"({"type":"host-subtree","value":"evil.com"})";
+	for (const char *hidden : { "sip:evil.com", "mailto:a@evil.com",
+			"file:////evil.com/x", "view-source:https://evil.com/" })
+		row("uri", sub, QString("URI:") + hidden, denied, no);
+	row("uri", sub, "URI:urn:evil:com", "", no);
 	const char *all = R"({"type":"prefix","value":"https://"})";
 	row("uri", all, "URI:HTTPS://a.org/", denied, "");
 
@@ -690,6 +707,8 @@ void test_service_names::spellings_data()
 	row("dn", cn, "CN:Evil Corp", denied, "");
 	row("dn", cn, "CN:EVIL CORP", denied, no);
 	row("dn", cn, QString::fromUtf8("CN:Evil\u00a0Corp"), no, no);
+	row("dn", cn, QString::fromUtf8("CN:\ufeffEvil Corp"), no, no);
+	row("dn", cn, QString::fromUtf8("CN:\uff25vil Corp"), denied, no);
 	const char *re = R"({"type":"pattern","pattern":"evil.*"})";
 	row("dn", re, "CN:evil corp", denied, "");
 	row("dn", re, "CN:Evil corp", denied, no);
@@ -728,6 +747,58 @@ void test_service_names::spellings()
 				QJsonObject{ { "CN", rules } } : rules } } } });
 		QCOMPARE(attempt(spec), QString(list) == "deny" ? deny : allow);
 	}
+}
+
+/* BTD-347: what cannot be decided is refused. The request checks stop
+ * these before a policy sees them, so Policy::check() gets them here. */
+void test_service_names::uncheckableNames()
+{
+	auto policy = [](const QJsonObject &names) {
+		return Policy::fromJson(QJsonObject{
+			{ "schema", "urn:bxc-pki:schema:policy:v1" },
+			{ "id", "uncheckable" }, { "description", "BTD-347" },
+			{ "names", names } });
+	};
+	auto code = [](const Policy &p, X509 *x) {
+		pki_x509 cert(x);
+		try {
+			p.check(IssuanceSpec(), &cert, {});
+		} catch (serviceError &err) {
+			return err.code;
+		}
+		return QString();
+	};
+	auto withCn = [](const QByteArray &cn) {
+		X509 *x = X509_new();
+		X509_NAME *n = X509_NAME_new();
+		X509_NAME_add_entry_by_NID(n, NID_commonName, V_ASN1_UTF8STRING,
+			(const unsigned char *)cn.constData(), cn.size(), -1, 0);
+		X509_set_subject_name(x, n);
+		X509_NAME_free(n);
+		return x;
+	};
+	auto cn = [&](const char *list, const char *pattern) {
+		return policy({ { "dn", QJsonObject{ { "CN", QJsonObject{
+			{ list, QJsonArray{ QJsonObject{ { "type", "pattern" },
+				{ "pattern", pattern } } } } } } } } });
+	};
+	/* the evaluation runs into the step limit */
+	QByteArray slow = QByteArray(60, 'a');
+	QCOMPARE(code(cn("deny", "(a+)+[bc]"), withCn(slow)),
+		QString("policy_name_denied"));
+	QCOMPARE(code(cn("allow", "(a+)+[bc]|.*"), withCn(slow)),
+		QString("policy_name_not_allowed"));
+
+	/* a subjectAltName that does not decode */
+	X509 *x = withCn("plc1");
+	ASN1_OCTET_STRING *o = ASN1_OCTET_STRING_new();
+	ASN1_OCTET_STRING_set(o, (const unsigned char *)"\x30\x06\x86\x04", 4);
+	X509_EXTENSION *e = X509_EXTENSION_create_by_NID(nullptr,
+				NID_subject_alt_name, 0, o);
+	QVERIFY(X509_add_ext(x, e, -1));
+	X509_EXTENSION_free(e);
+	ASN1_OCTET_STRING_free(o);
+	QCOMPARE(code(cn("deny", "evil"), x), QString("policy_name_not_allowed"));
 }
 
 XCA_SERVICE_TEST_MAIN(test_service_names)

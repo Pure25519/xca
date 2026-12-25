@@ -215,6 +215,8 @@ void test_service_profile_store::faultyStoredPolicy()
 	QCOMPARE(e.last().result, QString("failure"));
 	QCOMPARE(e.last().errorCode, QString("invalid_policy"));
 	QVERIFY(!e.last().params.contains("policy_result"));
+	QCOMPARE(e.last().params["policies"].toString(),
+		QString("ot-lab-names"));
 	QVERIFY(refused([&]() {
 		ProfileStore::assign(ctx, other, "policy", "ot-lab-names"); }));
 	ProfileStore::importFile(ctx, "profile",

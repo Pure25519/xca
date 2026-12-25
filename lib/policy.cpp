@@ -11,6 +11,7 @@
 #include <QJsonDocument>
 #include <QMap>
 #include <QRegularExpression>
+#include <QStringDecoder>
 #include <QSet>
 
 #include <openssl/err.h>
@@ -163,13 +164,14 @@ static void regex(const QJsonValue &v, const QString &where)
 {
 #define ESCAPE "\\\\([dDwWsSbBtnrfv^$\\\\.*+?()\\[\\]{}|/-]|x[0-9A-Fa-f]{2})"
 	QString pattern = string(v, where);
-	QRegularExpression re(pattern);
+	if (!QRegularExpression(pattern).isValid())
+		throw invalid(where, tr("it is no regular expression"));
 	if (!full("(" ESCAPE
 		"|\\[\\^?(" ESCAPE "|[^\\[\\]\\\\])+\\]"
 		"|\\((?!\\*|\\?(?![:=!]))"
-		"|[*+?}](?!\\+)"
-		"|[^\\\\(\\[*+?}])*", pattern) || !re.isValid())
-		throw invalid(where, tr("it is no regular expression"));
+		"|([*+?]|\\{[0-9]+(,[0-9]*)?\\})(?!\\+)"
+		"|[^\\\\(\\[*+?{}])*", pattern))
+		throw invalid(where, tr("the regular expression uses syntax that ECMA-262 and PCRE2 do not share (inline option, Unicode or POSIX class, back reference, look-behind)"));
 #undef ESCAPE
 }
 
@@ -315,6 +317,14 @@ struct Name {
 	NameForm normal{};
 };
 
+/* UTF-8 as it is: QString::fromUtf8() drops a leading U+FEFF */
+QString decode(const char *utf8, int len)
+{
+	return QStringDecoder(QStringDecoder::Utf8,
+		QStringDecoder::Flag::ConvertInitialBom).decode(
+		QByteArrayView(utf8, len));
+}
+
 QString ia5(const ASN1_IA5STRING *s)
 {
 	return QString::fromLatin1((const char *)ASN1_STRING_get0_data(s),
@@ -390,17 +400,26 @@ bool fullMatch(const QString &pattern, const QString &value, bool deny,
 	return m.isValid() ? m.hasMatch() : deny;
 }
 
-/* Where the case may matter to one reader and not to another, a deny rule
- * ignores it and an allow rule takes the value as written (BTD-347) */
+/* Where the case or a compatibility character (full-width letter,
+ * superscript) may matter to one reader and not to another, a deny rule
+ * ignores the difference and an allow rule takes the value as written
+ * (BTD-347) */
+QString compatible(const QString &s)
+{
+	return s.normalized(QString::NormalizationForm_KC);
+}
+
 bool same(const QString &a, const QString &b, bool deny)
 {
-	return deny ? a.toCaseFolded() == b.toCaseFolded() : a == b;
+	return deny ? compatible(a).toCaseFolded() ==
+		compatible(b).toCaseFolded() : a == b;
 }
 
 bool patternMatch(const QString &pattern, const QString &value, bool deny)
 {
 	return fullMatch(pattern, value, deny, false) ||
-		(deny && fullMatch(pattern, value, deny, true));
+		(deny && (fullMatch(pattern, value, deny, true) ||
+			  fullMatch(pattern, compatible(value), deny, true)));
 }
 
 /* The rule values of hosts are normal forms (Policy::fromJson()) */
@@ -463,17 +482,34 @@ bool uriMatch(const QJsonObject &r, const NameForm &uri, bool deny)
 {
 	QString type = r["type"].toString();
 	QString value = r["value"].toString();
+	/* sip:evil.com, mailto:, file:////evil.com: a host this form does not
+	 * show. Only a URN has none */
+	if (deny && type.startsWith("host") && uri.host.isEmpty() &&
+	    !uri.text.startsWith("urn:"))
+		return true;
 	if (type == "host")
 		return uri.host == value;
 	if (type == "host-subtree")
 		return inSubtree(uri.host, value);
 	value = NameForm::ofUri(value, type == "prefix").text;
+	if (deny) {
+		value = value.toLower();
+		QString text = uri.text.toLower();
+		if (type == "prefix")
+			return text.startsWith(value);
+		/* the fragment names a part of the same resource, the r- and
+		 * q-component of a URN is not part of the name (RFC 8141 3) */
+		return text == value || text.startsWith(value + "#") ||
+			(value.startsWith("urn:") &&
+			 (text.startsWith(value + "?+") ||
+			  text.startsWith(value + "?=")));
+	}
 	if (type == "exact")
 		return uri.text == value;
 	/* the prefix of an allow rule ends at a boundary:
 	 * https://plc.example.com does not admit
 	 * https://plc.example.com.evil.org */
-	return uri.text.startsWith(value) && (deny ||
+	return uri.text.startsWith(value) && (
 		uri.text.size() == value.size() ||
 		QString("/:?#").contains(value.back()) ||
 		QString("/?#").contains(uri.text.at(value.size())));
@@ -598,7 +634,7 @@ void Policy::check(const IssuanceSpec &spec, const pki_x509 *cert,
 		int len = ASN1_STRING_to_UTF8(&utf8, d);
 		/* a value that does not decode gets no normal form */
 		QString value = len < 0 ? QString(QChar::ReplacementCharacter) :
-				QString::fromUtf8((char *)utf8, len);
+				decode((char *)utf8, len);
 		OPENSSL_free(utf8);
 		/* the e-mail address of the subject is an e-mail address */
 		if (nid == NID_pkcs9_emailAddress)

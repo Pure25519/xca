@@ -8,15 +8,15 @@
  * for comparing only, the certificate keeps the name as requested.
  *
  * host:  lower-case A-labels, checked like a dNSName; a Unicode host gives
- *        the form of its A-labels
+ *        the form of its A-labels, unless IDNA would map or drop characters
  * uri:   the characters of RFC 3986; scheme, host and URN namespace in lower
  *        case, percent-encoding in upper case, no default port, "/" for an
  *        empty path. Refused: user part, percent-encoded letters, digits,
- *        control characters or backslash, dot segments, an address or port in
+ *        control characters, slash, colon or backslash, dot segments, an address or port in
  *        an unusual spelling
  * email: an unquoted local part and the host as above
  * dn:    a value without control, format or other invisible characters, in
- *        NFKC, without leading, trailing or doubled spaces
+ *        NFC, without leading, trailing or doubled spaces
  */
 
 #ifndef __NAME_FORM_H

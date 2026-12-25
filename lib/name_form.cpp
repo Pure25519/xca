@@ -90,6 +90,10 @@ NameForm NameForm::ofHost(const QString &name, bool wildcard)
 	for (QChar c : base) {
 		if (c.unicode() <= 127)
 			continue;
+		/* IDNA maps or drops these: another name for other readers */
+		if (c.unicode() == 0x3002 || !ofDn(base).ok() || base !=
+		    base.normalized(QString::NormalizationForm_KC))
+			return refused(tr("its host has a character no host name has"));
 		base = QString::fromLatin1(QUrl::toAce(base,
 					QUrl::IgnoreIDNWhitelist));
 		if (base.isEmpty())
@@ -159,7 +163,12 @@ static NameForm uriHost(const QString &host)
 	/* 0x0a000001 is an address for many readers */
 	if (full("0[xX][0-9A-Fa-f]*", host.section('.', -1)))
 		return refused(tr("its host is an unusual spelling of an address"));
-	return NameForm::ofHost(host);
+	/* a registered name may have an underscore (Windows, PLC names), a
+	 * dNSName may not */
+	NameForm h = NameForm::ofHost(QString(host).replace('_', 'x'));
+	if (h.ok())
+		h.host = host.toLower();
+	return h;
 }
 
 NameForm NameForm::ofUri(const QString &uri, bool prefix)
@@ -172,7 +181,8 @@ NameForm NameForm::ofUri(const QString &uri, bool prefix)
 	QString rest = uri.section(':', 1);
 	for (int i = rest.indexOf('%'); i >= 0; i = rest.indexOf('%', i + 3)) {
 		int c = rest.mid(i + 1, 2).toInt(nullptr, 16);
-		if (c < 0x20 || c == 0x7f || c == '\\' || (c < 0x7f &&
+		if (c < 0x20 || c == 0x7f || c == '\\' ||
+		    c == '/' || c == ':' || (c < 0x7f &&
 		    full("[A-Za-z0-9._~-]", QString(QChar(c)))))
 			return refused(tr("it has the percent-encoded character %1")
 					.arg(rest.mid(i, 3)));
@@ -218,8 +228,10 @@ NameForm NameForm::ofUri(const QString &uri, bool prefix)
 			if (!h.ok())
 				return h;
 			f.host = h.host;
-			/* an empty path is "/"; a prefix may end before it */
-			if (!rest.startsWith('/') && !(prefix && rest.isEmpty()))
+			/* an empty path is "/"; a prefix may end before it, but
+			 * one that names a port ends with this port */
+			if (!rest.startsWith('/') && !(prefix &&
+					rest.isEmpty() && port.isEmpty()))
 				rest.prepend('/');
 		}
 		authority = "//" + f.host + (port.isEmpty() ||
@@ -276,14 +288,15 @@ NameForm NameForm::ofDn(const QString &value)
 		}
 		/* invisible letters and marks (Default_Ignorable_Code_Point) */
 		bad |= c == 0x34f || c == 0x115f || c == 0x1160 ||
+			c == 0x2800 || c == 0x3164 || c == 0xffa0 ||
 			c == 0x17b4 || c == 0x17b5 || (c >= 0x180b && c <= 0x180f) ||
 			(c >= 0xfe00 && c <= 0xfe0f) || (c >= 0xe0100 && c <= 0xe01ef);
 		if (bad)
 			return refused(tr("it has the character U+%1")
 				.arg(c, 4, 16, QChar('0')));
 	}
-	if (value != value.normalized(QString::NormalizationForm_KC))
-		return refused(tr("it is not in the Unicode form NFKC"));
+	if (value != value.normalized(QString::NormalizationForm_C))
+		return refused(tr("it is not in the Unicode form NFC"));
 	if (value != value.simplified())
 		return refused(tr("it has leading, trailing or doubled spaces"));
 	NameForm f;

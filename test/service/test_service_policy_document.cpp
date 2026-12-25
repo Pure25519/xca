@@ -94,10 +94,11 @@ void test_service_policy_document::faultyPolicy_data()
 		".wildcard");
 	deny("dns", R"({"type":"single-label","value":"evil"})", ".value");
 	/* regular expressions of both dialects only */
-	deny("dns", R"({"type":"single-label","pattern":"(?:a|b)\\d+[^x-z\\]]"})",
+	deny("dns", R"({"type":"single-label","pattern":"(?:a|b)\\d+[^x-z\\]]{1,3}a{2}b{3,}"})",
 		nullptr);
 	for (const char *re : { "", "(?i)evil", "(*ACCEPT)", "a++", "\\\\Qx\\\\E",
-			"[[:alpha:]]", "(", "(?<=a)b" })
+			"[[:alpha:]]", "(", "(?<=a)b", "a{,3}",
+			"a{ 1,2 }", "a{1}+", "a}" })
 		deny("dns", CCHAR(QString(R"({"type":"single-label","pattern":"%1"})")
 				.arg(re)), ".pattern");
 	deny("ip", "\"10.0.0.0/8\"", nullptr);
@@ -188,8 +189,11 @@ void test_service_policy_document::normalForms_data()
 	row("host", u + ".org", "xn--mnchen-3ya.org");
 	row("host", u.toUpper() + ".ORG", "xn--mnchen-3ya.org");
 	row("host", "XN--MNCHEN-3YA.org", "xn--mnchen-3ya.org");
-	/* full-width letters and the ideographic full stop */
-	row("host", QString::fromUtf8("\uff45vil\u3002com"), "evil.com");
+	/* what IDNA would map or drop is no other spelling, it is refused:
+	 * full-width letters, ideographic full stop, soft hyphen */
+	for (const char *bad : { "\uff45vil.com", "evil\u3002com",
+			"ev\u00adil.com", "ev\u200bil.com" })
+		row("host", QString::fromUtf8(bad), "");
 	for (const char *bad : { "", "evil.com.", "evil..com", "evil com",
 			"evil%2ecom", "evil\\com", "evil.com\n", "*.com.org",
 			"xn--zz.com", "1.2.3.4", "e_vil.com" })
@@ -207,6 +211,8 @@ void test_service_policy_document::normalForms_data()
 	row("uri", "https://192.0.2.1/", "https://192.0.2.1/");
 	row("uri", "https://[2001:DB8::1]/", "https://[2001:db8:0:0:0:0:0:1]/");
 	row("uri", "https://[::ffff:192.0.2.1]/", "https://192.0.2.1/");
+	row("uri", "opc.tcp://PLC_1:4840/", "opc.tcp://plc_1/");
+	row("uri", "opc.tcp://_x/", "opc.tcp://_x/");
 	row("uri", "mailto:a@b.org", "mailto:a@b.org");
 	row("uri", "file:///etc/x", "file:///etc/x");
 	for (const char *bad : { "", "evil.com", "https://evil.com./",
@@ -218,7 +224,8 @@ void test_service_policy_document::normalForms_data()
 			"https://2130706433/", "https://127.1/", "https://127.0.0.01/",
 			"https://[::1", "https://[::1]x/", "https://[fe80::1%25a]/",
 			"https://b.org/a/../c", "https://b.org/%2e%2e/c",
-			"https://b.org/%41", "https://b.org/%0a", "https://b.org/%5c",
+			"https://b.org/%41", "https://b.org/..%2fx",
+			"urn:bxc%3Aa:b", "https://b.org/%0a", "https://b.org/%5c",
 			"https://b.org/%4", "https://b.org/a\n", "https://b.org/#a#b",
 			"https://*.evil.com/", "urn:a b", "urn:a\"b" })
 		row("uri", bad, "");
@@ -235,13 +242,17 @@ void test_service_policy_document::normalForms_data()
 
 	row("dn", u + " & Co. (OT), 2", u + " & Co. (OT), 2");
 	row("dn", "PLC 10", "PLC 10");
+	for (const char *good : { "Fl\u00e4che m\u00b2", "SIMATIC\u2122 PLC",
+			"\uff45vil" })
+		row("dn", QString::fromUtf8(good), QString::fromUtf8(good));
 	for (const char *bad : { "a\nb", "a\tb", "a\\u", " a", "a ", "a  b" })
 		row("dn", bad, QString(bad) == "a\\u" ? bad : "");
 	for (const char *bad : { "a\u200bb", "a\u00a0b", "a\u2028b", "a\u00adb",
-			"\uff45vil", "u\u0308", "a\ufffd", "a\ufe0f", "a\u202eb",
+			"a\u2800", "a\uffa0", "u\u0308", "a\ufffd", "a\ufe0f", "a\u202eb",
 			"a\u3164" })
 		row("dn", QString::fromUtf8(bad), "");
 	row("dn", QString("a") + QChar(0), "");
+	row("dn", QString(QChar(0xfeff)) + "a", "");
 }
 
 void test_service_policy_document::normalForms()
