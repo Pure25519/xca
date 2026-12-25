@@ -918,31 +918,46 @@ static bool canonicalParams(const QString &stored, QVariantMap *params)
 	}
 }
 
+/* Appended to a table name: SQLite reads the table itself. In a changed file
+ * the content of an index can differ from the table and from its own text.
+ * No other plan for a file of XCA: seq is the rowid (BTD-156). */
+static QString noIndex()
+{
+	return QSqlDatabase::database().driverName() == "QSQLITE" ?
+			" NOT INDEXED" : "";
+}
+
 /* Calls each for the entries from fromSeq on (at most limit, 0: all) until it
  * returns false. canonical: its params column is the canonical JSON of an
  * object. Reads a part at a time, so that a large log is not held in memory,
  * and calls each between the queries: another process can write while a long
  * verification computes. The log only grows at its end, so the parts fit.
- * The end is where these reads end: a number from another query may come from
- * an index of a changed file and be too small. Ends as well when seq does not
- * grow, with rows of another type or a damaged index: each has seen those rows
- * and finds the order broken. */
-static void eachEntry(qint64 fromSeq, qint64 limit,
+ * The end is where these reads end, not a number from another query. Every
+ * part begins with the last entry of the one before: a second row with its
+ * number or one between two numbers, possible in a changed file only, is
+ * handed on as well.
+ * False if the reading could not go on, because a part did not end with a
+ * higher seq than it began. each has seen two rows out of order then. */
+static bool eachEntry(qint64 fromSeq, qint64 limit,
 		const std::function<bool(const AuditEntry &, bool canonical)> &each)
 {
 	static const qint64 partMax = 1000;
+	const QString table = noIndex();
 	qint64 left = limit > 0 ? limit : -1;
+	AuditEntry last;
+	bool first = true;
 
 	while (left) {
 		qint64 part = left > 0 ? qMin(left, partMax) : partMax;
+		qint64 rows = first ? part : part + 1;
 		QList<QPair<AuditEntry, bool> > entries;
 		{
 			XSqlQuery q;
 			SQL_PREPARE(q, QString("SELECT seq, created, actor, "
 				"channel, action, object_type, object_id, "
 				"params, result, error_code, prev_hash, hash "
-				"FROM audit_log WHERE seq >= ? ORDER BY seq "
-				"LIMIT %1").arg(part));
+				"FROM audit_log%1 WHERE seq >= ? ORDER BY seq "
+				"LIMIT %2").arg(table).arg(rows));
 			q.bindValue(0, fromSeq);
 			q.exec();
 			throwOnError(q);
@@ -965,28 +980,43 @@ static void eachEntry(qint64 fromSeq, qint64 limit,
 			}
 			throwOnError(q);
 		}
+		bool more = entries.size() == rows;
+		if (!first && !entries.isEmpty() &&
+		    entries.first().first.seq == last.seq &&
+		    entries.first().first.hash == last.hash)
+			entries.removeFirst();
 		for (const auto &e : entries) {
 			if (!each(e.first, e.second))
-				return;
+				return true;
 		}
-		if (entries.size() < part)
-			return;
-		qint64 last = entries.last().first.seq;
-		if (last < fromSeq || last == std::numeric_limits<qint64>::max())
-			return;
-		fromSeq = last + 1;
 		if (left > 0)
 			left -= part;
+		if (!more || !left)
+			return true;
+		last = entries.last().first;
+		if (last.seq <= fromSeq)
+			return false;
+		fromSeq = last.seq;
+		first = false;
 	}
+	return true;
+}
+
+static serviceError outOfOrder()
+{
+	return serviceError("audit_chain_broken", QObject::tr(
+		"The audit log cannot be read in the order of its numbers; "
+		"run --audit-verify"));
 }
 
 QList<AuditEntry> AuditLog::entries()
 {
 	QList<AuditEntry> list;
-	eachEntry(1, 0, [&list](const AuditEntry &e, bool) {
+	if (!eachEntry(1, 0, [&list](const AuditEntry &e, bool) {
 		list << e;
 		return true;
-	});
+	}))
+		throw outOfOrder();
 	return list;
 }
 
@@ -1267,7 +1297,7 @@ AuditRange AuditLog::exportRange(qint64 after, qint64 limit)
 {
 	AuditRange r;
 	/* one more than asked: whether the log goes on */
-	eachEntry(after + 1, limit > 0 ? limit + 1 : 0,
+	if (!eachEntry(after + 1, limit > 0 ? limit + 1 : 0,
 			[&r, limit](const AuditEntry &e, bool) {
 		if (limit > 0 && r.count == limit) {
 			r.more = true;
@@ -1278,7 +1308,8 @@ AuditRange AuditLog::exportRange(qint64 after, qint64 limit)
 			r.first = e.seq;
 		r.last = e.seq;
 		return true;
-	});
+	}))
+		throw outOfOrder();
 	r.unanchored = entryCount() -
 		lastParams(actionCheckpoint).value("checkpoint_seq").toLongLong();
 	return r;
@@ -1623,7 +1654,8 @@ AuditVerifyResult AuditLog::verify(const AuditVerifyPins &pins)
 	 * moment: a revocation between two reads was reported as unaudited
 	 * (BTD-346). The reading goes on where it ended, there is no query
 	 * for the end of the log: an index of a changed file can answer it
-	 * with a small number, and the rest was never checked. */
+	 * with a small number, and the rest was never checked. The result of
+	 * eachEntry() is not needed: check() has found the wrong order. */
 	QStringList keys;
 	/* caId, serial, date, invaldate, crlNo, reasonBit */
 	QList<QList<QVariant> > revocations;
@@ -1653,14 +1685,14 @@ AuditVerifyResult AuditLog::verify(const AuditVerifyPins &pins)
 			TestSeams::duringAuditVerify();
 #endif
 		XSqlQuery q;
-		SQL_PREPARE(q, "SELECT key_id FROM audit_keys");
+		SQL_PREPARE(q, "SELECT key_id FROM audit_keys" + noIndex());
 		q.exec();
 		throwOnError(q);
 		while (q.next())
 			keys << q.value(0).toString();
 		throwOnError(q);
 		SQL_PREPARE(q, "SELECT caId, serial, date, invaldate, "
-			"crlNo, reasonBit FROM revocations");
+			"crlNo, reasonBit FROM revocations" + noIndex());
 		q.exec();
 		throwOnError(q);
 		while (q.next())
