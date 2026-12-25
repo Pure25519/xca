@@ -122,6 +122,10 @@ class test_main: public QObject
 	void optionsStoreChangedOnly();
 	void optionsAudited();
 
+	/* pkcs11Library.cpp */
+	void foreignLibraryNotLoaded();
+	void relativeLibraryNotLoaded();
+
 	/* policy.cpp */
 	void issueRefusedByPolicy();
 
