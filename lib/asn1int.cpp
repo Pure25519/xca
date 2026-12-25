@@ -209,7 +209,7 @@ QByteArray a1int::i2d()
 
 int a1int::octets() const
 {
-	return ASN1_STRING_length(in.data());
+	return int(ASN1_STRING_get_length(in.data()));
 }
 
 int a1int::derSize() const
