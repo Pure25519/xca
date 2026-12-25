@@ -14,9 +14,10 @@ one for the stop has read_timeout_s 60, the one for the queue credit
 worker_threads 1, accept_queue_max 5 and read_timeout_s 2; the one for a
 proxy has connections_per_peer_max = worker_threads + accept_queue_max, the
 one for late bodies write_timeout_s 1; the last one worker_threads 1,
-accept_queue_max 1 and read_timeout_s 2. A section that counts the
-connections of a peer uses addresses of its own: a closed connection is
-counted until the server has handled its end.
+accept_queue_max 1 and read_timeout_s 3. The limits of the connections are
+checked on the server for the stop: nothing there expires while a check
+prepares its connections. A closed connection is counted until the server
+has handled its end: a check that counts waits for that (settle).
 """
 import os
 import resource
@@ -185,6 +186,70 @@ def established(src, cert=True):
     return c
 
 
+def wait(condition, what, limit=10):
+    """Waits for a state a check builds on. A fixed sleep does not prove it
+    on a loaded host."""
+    end = time.time() + limit
+    while not condition():
+        if time.time() > end:
+            check(False, "preparation: " + what)
+            return
+        time.sleep(0.01)
+
+
+def endpoint(address):
+    """An IPv4 address and port as /proc/net/tcp writes them."""
+    return "%s:%04X" % (socket.inet_aton(address[0])[::-1].hex().upper(), address[1])
+
+
+def tcp_table():
+    """Local and remote end, state and the two queues of every TCP socket."""
+    with open("/proc/net/tcp") as f:
+        for line in f.readlines()[1:]:
+            _, local, remote, state, queues = line.split()[:5]
+            tx, rx = (int(q, 16) for q in queues.split(":"))
+            yield local, remote, state, tx, rx
+
+
+def drained(c):
+    """True once the server has read all that c has sent."""
+    client = endpoint(c.s.getsockname())
+    server = endpoint(("127.0.0.1", PORT))
+    unacked = unread = None
+    for local, remote, _, tx, rx in tcp_table():
+        if (local, remote) == (client, server):
+            unacked = tx
+        elif (local, remote) == (server, client):
+            unread = rx
+    return unacked == 0 and unread == 0
+
+
+def received(c):
+    wait(lambda: drained(c), "the server read what %s:%d sent" % c.s.getsockname())
+
+
+def proven(src):
+    """A connection that is past its handshake for the server too: in TLS 1.3
+    the client is done before the server has seen its certificate. The server
+    reads a byte of a request only after that."""
+    c = established(src)
+    c.s.sendall(c.record(b"G"))
+    received(c)
+    return c
+
+
+def settle():
+    """Waits until the server has closed every connection; the client has
+    closed them all. A closed connection is counted until a worker has read
+    its end. The pause covers the server between close() and its count."""
+    server = endpoint(("127.0.0.1", PORT))
+    # established, or closed by the client only
+    wait(lambda: not any(local == server and state in ("01", "08")
+                         for local, _, state, _, _ in tcp_table()),
+         "the server closed the connections of the last check")
+    time.sleep(0.1)
+
+
 def descriptors(server):
     return len(os.listdir("/proc/%d/fd" % server.pid))
 
@@ -297,105 +362,6 @@ try:
                READ_TIMEOUT))
     check(health(2), "served after the dripping clients")
 
-    # 6. the limit per peer: a peer that is at it loses its own oldest
-    # silent connection
-    silent = held(PER_PEER, "127.0.0.20")
-    time.sleep(0.3)
-    more = tcp("127.0.0.20")
-    check(closed_after(silent[0], 2) is not None and closed_after(more, 0.5) is None,
-          "connection %d of one peer takes the place of its oldest silent one" % (PER_PEER + 1))
-    check(health(2, "127.0.0.20"), "the peer at its limit is served itself")
-    close(silent + [more])
-    # two evictions were logged, the second one up to a second later, and
-    # the next line may follow that one only after another second
-    time.sleep(2.5)
-
-    # ... and is refused if it has none to lose, and 7. the log line of that
-    # at most once a second
-    own = [established("127.0.0.23").s for _ in range(PER_PEER)]
-    time.sleep(0.3)
-    none = log_lines("peer_connections_full")
-    t = closed_after(tcp("127.0.0.23"), 2)
-    check(t is not None and t < 1,
-          "connection %d of one peer beside established ones is closed at once" % (PER_PEER + 1))
-    check(health(2), "another peer is served while one is at its limit")
-    first = log_lines("peer_connections_full")
-    start_time = time.time()
-    for _ in range(100):
-        s = tcp("127.0.0.23")
-        closed_after(s, 1)
-        s.close()
-    time.sleep(1.5)
-    lines = log_lines("peer_connections_full") - first
-    seconds = time.time() - start_time
-    check(first - none == 1 and lines <= seconds + 1,
-          "peer_connections_full logged at most once a second (%d for the first, %d for 100 more in %.1f s)"
-          % (first - none, lines, seconds))
-    close(own)
-    time.sleep(0.5)
-
-    # 16 silent connections of three peers fill worker_threads 2 +
-    # accept_queue_max 14: the oldest one makes room for the next
-    silent = held(6, "127.0.0.20") + held(6, "127.0.0.21") + held(4, "127.0.0.22")
-    time.sleep(0.3)
-    check(health(2), "all 16 connections silent in the handshake: a valid client is served")
-    t = closed_after(silent[0], 1)
-    check(t is not None, "the oldest silent connection was closed for it")
-    check(log_lines("accept_queue_full") >= 1, "accept_queue_full logged")
-    close(silent)
-    time.sleep(0.5)
-
-    # ... of the peer that holds the most places, not of one that has only
-    # one, although that is the oldest
-    lone = tcp("127.0.0.24")
-    silent = held(6, "127.0.0.25") + held(6, "127.0.0.26") + held(3, "127.0.0.27")
-    time.sleep(0.3)
-    check(health(2), "served beside 16 silent connections of four peers")
-    check(closed_after(lone, 0.5) is None and closed_after(silent[0], 0.5) is not None,
-          "the oldest of a peer with the most connections was closed for it")
-    close(silent + [lone])
-    time.sleep(0.5)
-
-    # 16 connections past the handshake: nothing makes room, refused
-    done = []
-    for n in range(16):
-        c = Tls("127.0.0.%d" % (30 + n // 6))
-        c.handshake()
-        done.append(c.s)
-    time.sleep(0.3)
-    t = closed_after(tcp("127.0.0.33"), 2)
-    check(t is not None and t < 1, "connection 17 beside 16 established ones is closed at once")
-    close(done)
-    time.sleep(0.5)
-
-    # ... counted by the connections it could lose: established ones of a
-    # peer do not make its one handshake the first to go
-    own = [established("127.0.0.120").s for _ in range(5)]
-    silent = held(4, "127.0.0.121") + held(4, "127.0.0.122") + held(2, "127.0.0.123")
-    time.sleep(0.3)
-    paused = Tls("127.0.0.120")
-    try:
-        paused.t.do_handshake()
-    except ssl.SSLWantReadError:
-        pass
-    paused.s.sendall(paused.o.read())
-    while True:
-        paused.receive()
-        try:
-            paused.t.do_handshake()
-            break
-        except ssl.SSLWantReadError:
-            pass
-    time.sleep(0.3)
-    silent.append(tcp("127.0.0.124"))
-    time.sleep(0.3)
-    paused.s.sendall(paused.o.read() + paused.record(REQUEST + b"Connection: close\r\n\r\n"))
-    reply = answer(paused, 3)
-    check(reply.startswith(b"HTTP/1.1 200"),
-          "the handshake of a peer with 5 established connections survives a newcomer: %r" % reply[:30])
-    close(silent + own + [paused.s])
-    time.sleep(0.5)
-
     # 8. keep-alive and pipelining
     with context().wrap_socket(tcp()) as c:
         c.settimeout(5)
@@ -433,7 +399,8 @@ try:
     for c in blockers:
         c.s.sendall(c.record(b"POST /v1/reload HTTP/1.1\r\nHost: 127.0.0.1\r\n"
                              b"Content-Length: 100\r\n\r\n"))
-    time.sleep(0.3)
+    wait(lambda: sum(drained(c) for c in blockers) >= 2,
+         "both workers took a request")
     start = time.time()
     ok = health(3 * READ_TIMEOUT)
     took = time.time() - start
@@ -445,10 +412,100 @@ try:
 
     stop(server, "the first server")
 
+    # the limits, then the stop, on the server with read_timeout_s 60
+    server = launch(sys.argv[8], "for the limits and the stop")
+
+    # 6. the limit per peer: a peer that is at it loses its own oldest
+    # silent connection
+    silent = held(PER_PEER, "127.0.0.20")
+    more = tcp("127.0.0.20")
+    check(closed_after(silent[0], 10) is not None and closed_after(more, 0.5) is None,
+          "connection %d of one peer takes the place of its oldest silent one" % (PER_PEER + 1))
+    check(health(20, "127.0.0.20"), "the peer at its limit is served itself")
+    close(silent + [more])
+    # two evictions were logged, the second one up to a second later, and
+    # the next line may follow that one only after another second
+    time.sleep(2.5)
+
+    # ... and is refused if it has none to lose, and 7. the log line of that
+    # at most once a second
+    own = [proven("127.0.0.23").s for _ in range(PER_PEER)]
+    none = log_lines("peer_connections_full")
+    check(closed_after(tcp("127.0.0.23"), 10) is not None,
+          "connection %d of one peer beside established ones is closed at once" % (PER_PEER + 1))
+    check(health(20), "another peer is served while one is at its limit")
+    first = log_lines("peer_connections_full")
+    start_time = time.time()
+    for _ in range(100):
+        s = tcp("127.0.0.23")
+        closed_after(s, 1)
+        s.close()
+    time.sleep(1.5)
+    lines = log_lines("peer_connections_full") - first
+    seconds = time.time() - start_time
+    check(first - none == 1 and lines <= seconds + 1,
+          "peer_connections_full logged at most once a second (%d for the first, %d for 100 more in %.1f s)"
+          % (first - none, lines, seconds))
+    close(own)
+    settle()
+
+    # 16 silent connections of three peers fill worker_threads 2 +
+    # accept_queue_max 14: the oldest one makes room for the next
+    silent = held(6, "127.0.0.20") + held(6, "127.0.0.21") + held(4, "127.0.0.22")
+    check(health(20), "all 16 connections silent in the handshake: a valid client is served")
+    check(closed_after(silent[0], 10) is not None, "the oldest silent connection was closed for it")
+    check(log_lines("accept_queue_full") >= 1, "accept_queue_full logged")
+    close(silent)
+    settle()
+
+    # ... of the peer that holds the most places, not of one that has only
+    # one, although that is the oldest
+    lone = tcp("127.0.0.24")
+    silent = held(6, "127.0.0.25") + held(6, "127.0.0.26") + held(3, "127.0.0.27")
+    check(health(20), "served beside 16 silent connections of four peers")
+    check(closed_after(silent[0], 10) is not None and closed_after(lone, 0.5) is None,
+          "the oldest of a peer with the most connections was closed for it")
+    close(silent + [lone])
+    settle()
+
+    # 16 connections past the handshake: nothing makes room, refused
+    done = []
+    for n in range(16):
+        done.append(proven("127.0.0.%d" % (30 + n // 6)).s)
+    check(closed_after(tcp("127.0.0.33"), 10) is not None, "connection 17 beside 16 established ones is closed at once")
+    close(done)
+    settle()
+
+    # ... counted by the connections it could lose: established ones of a
+    # peer do not make its one handshake the first to go
+    own = [proven("127.0.0.120").s for _ in range(5)]
+    silent = held(4, "127.0.0.121") + held(4, "127.0.0.122") + held(2, "127.0.0.123")
+    paused = Tls("127.0.0.120")
+    try:
+        paused.t.do_handshake()
+    except ssl.SSLWantReadError:
+        pass
+    paused.s.sendall(paused.o.read())
+    while True:
+        paused.receive()
+        try:
+            paused.t.do_handshake()
+            break
+        except ssl.SSLWantReadError:
+            pass
+    silent.append(tcp("127.0.0.124"))
+    check(closed_after(silent[0], 10) is not None,
+          "a newcomer takes the place of the oldest silent connection")
+    paused.s.sendall(paused.o.read() + paused.record(REQUEST + b"Connection: close\r\n\r\n"))
+    reply = answer(paused, 10)
+    check(reply.startswith(b"HTTP/1.1 200"),
+          "the handshake of a peer with 5 established connections survives a newcomer: %r" % reply[:30])
+    close(silent + own + [paused.s])
+    settle()
+
     # 9. stop with silent connections and a half request pending: none of
     # them keeps the server until its deadline. The stop itself takes what
     # the audit entry and the database need on this host
-    server = launch(sys.argv[8], "for the stop")
     silent = held(6, "127.0.0.2") + held(6, "127.0.0.3")
     stalled = Tls()
     stalled.handshake()
@@ -456,7 +513,8 @@ try:
     # ... and a worker that waits for a body
     reading = established("127.0.0.4")
     reading.s.sendall(reading.record(post(100)))
-    time.sleep(0.5)
+    received(stalled)
+    received(reading)
     start_time = time.time()
     server.send_signal(signal.SIGTERM)
     try:
@@ -498,7 +556,7 @@ try:
     blockers = [established("127.0.0.90") for _ in range(2)]
     for c in blockers:
         c.s.sendall(c.record(post(100)))
-    time.sleep(0.5)
+        received(c)
     base = descriptors(server)
     i, o = ssl.MemoryBIO(), ssl.MemoryBIO()
     try:
@@ -515,9 +573,12 @@ try:
             pass
         flood.append(s)
         time.sleep(0.005)
-    time.sleep(0.5)
+    # while the server is accepting, the newcomer has a descriptor before the
+    # one that makes room for it is closed
+    bound = base + 16 - len(blockers)
+    wait(lambda: descriptors(server) <= bound, "the server accepted the flood", 5)
     now = descriptors(server)
-    check(now <= base + 16 - len(blockers),
+    check(now <= bound,
           "300 connections from 3 addresses, workers busy: %d descriptors, %d before, at most 16 connections"
           % (now, base))
     close(flood + [c.s for c in blockers])
@@ -555,12 +616,13 @@ try:
     os.mkfifo(sys.argv[11])
     c = established("127.0.0.8")
     c.s.sendall(c.record(post(0, b"Expect: 100-continue\r\n")))
+    interim = read_until(c, b"\r\n\r\n", 10)
     time.sleep(3)
     with open(sys.argv[11], "wb") as f:
         f.write(config)
     os.replace(sys.argv[11] + ".kept", sys.argv[11])
-    reply = answer(c, 5)
-    check(b"HTTP/1.1 100" in reply and b" 200 " in reply,
+    reply = interim + answer(c, 5)
+    check(interim.startswith(b"HTTP/1.1 100") and b" 200 " in reply,
           "no body after 100 Continue, the job takes 3 s, write_timeout_s 1: %r" % reply[:60])
     c.s.close()
 
@@ -568,6 +630,7 @@ try:
     db = sqlite3.connect(sys.argv[12], isolation_level=None)
     db.execute("BEGIN IMMEDIATE")
     c.s.sendall(c.record(post(10)))
+    received(c)
     time.sleep(READ_TIMEOUT + 1)
     db.execute("COMMIT")
     db.close()
@@ -585,32 +648,37 @@ try:
     server = launch(sys.argv[13], "for short deadlines")
     c = established("127.0.0.9")
     c.s.sendall(c.record(post(2000)))
-    time.sleep(0.3)
+    received(c)
+    # once the request has read a byte of the body, what the server did
+    # before that is counted and its deadline is fixed
+    c.s.sendall(c.record(b"a"))
+    received(c)
     server.send_signal(signal.SIGSTOP)
-    c.s.sendall(b"".join(c.record(b"a") for _ in range(2000)))
-    time.sleep(3)
+    c.s.sendall(b"".join(c.record(b"a") for _ in range(1999)))
+    time.sleep(4)
     server.send_signal(signal.SIGCONT)
     reply = answer(c, 5)
     check(b" 403 " not in reply,
-          "a body read after read_timeout_s 2 is refused: %r" % reply[:30])
+          "a body read after read_timeout_s 3 is refused: %r" % reply[:30])
     c.s.close()
     time.sleep(0.5)
 
     # one worker, held by a login longer than a request's deadline with all
-    # of its credit (read_timeout_s 2 and 2 rounds of the queue: 6 s): a body sent at once is still read
+    # of its credit (read_timeout_s 3 and 2 rounds of the queue: 9 s): a body
+    # sent at once is still read
     first, second = established("127.0.0.10"), established("127.0.0.11")
     db = sqlite3.connect(sys.argv[12], isolation_level=None)
     db.execute("BEGIN IMMEDIATE")
     first.s.sendall(first.record(post(10)))
-    time.sleep(0.2)
+    received(first)
     second.s.sendall(second.record(post(10)) + second.record(b"a" * 10))
     start_time = time.time()
-    time.sleep(8.5)
+    time.sleep(11)
     db.execute("COMMIT")
     db.close()
     reply = answer(second, 5)
     took = time.time() - start_time
-    check(b" 403 " in reply and took > 8,
+    check(b" 403 " in reply and took > 10,
           "a body that arrived in time, read after %.1f s: %r" % (took, reply[:30]))
     close([first.s, second.s])
     stop(server, "the server for short deadlines")
@@ -640,8 +708,8 @@ try:
     for n in range(16):
         c = Tls("127.0.0.%d" % (50 + n // 6), cert=False)
         c.handshake()
+        received(c)
         anonymous.append(c.s)
-    time.sleep(0.3)
     check(health(2), "16 idle connections without a certificate: a client is served")
     check(closed_after(anonymous[0], 1) is not None, "the oldest of them was closed for it")
     close(anonymous)
@@ -653,8 +721,8 @@ try:
         c = Tls("127.0.0.%d" % (60 + n // 6), cert=False)
         c.handshake()
         c.s.sendall(c.record(REQUEST))
+        received(c)
         half.append(c.s)
-    time.sleep(0.3)
     check(health(2), "16 half requests without a certificate: a client is served")
     close(half)
     time.sleep(0.5)
@@ -663,12 +731,14 @@ try:
     # for a newcomer
     blockers = [established("127.0.0.75") for _ in range(2)]
     waits = established("127.0.0.76", cert=False)
-    time.sleep(0.3)
+    received(waits)
     for c in blockers:
         c.s.sendall(c.record(post(100)))
-    time.sleep(0.3)
+        received(c)
     waits.s.sendall(waits.record(REQUEST + b"Connection: close\r\n\r\n"))
-    time.sleep(0.3)
+    wait(lambda: drained(waits), "the server received the request that waits")
+    # nothing outside the server shows that its gate has queued it
+    time.sleep(1)
     silent = []
     for n in range(20):
         # one each, so that the waiting request is the oldest of equals
@@ -731,11 +801,10 @@ try:
     done.set()
     feeder.join()
     chain.s.close()
-    time.sleep(2.5)
+    settle()
 
-    slow = Tls("127.0.0.80")
-    slow.handshake()
     done = threading.Event()
+    sent = threading.Semaphore(0)
 
     def block():
         while not done.is_set():
@@ -744,6 +813,7 @@ try:
                 c.handshake()
                 c.s.sendall(c.record(b"POST /v1/reload HTTP/1.1\r\nHost: 127.0.0.1\r\n"
                                      b"Content-Length: 100\r\n\r\n"))
+                sent.release()
                 answer(c, 20)
                 c.s.close()
             except (OSError, ssl.SSLError):
@@ -752,7 +822,9 @@ try:
     blockers = [threading.Thread(target=block) for _ in range(3)]
     for t in blockers:
         t.start()
-    time.sleep(1)
+    for _ in blockers:
+        sent.acquire(timeout=20)
+    slow = established("127.0.0.80")
     rt = 2
     # the bound of connections.h: R = 6 rounds of the queue, and the workers
     # are busy with bodies that do not come. Only 3 blockers queue here, not

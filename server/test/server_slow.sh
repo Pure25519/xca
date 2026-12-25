@@ -84,7 +84,7 @@ config 14 limits/connections_per_peer_max 16 > "$WORK/proxy.json" ||
 config 14 limits/write_timeout_s 1 \
     roles "[ $(xs_role ca-admin '"client_certs": [ { "subject": "CN=client", "issuer": "CN=xca-server slow test CA" } ]') ]" \
     > "$WORK/late.json" || die "xs_config failed"
-config 1 limits/worker_threads 1 limits/read_timeout_s 2 > "$WORK/short.json" ||
+config 1 limits/worker_threads 1 limits/read_timeout_s 3 > "$WORK/short.json" ||
     die "xs_config failed"
 # 1026 connections do not fit 256 descriptors; a soft limit is raised
 config 1024 > "$WORK/big.json" || die "xs_config failed"
