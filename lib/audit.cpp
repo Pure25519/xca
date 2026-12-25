@@ -22,6 +22,7 @@
 #include <cmath>
 #include <functional>
 #include <limits>
+#include <optional>
 
 #if !defined(Q_OS_WIN32)
 #include <pwd.h>
@@ -840,9 +841,9 @@ static int signedInterval(const QVariantMap &checkpointParams)
 }
 
 /* The newest checkpoint up to head: its seq, 0 for none, and the interval it
- * signed, 0 for none. Only says when a checkpoint is due and where scanUnsigned() may
- * start: the answer comes from an index, which may hold anything in a
- * changed file (BTD-351). */
+ * signed, 0 for none. Only says when a checkpoint is due and where
+ * scanUnsigned() may start: the answer comes from an index, which may hold
+ * anything in a changed file, any number too (BTD-351). */
 static qint64 lastCheckpointSeq(qint64 head, int *interval = nullptr)
 {
 	XSqlQuery q;
@@ -893,14 +894,14 @@ static QSet<QString> checkpointNotices;
 
 /* The last checkpoint seq over which an automatic checkpoint failed for a
  * reason the next entry cannot change (a broken chain, a key that is
- * missing or does not decrypt), -1 for none. Until the head or the key
+ * missing or does not decrypt), empty for none. Until the head or the key
  * state changes, append() does not try again: every try scans the whole
  * unsigned tail, an import would be O(n^2) (BTD-144). */
-static qint64 failedCheckpointHead = -1;
+static std::optional<qint64> failedCheckpointHead;
 
 void AuditLog::retryFailedCheckpoint()
 {
-	failedCheckpointHead = -1;
+	failedCheckpointHead.reset();
 }
 
 void AuditLog::resetCheckpointNotices()
@@ -973,15 +974,15 @@ static void checkpointIfDue(const ServiceContext &ctx, qint64 seq)
 	 * lowered one at once (BTD-133); a head whose checkpoint failed is
 	 * not tried again on every entry (BTD-144) */
 	int signedN = 0;
-	qint64 head = -1;
+	std::optional<qint64> head;
 	bool writing = false;
 	/* insertEntry() has committed or joined the caller's transaction */
 	bool callerTransaction = DbTransaction::active();
 	try {
 		head = lastCheckpointSeq(seq, &signedN);
-		/* a checkpoint after seq is a wrong answer: scanUnsigned()
-		 * refuses and the notice says so */
-		if ((head <= seq && seq - head <
+		/* a number outside of the log is a wrong answer:
+		 * scanUnsigned() refuses and the notice says so */
+		if ((*head >= 0 && *head <= seq && seq - *head <
 			qMin(AuditLog::checkpointInterval(),
 					tailInterval(signedN))) ||
 		    head == failedCheckpointHead)

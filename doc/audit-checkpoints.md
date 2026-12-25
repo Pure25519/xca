@@ -281,7 +281,7 @@ first three):
   the genuine one by a rotation, then the program goes on signing that log. `--audit-key` with the id
   of the genuine first key finds it.
 - Cutting off the newest entries including their checkpoints verifies, unless that removes a key
-  announcement, and the program signs on from there. `--audit-min-checkpoint` with the hash of a later
+  announcement and leaves its row in `audit_keys`, and the program signs on from there. `--audit-min-checkpoint` with the hash of a later
   checkpoint finds it.
 - Deleting the whole log, or its checkpoints together with the `audit_keys` rows, verifies when the
   rest is at most interval + 1 entries long (by the unsigned setting, so up to 101); a revocation
@@ -289,7 +289,8 @@ first three):
 - Entries after the last checkpoint have the hash chain only. Whoever replaces them, or deletes the
   newest checkpoint, and leaves at most interval + 1 unsigned entries gets them signed again. The
   interval is the one the last checkpoint signed; a raised setting is signed by the next checkpoint and
-  counts from then on, at most 1000.
+  counts from then on, at most 1000. This holds for each checkpoint: whoever can write the file again
+  and again gets such a part signed each time.
 - An adopted log is only as trustworthy as the check before `--audit-adopt`.
 
 ## Trust anchor (BTD-101)

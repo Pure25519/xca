@@ -189,6 +189,7 @@ class test_service_checkpoint : public ServiceTestCase
 	void checkpointOfTheIndex();
 	void replayedCheckpoint();
 	void checkpointOfOtherProcess();
+	void checkpointOutOfRange_data();
 	void checkpointOutOfRange();
 	void hiddenCheckpoint_data();
 	void hiddenCheckpoint();
@@ -2743,22 +2744,31 @@ void test_service_checkpoint::checkpointOfOtherProcess()
 	QVERIFY(r.gaps.isEmpty());
 }
 
-/* An index that puts the last checkpoint far behind the end of the log: no
- * checkpoint would ever be due again, and nobody would hear of it */
+void test_service_checkpoint::checkpointOutOfRange_data()
+{
+	QTest::addColumn<qint64>("number");
+	QTest::newRow("behind the end") << qint64(9000000);
+	QTest::newRow("before the start") << qint64(-1);
+}
+
+/* An index with a wrong number for every checkpoint: none would ever be due
+ * again, and nobody would hear of it */
 void test_service_checkpoint::checkpointOutOfRange()
 {
+	QFETCH(qint64, number);
+
 	Settings["audit_checkpoint_interval"] = 5;
 	appendSample(13);
-	QList<AuditEntry> cps = byAction(AuditLog::actionCheckpoint);
 	QStringList change = seqWithoutKey();
 	change << "DROP INDEX IF EXISTS i_audit_log_action"
-		<< lyingIndex("i_c", QString("(action, CASE seq WHEN %1 THEN "
-			"9000000 ELSE seq END, params)").arg(cps.last().seq),
+		<< lyingIndex("i_c", QString("(action, CASE action WHEN '%1' "
+			"THEN %2 ELSE seq END, params)")
+			.arg(AuditLog::actionCheckpoint).arg(number),
 			"(action, seq, params)");
 	changeFile(change);
 	QCOMPARE(sqlValue(QString("SELECT seq FROM audit_log INDEXED BY i_c "
 		"WHERE action='%1' ORDER BY seq DESC LIMIT 1")
-		.arg(AuditLog::actionCheckpoint)).toLongLong(), qint64(9000000));
+		.arg(AuditLog::actionCheckpoint)).toLongLong(), number);
 	warning->takeNotices();
 	appendSample(8);
 	QStringList n = warning->takeNotices();
