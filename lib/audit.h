@@ -505,8 +505,9 @@ class AuditLog
 	 * is left, or the log does not lead to it; no new key is created),
 	 * audit_checkpoint_missing (too long an unsigned tail, see
 	 * adoptUnanchored()), audit_chain_broken (the entries since the last
-	 * checkpoint do not chain, or the answers of the database do not fit
-	 * together; nothing is signed), empty_audit_log. */
+	 * checkpoint do not chain, a checkpoint or announcement is not valid,
+	 * or the answers of the database do not fit together; nothing is
+	 * signed), empty_audit_log. */
 	static AuditEntry checkpoint(const ServiceContext &ctx);
 	/* Creates a new audit key, announces it and signs a checkpoint with
 	 * the old key that names the new one; the old key is retired */

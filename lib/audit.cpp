@@ -839,17 +839,18 @@ static int signedInterval(const QVariantMap &checkpointParams)
 	return n > 0 ? n : AuditLog::defaultCheckpointInterval;
 }
 
-/* The newest checkpoint: its seq, 0 for none, and the interval it signed, 0
- * for none. Only says when a checkpoint is due and where scanUnsigned() may
+/* The newest checkpoint up to head: its seq, 0 for none, and the interval it
+ * signed, 0 for none. Only says when a checkpoint is due and where scanUnsigned() may
  * start: the answer comes from an index, which may hold anything in a
  * changed file (BTD-351). */
-static qint64 lastCheckpointSeq(int *interval = nullptr)
+static qint64 lastCheckpointSeq(qint64 head, int *interval = nullptr)
 {
 	XSqlQuery q;
 
 	SQL_PREPARE(q, "SELECT seq, params FROM audit_log WHERE action=? "
-			"ORDER BY seq DESC LIMIT 1");
+			"AND seq<=? ORDER BY seq DESC LIMIT 1");
 	q.bindValue(0, QString(AuditLog::actionCheckpoint));
+	q.bindValue(1, head);
 	q.exec();
 	throwOnError(q);
 	if (!q.next()) {
@@ -977,9 +978,12 @@ static void checkpointIfDue(const ServiceContext &ctx, qint64 seq)
 	/* insertEntry() has committed or joined the caller's transaction */
 	bool callerTransaction = DbTransaction::active();
 	try {
-		head = lastCheckpointSeq(&signedN);
-		if (seq - head < qMin(AuditLog::checkpointInterval(),
-					tailInterval(signedN)) ||
+		head = lastCheckpointSeq(seq, &signedN);
+		/* a checkpoint after seq is a wrong answer: scanUnsigned()
+		 * refuses and the notice says so */
+		if ((head <= seq && seq - head <
+			qMin(AuditLog::checkpointInterval(),
+					tailInterval(signedN))) ||
 		    head == failedCheckpointHead)
 			return;
 		writeCheckpoint(ctx, false, false, false, &writing);
@@ -1036,7 +1040,7 @@ void AuditBatch::append(const QString &action, const QString &objectType,
 		SQL_PREPARE(insert, insertStatement);
 		head = headEntry();
 		try {
-			unsigned_log = !lastCheckpointSeq();
+			unsigned_log = !lastCheckpointSeq(head.seq);
 		} catch (errorEx &) {
 			/* checkpointIfDue() reports it */
 			unsigned_log = true;
@@ -1569,7 +1573,8 @@ static serviceError damagedIndex()
 	return serviceError("audit_chain_broken", QObject::tr(
 		"The database gives different answers about the audit log, no "
 		"checkpoint is signed. An index may be damaged: rebuild it "
-		"(SQLite: REINDEX) and run --audit-verify"));
+		"(SQLite: REINDEX) and run --audit-verify. If that does not "
+		"help, restore a backup of the database"));
 }
 
 /* What is signed is the last hash that this scan computed itself, and the
@@ -1588,7 +1593,11 @@ static UnsignedTail scanUnsigned(const QString &key)
 	if (!head.seq)
 		throw serviceError("empty_audit_log",
 			QObject::tr("The audit log has no entry to sign"));
-	const qint64 last = lastCheckpointSeq();
+#ifdef BXC_PKI_TEST_SEAMS
+	if (TestSeams::duringAuditSign)
+		TestSeams::duringAuditSign();
+#endif
+	const qint64 last = lastCheckpointSeq(head.seq);
 	const QByteArray pem = publicKey(key);
 
 	auto follow = [&t](ChainCheck &chain, const AuditEntry &e,

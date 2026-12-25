@@ -188,6 +188,8 @@ class test_service_checkpoint : public ServiceTestCase
 	void checkpointOfTheIndex_data();
 	void checkpointOfTheIndex();
 	void replayedCheckpoint();
+	void checkpointOfOtherProcess();
+	void checkpointOutOfRange();
 	void hiddenCheckpoint_data();
 	void hiddenCheckpoint();
 	void checkpointOfForeignKey();
@@ -2514,6 +2516,8 @@ void test_service_checkpoint::checkpointInOtherCase()
 	QCOMPARE(sqlValue(QString("SELECT COUNT(*) FROM audit_log WHERE "
 		"action='%1'").arg(AuditLog::actionCheckpoint)).toInt(), 2);
 	appendSample(8);
+	QCOMPARE(errorCode([&]() { AuditLog::adoptUnanchored(ctx); }),
+		QString("audit_chain_broken"));
 	QCOMPARE(byAction(AuditLog::actionCheckpoint).size(), 1);
 	QCOMPARE(AuditLog::verify().reason, QString("checkpoint_missing"));
 }
@@ -2714,6 +2718,53 @@ void test_service_checkpoint::replayedCheckpoint()
 	QCOMPARE(skipped.code, QString("audit_chain_broken"));
 	QCOMPARE(AuditLog::entries().size(), entries);
 	QCOMPARE(AuditLog::verify().reason, QString("checkpoint_missing"));
+}
+
+/* Another process signs between the two reads of a checkpoint: the log is
+ * fine, so nobody may be sent to repair an index */
+void test_service_checkpoint::checkpointOfOtherProcess()
+{
+	appendSample(2);
+	AuditLog::checkpoint(ctx);
+	appendSample(2);
+	int runs = 0;
+	TestSeams::duringAuditSign = [&]() {
+		if (!runs++)
+			AuditLog::checkpoint(ctx);
+	};
+	QString code = errorCode([&]() { AuditLog::checkpoint(ctx); });
+	TestSeams::duringAuditSign = nullptr;
+	/* the number is taken: a write error, not a verdict on the log */
+	QCOMPARE(code, QString("database_error"));
+	QCOMPARE(runs, 2);
+	QCOMPARE(errorCode([&]() { AuditLog::checkpoint(ctx); }), QString());
+	AuditVerifyResult r = AuditLog::verify();
+	QVERIFY2(r.ok(), r.toJson().constData());
+	QVERIFY(r.gaps.isEmpty());
+}
+
+/* An index that puts the last checkpoint far behind the end of the log: no
+ * checkpoint would ever be due again, and nobody would hear of it */
+void test_service_checkpoint::checkpointOutOfRange()
+{
+	Settings["audit_checkpoint_interval"] = 5;
+	appendSample(13);
+	QList<AuditEntry> cps = byAction(AuditLog::actionCheckpoint);
+	QStringList change = seqWithoutKey();
+	change << "DROP INDEX IF EXISTS i_audit_log_action"
+		<< lyingIndex("i_c", QString("(action, CASE seq WHEN %1 THEN "
+			"9000000 ELSE seq END, params)").arg(cps.last().seq),
+			"(action, seq, params)");
+	changeFile(change);
+	QCOMPARE(sqlValue(QString("SELECT seq FROM audit_log INDEXED BY i_c "
+		"WHERE action='%1' ORDER BY seq DESC LIMIT 1")
+		.arg(AuditLog::actionCheckpoint)).toLongLong(), qint64(9000000));
+	warning->takeNotices();
+	appendSample(8);
+	QStringList n = warning->takeNotices();
+	QCOMPARE(n.size(), 1);
+	QVERIFY2(n[0].contains("audit_chain_broken") &&
+		n[0].contains("REINDEX"), CCHAR(n[0]));
 }
 
 void test_service_checkpoint::hiddenCheckpoint_data()
@@ -3005,6 +3056,14 @@ void test_service_checkpoint::removingSchemaFails_data()
 		"PRAGMA writable_schema=ON",
 		"UPDATE sqlite_master SET rootpage=(SELECT rootpage FROM "
 		"sqlite_master WHERE name='audit_log') WHERE name='btd351'",
+		"PRAGMA writable_schema=OFF" };
+	/* SQLite reads the page number from a BLOB, too */
+	QTest::newRow("table on the same page, as BLOB") << QStringList {
+		"CREATE TABLE btd351 (seq INTEGER PRIMARY KEY)",
+		"PRAGMA writable_schema=ON",
+		"UPDATE sqlite_master SET rootpage=CAST(CAST((SELECT rootpage "
+		"FROM sqlite_master WHERE name='audit_log') AS TEXT) AS BLOB) "
+		"WHERE name='btd351'",
 		"PRAGMA writable_schema=OFF" };
 	QTest::newRow("view") << QStringList {
 		"ALTER TABLE audit_log RENAME TO a_log",

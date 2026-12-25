@@ -55,6 +55,9 @@ namespace TestSeams
 	/* AuditLog::verify() (BTD-156): called for every entry, before it
 	 * is computed */
 	extern std::function<void()> duringAuditEntry;
+	/* writeCheckpoint() (BTD-351): called after the head of the log is
+	 * read, before its last checkpoint */
+	extern std::function<void()> duringAuditSign;
 	/* pki_scard (BTD-316): the next read of CKA_EC_PARAMS of a token
 	 * key fails with the PKCS#11 return value rv */
 	void failNextEcParamsRead(unsigned long rv);
