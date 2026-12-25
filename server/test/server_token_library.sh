@@ -23,7 +23,7 @@ P="$WORK/pki"
 DB="$WORK/server.xdb"
 export XCA_SERVER_DB_PASSWORD="Server-Db-Pw-370"
 export XCA_TEST_LIBRARY_MARKER="$WORK/marker"
-PORT=$((27000 + $$ % 990))
+PORT=$((29000 + $$ % 990))
 PID=""
 fails=0
 

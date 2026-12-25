@@ -77,6 +77,11 @@ string(JSON j SET "${VALID}" limits payload_max_bytes "\"1M\"")
 check(limit-type 2 "/limits/payload_max_bytes" "${j}")
 string(JSON j SET "${VALID}" limits header_max_bytes "0")
 check(limit-zero 2 "/limits/header_max_bytes" "${j}")
+# BTD-319: at most the line limit of cpp-httplib the server is built with
+string(JSON j SET "${VALID}" limits header_max_bytes "16385")
+check(header-max-above-line-limit 2 "/limits/header_max_bytes" "${j}")
+string(JSON j SET "${VALID}" limits header_max_bytes "16384")
+check(header-max-16384 0 "" "${j}")
 # BTD-304: the threads and the accept queue of cpp-httplib are explicit;
 # read and write timeouts at most 300 s
 string(JSON j REMOVE "${VALID}" limits worker_threads)
@@ -199,6 +204,12 @@ string(JSON j SET "${VALID}" tls key_password "\"env:XCA_SERVER_KEY_PASSWORD\"")
 check(key-password 0 "" "${j}")
 string(JSON j SET "${VALID}" tls key_password "\"hunter2\"")
 check(key-password-literal 2 "/tls/key_password" "${j}")
+# BTD-313: the CRLs of the client CAs are required (their content is
+# checked at start, server_auth.sh section G)
+string(JSON j REMOVE "${VALID}" tls client_crl)
+check(missing-client-crl 2 "/tls/client_crl" "${j}")
+string(JSON j SET "${VALID}" tls client_crl "\"\"")
+check(empty-client-crl 2 "/tls/client_crl" "${j}")
 
 if(failures)
   message(FATAL_ERROR "${failures}")
