@@ -718,7 +718,7 @@ try:
         c.t = context().wrap_bio(c.i, c.o)
         c.handshake()
         unread.append(c)
-    for c in unread:
+        # at once: an idle connection is closed after a few seconds
         c.s.settimeout(2)
         try:
             for _ in range(200):
