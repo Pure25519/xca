@@ -57,6 +57,7 @@ class test_main: public QObject
 
 	/* damagedExtensions.cpp */
 	void damagedCertificateDetails();
+	void unreadableKeyDetails();
 	void requestAttributeNoString();
 
 	/* dialogParent.cpp */

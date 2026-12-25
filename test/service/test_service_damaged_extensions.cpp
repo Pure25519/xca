@@ -32,12 +32,17 @@
 #include "lib/func_base.h"
 #include "lib/importexport.h"
 #include "lib/issuance.h"
+#include "lib/issuance_checks.h"
+#include "lib/issuer_state.h"
 #include "lib/json_report.h"
 #include "lib/pki_crl.h"
+#include "lib/pki_export.h"
 #include "lib/pki_temp.h"
 #include "lib/pki_x509.h"
 #include "lib/pki_x509req.h"
+#include "lib/sql.h"
 #include "lib/template.h"
+#include "lib/x509rev.h"
 #include "lib/x509v3ext.h"
 
 #include "ServiceTestCase.h"
@@ -51,13 +56,18 @@ class test_service_damaged_extensions : public ServiceTestCase
 	/* the extension of nid with these bytes as its value */
 	static X509_EXTENSION *raw(int nid, const QByteArray &value);
 	static QByteArray cert(X509_EXTENSION *ext, const char *cn = "damaged",
-			bool ca = false);
+			bool ca = false,
+			const std::function<void(X509 *)> &edit = nullptr);
 	static QByteArray request(X509_EXTENSION *ext, X509_ATTRIBUTE *att);
 	/* imports each PEM on its own; the stored objects are read
 	 * afterwards, also from the reopened database. All values of one
 	 * extension share a database: opening one is what takes time */
 	void importAndRead(const QMap<QString, QByteArray> &pems);
 	template <class Db, class Pki> void readAll();
+	pki_x509 *importCa(const QByteArray &pem);
+	IssuanceSpec leaf(pki_x509 *signer);
+	QString lastText{};
+	QString codeOf(const std::function<void()> &f);
 
   private slots:
 	void extension_data();
@@ -72,6 +82,13 @@ class test_service_damaged_extensions : public ServiceTestCase
 	void issuerNameConstraints();
 	void damagedCaLimits_data();
 	void damagedCaLimits();
+	void caWithoutReadableEnd();
+	void damagedGeneration_data();
+	void damagedGeneration();
+	void newCertificateDecodes_data();
+	void newCertificateDecodes();
+	void damagedHasNoPurpose();
+	void unreadableKeyAsJwk();
 	void keyUsageStaysInTemplate();
 	void longOid_data();
 	void longOid();
@@ -103,7 +120,8 @@ X509_EXTENSION *test_service_damaged_extensions::raw(int nid,
 }
 
 QByteArray test_service_damaged_extensions::cert(X509_EXTENSION *ext,
-				const char *cn, bool ca)
+				const char *cn, bool ca,
+				const std::function<void(X509 *)> &edit)
 {
 	X509 *x = X509_new();
 	X509_NAME *n = testName(cn);
@@ -120,7 +138,10 @@ QByteArray test_service_damaged_extensions::cert(X509_EXTENSION *ext,
 		X509_add_ext(x, bc, -1);
 		X509_EXTENSION_free(bc);
 	}
-	X509_add_ext(x, ext, -1);
+	if (ext)
+		X509_add_ext(x, ext, -1);
+	if (edit)
+		edit(x);
 	X509_sign(x, testKey(), EVP_sha256());
 	BioByteArray pem;
 	PEM_write_bio_X509(pem, x);
@@ -485,52 +506,255 @@ void test_service_damaged_extensions::issuerNameConstraints()
 		X509_V_ERR_UNSUPPORTED_CONSTRAINT_SYNTAX);
 }
 
-void test_service_damaged_extensions::damagedCaLimits_data()
+/* A certificate with this name and the key testKey(), with its key */
+pki_x509 *test_service_damaged_extensions::importCa(const QByteArray &pem)
 {
-	QTest::addColumn<int>("nid");
-	for (int nid : { NID_name_constraints, NID_ext_key_usage }) {
-		QTest::addRow("%s", OBJ_nid2sn(nid)) << nid;
-	}
-}
-
-/* A limit of the CA that does not decode is no missing limit: nothing is
- * issued under it */
-void test_service_damaged_extensions::damagedCaLimits()
-{
-	QFETCH(int, nid);
 	BioByteArray keyPem;
 	PEM_write_bio_PrivateKey(keyPem, testKey(), nullptr, nullptr, 0,
 			nullptr, nullptr);
+	QList<pki_x509 *> before = Store.getAll<pki_x509>();
 	ImportSpec in;
-	in.data = cert(raw(nid, damagedValues()["null"]), "limited CA", true) +
-			keyPem.byteArray();
+	in.data = pem;
+	if (Store.getAll<pki_key>().isEmpty())
+		in.data += keyPem.byteArray();
 	in.dataName = "ca.pem";
 	Database.importItems(ctx, in);
-	QCOMPARE(Store.getAll<pki_x509>().size(), 1);
-	pki_x509 *ca = Store.getAll<pki_x509>().first();
-	QVERIFY(ca->getRefKey());
+	for (pki_x509 *x : Store.getAll<pki_x509>()) {
+		if (!before.contains(x) && x->getRefKey())
+			return x;
+	}
+	return nullptr;
+}
 
+/* The error code of f, its text in lastText */
+QString test_service_damaged_extensions::codeOf(const std::function<void()> &f)
+{
+	lastText.clear();
+	try {
+		f();
+	} catch (serviceError &err) {
+		lastText = err.getString();
+		return err.code;
+	} catch (errorEx &err) {
+		return "errorEx: " + err.getString();
+	}
+	return QString();
+}
+
+IssuanceSpec test_service_damaged_extensions::leaf(pki_x509 *signer)
+{
 	IssuanceSpec spec;
 	spec.name = "leaf";
 	spec.subject.addEntryByNid(NID_commonName, "leaf");
 	spec.key = Database.model<db_key>()->newKey(ctx,
 			keyjob("EC:prime256v1"), "leaf key");
-	spec.signer = ca;
+	spec.signer = signer;
 	spec.notBefore = a1time(QDateTime::currentDateTimeUtc());
 	spec.notAfter = a1time(QDateTime::currentDateTimeUtc().addSecs(3600));
 	spec.hashAlgo = digest(NID_sha256);
 	spec.extensions.basicCA = ExtensionSpec::bc_not_ca;
-	QString code, text;
-	try {
-		Database.model<db_x509>()->newCert(ctx, spec);
-	} catch (serviceError &err) {
-		code = err.code;
-		text = err.getString();
+	return spec;
+}
+
+void test_service_damaged_extensions::damagedCaLimits_data()
+{
+	QTest::addColumn<int>("nid");
+	for (int nid : { NID_basic_constraints, NID_key_usage,
+			NID_name_constraints, NID_ext_key_usage,
+			NID_subject_key_identifier, NID_subject_alt_name,
+			NID_authority_key_identifier,
+			NID_crl_distribution_points }) {
+		QTest::addRow("%s", OBJ_nid2sn(nid)) << nid;
 	}
-	QCOMPARE(code, nid == NID_name_constraints ?
-		"name_constraints_violation" : "eku_not_in_issuer");
-	QVERIFY2(text.contains("limited CA"), CCHAR(text));
+}
+
+/* A limit of the CA that does not decode is no missing limit: the CA signs
+ * no certificate, no CA and no CRL. OpenSSL reports no key usage and no
+ * path length for a certificate with any extension it cannot read. */
+void test_service_damaged_extensions::damagedCaLimits()
+{
+	QFETCH(int, nid);
+	pki_x509 *ca = importCa(cert(raw(nid, damagedValues()["null"]),
+			"limited CA", nid != NID_basic_constraints));
+	QVERIFY(ca);
+
+	IssuanceSpec spec = leaf(ca);
+	db_x509 *certs = Database.model<db_x509>();
+	QCOMPARE(codeOf([&]() { certs->newCert(ctx, spec); }),
+		QString("issuer_damaged"));
+	QVERIFY2(lastText.contains("limited CA"), CCHAR(lastText));
+	spec.extensions.basicCA = ExtensionSpec::bc_ca;
+	QCOMPARE(codeOf([&]() { certs->newCert(ctx, spec); }),
+		QString("issuer_damaged"));
+	AuditParams params;
+	QCOMPARE(codeOf([&]() { IssuanceChecks::preflight(spec, params); }),
+		QString("issuer_damaged"));
+	QCOMPARE(codeOf([&]() {
+		Database.model<db_crl>()->newCrl(ctx, crljob(ca));
+	}), QString("issuer_damaged"));
+	QVERIFY2(lastText.contains("limited CA"), CCHAR(lastText));
 	QCOMPARE(Store.getAll<pki_x509>().size(), 1);
+	QCOMPARE(Store.getAll<pki_crl>().size(), 0);
+}
+
+/* The same for a CA whose end is no time: it counted as one without end */
+void test_service_damaged_extensions::caWithoutReadableEnd()
+{
+	pki_x509 *ca = importCa(cert(nullptr, "endless CA", true, [](X509 *x) {
+		ASN1_STRING_set1_data(X509_getm_notAfter(x),
+			(const uint8_t *)"269901010000Z", 13);
+	}));
+	QVERIFY(ca);
+	QVERIFY(!ca->getNotAfter().isValid());
+	IssuanceSpec spec = leaf(ca);
+	AuditParams params;
+	QCOMPARE(codeOf([&]() { IssuanceChecks::preflight(spec, params); }),
+		QString("invalid_validity"));
+	QCOMPARE(codeOf([&]() {
+		Database.model<db_crl>()->newCrl(ctx, crljob(ca));
+	}), QString("invalid_validity"));
+	QCOMPARE(Store.getAll<pki_crl>().size(), 0);
+}
+
+void test_service_damaged_extensions::damagedGeneration_data()
+{
+	QTest::addColumn<int>("nid");
+	QTest::newRow("basicConstraints") << int(NID_basic_constraints);
+	QTest::newRow("keyUsage") << int(NID_key_usage);
+	QTest::newRow("subjectAltName") << int(NID_subject_alt_name);
+}
+
+/* A CA certificate with a damaged extension stays a generation of its
+ * issuer (name and key): what is stored for the one counts for the other.
+ * Before, it had no generations at all, not even itself: its CRL was empty
+ * and the policies of the issuer did not hold for it (BTD-344). */
+void test_service_damaged_extensions::damagedGeneration()
+{
+	QFETCH(int, nid);
+	auto idsOf = [](const pki_x509 *c) {
+		QStringList l;
+		for (const QVariant &v : IssuerState::ids(c))
+			l << v.toString();
+		l.sort();
+		return l;
+	};
+	auto serials = [](const pki_x509 *c) {
+		QStringList l;
+		for (const x509rev &r : IssuerState::crlEntries(c))
+			l << r.getSerial().toHex();
+		l.sort();
+		return l;
+	};
+	auto rev = [](const char *hex) {
+		x509rev r;
+		a1int serial;
+		serial.setHex(hex);
+		r.setSerial(serial);
+		r.setDate(a1time());
+		return r;
+	};
+	pki_x509 *damaged = importCa(cert(raw(nid, damagedValues()["null"]),
+			"two CAs", nid != NID_basic_constraints));
+	QVERIFY(damaged);
+	QCOMPARE(idsOf(damaged), QStringList(damaged->getSqlItemId()
+						.toString()));
+	Transaction;
+	TransThrow();
+	IssuerState::revoke(ctx, damaged, rev("0A01"), nullptr);
+	TransCommitThrow();
+	QVERIFY(IssuerState::isRevoked(damaged, rev("0A01").getSerial()));
+	QCOMPARE(serials(damaged), QStringList("0A01"));
+
+	/* the healthy certificate takes over what stands under the other,
+	 * and a revocation under it holds for both */
+	pki_x509 *ca = importCa(cert(nullptr, "two CAs", true, [](X509 *x) {
+		ASN1_INTEGER_set(X509_get_serialNumber(x), 346);
+	}));
+	QVERIFY(ca);
+	QCOMPARE(idsOf(ca).size(), 2);
+	QCOMPARE(idsOf(ca), idsOf(damaged));
+	QCOMPARE(serials(ca), QStringList("0A01"));
+	{
+		Transaction;
+		TransThrow();
+		IssuerState::revoke(ctx, ca, rev("0A02"), nullptr);
+		TransCommitThrow();
+	}
+	QCOMPARE(serials(damaged), (QStringList { "0A01", "0A02" }));
+	QCOMPARE(serials(ca), (QStringList { "0A01", "0A02" }));
+	QVERIFY(!IssuerState::incomplete());
+
+	/* no CA: neither healthy nor damaged */
+	pki_x509 *noCa = importCa(cert(raw(NID_subject_alt_name,
+		damagedValues()["null"]), "two CAs", false, [](X509 *x) {
+		ASN1_INTEGER_set(X509_get_serialNumber(x), 347);
+	}));
+	QVERIFY(noCa);
+	QCOMPARE(idsOf(noCa), QStringList());
+	QCOMPARE(idsOf(ca).size(), 2);
+	int id = damaged->getSqlItemId().toInt();
+	Database.close();
+	openDatabase();
+	damaged = Store.lookupPki<pki_x509>(id);
+	QVERIFY(damaged);
+	QCOMPARE(idsOf(damaged).size(), 2);
+	QCOMPARE(serials(damaged), (QStringList { "0A01", "0A02" }));
+	QVERIFY(AuditLog::verify().ok());
+}
+
+void test_service_damaged_extensions::newCertificateDecodes_data()
+{
+	QTest::addColumn<QString>("line");
+	for (const char *name : { "keyUsage", "extendedKeyUsage",
+			"subjectAltName", "crlDistributionPoints" })
+		QTest::newRow(name) << QString("%1=DER:05:00").arg(name);
+}
+
+/* Every check of the names and the usage reads the extensions of the new
+ * certificate: one that does not decode was not checked and was signed */
+void test_service_damaged_extensions::newCertificateDecodes()
+{
+	QFETCH(QString, line);
+	pki_x509 *ca = importCa(cert(nullptr, "good CA", true));
+	QVERIFY(ca);
+	IssuanceSpec spec = leaf(ca);
+	spec.extensions.advanced = line;
+	QCOMPARE(codeOf([&]() {
+		Database.model<db_x509>()->newCert(ctx, spec);
+	}), QString("invalid_extension"));
+	QCOMPARE(Store.getAll<pki_x509>().size(), 1);
+}
+
+/* OpenSSL accepts such a certificate for no purpose; -1 was taken for yes */
+void test_service_damaged_extensions::damagedHasNoPurpose()
+{
+	pki_x509 crt, good;
+	crt.fromPEMbyteArray(cert(raw(NID_key_usage,
+		damagedValues()["null"])), "ku.pem");
+	QCOMPARE(crt.purposes().size(), 0);
+	good.fromPEMbyteArray(cert(nullptr), "good.pem");
+	QVERIFY(good.purposes().size() > 0);
+}
+
+/* A public key of an unknown algorithm: no JSON Web Key, and no crash */
+void test_service_damaged_extensions::unreadableKeyAsJwk()
+{
+	QByteArray der = QByteArray::fromBase64(cert(nullptr).split('-')[10]);
+	QVERIFY(der.size() > 100);
+	/* id-ecPublicKey 1.2.840.10045.2.1 becomes ...2.9 */
+	int at = der.indexOf(QByteArray::fromHex("2a8648ce3d0201"));
+	QVERIFY(at > 0);
+	der[at + 6] = 9;
+	importAndRead({ { "key", "-----BEGIN CERTIFICATE-----\n" +
+		der.toBase64() + "\n-----END CERTIFICATE-----\n" } });
+	QList<pki_x509 *> all = Store.getAll<pki_x509>();
+	QCOMPARE(all.size(), 1);
+	QVERIFY(!all[0]->getPubKey());
+	QVERIFY(Database.model<db_x509>()->exportFlags(all[0]) & F_JWK);
+	QCOMPARE(codeOf([&]() {
+		QJsonObject json;
+		all[0]->fillJWK(json, pki_export::by_id(42));
+	}), QString("format_not_applicable"));
 }
 
 /* A key usage that does not decode was dropped without a word */

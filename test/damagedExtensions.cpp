@@ -2,7 +2,8 @@
  *
  * The details dialog shows a certificate whose basicConstraints does not
  * decode and a request whose attribute is no string (BTD-345). The second
- * one ended the GUI; of the first only the list and the reports did.
+ * one ended the GUI, as did a public key of an unknown algorithm; of the
+ * first only the list and the reports did.
  */
 
 #include <QLabel>
@@ -46,6 +47,40 @@ void test_main::damagedCertificateDetails()
 	CertDetail dlg(mainwin);
 	dlg.setX509super(&cert);
 	QCOMPARE(dlg.windowTitle().isEmpty(), false);
+}
+
+/* A public key of an unknown algorithm: the dialog says that there is none.
+ * It wrote the name of the certificate through a null pointer. */
+void test_main::unreadableKeyDetails()
+{
+	EVP_PKEY *key = EVP_PKEY_Q_keygen(nullptr, nullptr, "EC", "P-256");
+	X509 *x = X509_new();
+	X509_set_version(x, X509_VERSION_3);
+	X509_set_pubkey(x, key);
+	X509_gmtime_adj(X509_getm_notBefore(x), 0);
+	X509_gmtime_adj(X509_getm_notAfter(x), 86400);
+	X509_sign(x, key, EVP_sha256());
+	EVP_PKEY_free(key);
+	unsigned char *buf = nullptr;
+	int len = i2d_X509(x, &buf);
+	QByteArray der((const char *)buf, len);
+	OPENSSL_free(buf);
+	X509_free(x);
+	/* id-ecPublicKey 1.2.840.10045.2.1 becomes ...2.9 */
+	int at = der.indexOf(QByteArray::fromHex("2a8648ce3d0201"));
+	QVERIFY(at > 0);
+	der[at + 6] = 9;
+
+	pki_x509 cert("unknown key");
+	cert.fromPEMbyteArray("-----BEGIN CERTIFICATE-----\n" + der.toBase64() +
+		"\n-----END CERTIFICATE-----\n", "key.pem");
+	CertDetail dlg(mainwin);
+	dlg.setX509super(&cert);
+	QStringList texts;
+	for (const QLabel *l : dlg.findChildren<QLabel *>())
+		texts << l->text();
+	QVERIFY2(texts.contains(CertDetail::tr("Not available")),
+		CCHAR(texts.join("|")));
 }
 
 void test_main::requestAttributeNoString()

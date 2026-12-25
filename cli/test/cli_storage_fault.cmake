@@ -69,4 +69,21 @@ foreach(w init parent sign import bootstrap)
   endforeach()
 endforeach()
 
+# The last statement of the transaction, the stamp of the new items, fails:
+# the error names the reason, too. Its code and text were replaced by a
+# fixed "Failed to commit".
+file(COPY_FILE "${BASE}" "${DB}")
+sql("before stamp" "SELECT ${counts}")
+set(before "${out}")
+sql("fault stamp" "CREATE TRIGGER btd350 BEFORE UPDATE OF stamp ON items WHEN old.stamp=0 BEGIN SELECT RAISE(ABORT, 'btd350 injected'); END")
+way(parent 1)
+if(NOT err MATCHES "\"detail\":\"[^\"]*btd350 injected")
+  fail("stamp: the error does not name the fault:\n${err}")
+endif()
+sql("drop stamp" "DROP TRIGGER btd350")
+sql("after stamp" "SELECT ${counts}")
+if(NOT out STREQUAL before)
+  fail("stamp: rows changed from ${before} to ${out}")
+endif()
+
 message(STATUS "bxc-pki storage faults ok")
