@@ -28,6 +28,13 @@
 #  H7. a CRL that expires while the server runs refuses every handshake
 #      (crl_expired) and is logged once; SIGHUP reloads without a client and
 #      without a restart, a bad file at SIGHUP changes nothing
+#  H9. several client CAs, the CRLs of some expired: their clients are refused,
+#      also those of a CA whose key was renewed with a certificate from its
+#      old key (one name, a chain through both CAs, the CRL of the old key in
+#      force); a reload still brings a revocation of another CA and the
+#      removal of an API key; an expired CRL does not replace one in force
+#      and is refused at the start
+#  H10. SIGHUP while the server still starts: it goes on and reloads then
 # Environment: SERVER, BXC_PKI, SQL_EXEC, OPENSSL, WORK, CMAKE and
 # SERVER_TEST_DIR (the base config, BTD-320). POSIX sh (dash).
 
@@ -229,6 +236,10 @@ until_true() {
 start() {
     "$SERVER" --config "$2" > "$WORK/srv/$1.out" 2> "$WORK/srv/$1.err" &
     PID=$!
+    up "$1"
+}
+# up <label>: waits until the server PID answers
+up() {
     for _ in $(seq 1 60); do
         kill -0 "$PID" 2> /dev/null || {
             fail "$1: xca-server exited at start: $(cat "$WORK/srv/$1.err")"
@@ -244,6 +255,8 @@ start() {
     PID=""
     return 1
 }
+# logged <label> <n>: the server has logged n reloads by SIGHUP
+logged() { [ "$(grep -c 'SIGHUP: nothing changed\|"config_reload"' "$WORK/srv/$1.err")" = "$2" ]; }
 # stop <label>: SIGTERM, exit 0; sets START, the seq of the run's server.start
 stop() {
     START=0
@@ -512,15 +525,13 @@ if start h7 "$WORK/h7.json"; then
     refused "H7 after the CRL expired" "$R/h7-expired"
     n=$(grep -c '"client_crl_expired"' "$WORK/srv/h7.err")
     [ "$n" = 1 ] || fail "H7: $n log lines client_crl_expired, expected 1: $(cat "$WORK/srv/h7.err")"
-    # logged <n>: the server has logged n reloads by SIGHUP
-    logged() { [ "$(grep -c 'SIGHUP: nothing changed\|"config_reload"' "$WORK/srv/h7.err")" = "$1" ]; }
     printf 'no CRL here\n' > "$P/h7-crl.pem"
     kill -HUP "$PID"
-    until_true 30 logged 1 || fail "H7: no log line of the failed reload: $(cat "$WORK/srv/h7.err")"
+    until_true 30 logged h7 1 || fail "H7: no log line of the failed reload: $(cat "$WORK/srv/h7.err")"
     kill -0 "$PID" 2> /dev/null || fail "H7: SIGHUP ended the server"
     cp "$P/h4-root2.pem" "$P/h7-crl.pem"
     kill -HUP "$PID"
-    until_true 30 logged 2 || fail "H7: no log line of the reload: $(cat "$WORK/srv/h7.err")"
+    until_true 30 logged h7 2 || fail "H7: no log line of the reload: $(cat "$WORK/srv/h7.err")"
     send "$R/h7-after" admin GET /v1/status
     expect "H7 after SIGHUP with a new CRL" "$R/h7-after" 200
     stop h7
@@ -528,6 +539,128 @@ if start h7 "$WORK/h7.json"; then
     have "H7 failed reload" 1 "action = 'config.reload' AND result = 'failure' AND actor NOT LIKE 'cert:%'"
     have "H7 reload" 1 "action = 'config.reload' AND result = 'success' AND actor NOT LIKE 'cert:%' AND $(pj crl_next_update) LIKE '20%Z'"
     ok "H7 expiry and SIGHUP"
+fi
+
+# === H9: several client CAs, some with an expired CRL ======================================
+# next has the name of root and a new key, certified with the key of root;
+# unlisted is the same, but not in tls.client_ca
+leaf next "crl test root" root ca
+leaf unlisted "crl test root" root ca
+crlexts next
+for n in nextclient nextrevoked; do leaf "$n" "$n" next client; done
+leaf unlistedclient unlistedclient unlisted client
+xs_revoke "$P" next nextrevoked || fail "revoking nextrevoked failed"
+cat "$P/root.pem" "$P/sub3.pem" "$P/next.pem" > "$P/h9.pem"
+# h9crl <file>: tls.client_crl of the three CAs, from h9-root, h9-sub, h9-next
+h9crl() { cat "$P/h9-root.pem" "$P/h9-sub.pem" "$P/h9-next.pem" > "$P/$1.pem"; }
+crl root h9-root -crlexts aki
+crl sub3 h9-sub
+crl next h9-next -crlexts aki
+h9crl h9-crl
+XCA_TEST_CRL_KEY="crl-test-api-key-0123456789-0123456789"
+export XCA_TEST_CRL_KEY
+PORT=$((BASE + 7))
+H9ADMIN=$(xs_role ca-admin "\"client_certs\": [ $ALL, $(cc nextclient "$ROOT"), $(cc nextrevoked "$ROOT"), $(cc unlistedclient "$ROOT") ]")
+H9KEY=$(xs_role reader "\"api_keys\": [ { \"id\": \"leaked\", \"secret\": \"env:XCA_TEST_CRL_KEY\" } ]")
+# h9config <roles>
+h9config() {
+    xs_config listen/port "$PORT" database/path "$(xs_str "$DB")" \
+        tls/cert "$(xs_str "$P/server.pem")" tls/key "$(xs_str "$P/server.key")" \
+        tls/client_ca "$(xs_str "$P/h9.pem")" tls/client_crl "$(xs_str "$P/h9-crl.pem")" \
+        auth/api_keys true auth/denied_per_minute 1000 roles "[ $1 ]" \
+        > "$WORK/h9.json" || die "xs_config failed"
+}
+# bykey <out>: a request with the API key and without a certificate
+bykey() {
+    printf 'GET /v1/status HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nX-API-Key: %s\r\n\r\n' \
+        "$XCA_TEST_CRL_KEY" | timeout 60 "$OPENSSL" s_client -quiet -connect "127.0.0.1:$PORT" \
+        -CAfile "$P/root.pem" > "$1" 2> "$1.tls"
+}
+h9config "$H9ADMIN, $H9KEY"
+if start h9 "$WORK/h9.json"; then
+    for n in admin subclient nextclient demoted; do
+        send "$R/h9-$n" "$n" GET /v1/status
+        expect "H9 $n" "$R/h9-$n" 200
+    done
+    bykey "$R/h9-key"
+    expect "H9 the API key" "$R/h9-key" 200
+    send "$R/h9-nextrevoked" nextrevoked GET /v1/status
+    refused "H9 revoked by the renewed CA" "$R/h9-nextrevoked" "certificate revoked"
+    send "$R/h9-unlisted" unlistedclient GET /v1/status -cert_chain "$P/unlisted.pem"
+    refused "H9 a renewed CA that only the client sends" "$R/h9-unlisted"
+
+    crl sub3 h9-sub -crlsec 15
+    crl next h9-next -crlexts aki -crlsec 15
+    made=$(date +%s)
+    h9crl h9-crl
+    send "$R/h9-short" admin POST /v1/reload
+    expect "H9 reload of CRLs that expire soon" "$R/h9-short" 200
+    left=$((made + 17 - $(date +%s)))
+    [ "$left" -gt 0 ] && sleep "$left"
+    for n in subclient nextclient nextrevoked; do
+        send "$R/h9-exp-$n" "$n" GET /v1/status
+        refused "H9 the CRL of the CA expired: $n" "$R/h9-exp-$n"
+    done
+
+    # beside the expired CRLs: a revocation of root, a role that is taken away
+    xs_revoke "$P" root demoted || fail "revoking demoted failed"
+    crl root h9-root -crlexts aki
+    h9crl h9-crl
+    h9config "$H9ADMIN"
+    kill -HUP "$PID"
+    until_true 30 logged h9 1 || fail "H9: no log line of the reload: $(cat "$WORK/srv/h9.err")"
+    send "$R/h9-revoked" demoted GET /v1/status
+    refused "H9 revoked beside an expired CRL" "$R/h9-revoked" "certificate revoked"
+    bykey "$R/h9-nokey"
+    expect "H9 the API key was taken away beside an expired CRL" "$R/h9-nokey" 401 unauthenticated
+    send "$R/h9-admin2" admin GET /v1/status
+    expect "H9 a CA with a CRL in force" "$R/h9-admin2" 200
+    for n in subclient nextclient nextrevoked; do
+        send "$R/h9-still-$n" "$n" GET /v1/status
+        refused "H9 still expired: $n" "$R/h9-still-$n"
+    done
+    grep '"client_crl_expired"' "$WORK/srv/h9.err" | grep -q "$SUB" ||
+        fail "H9: no log line client_crl_expired that names $SUB: $(cat "$WORK/srv/h9.err")"
+
+    # new CRLs, then the expired ones again
+    cp "$P/h9-crl.pem" "$P/h9-expired.pem"
+    crl sub3 h9-sub
+    crl next h9-next -crlexts aki
+    h9crl h9-crl
+    send "$R/h9-new" admin POST /v1/reload
+    expect "H9 reload of new CRLs" "$R/h9-new" 200
+    cp "$P/h9-expired.pem" "$P/h9-crl.pem"
+    send "$R/h9-old" admin POST /v1/reload
+    expect "H9 an expired CRL instead of one in force" "$R/h9-old" 422 "expired at"
+    send "$R/h9-sub2" subclient GET /v1/status
+    expect "H9 the CRLs in force are kept" "$R/h9-sub2" 200
+    stop h9
+    have "H9 crl_expired" +6 "action = 'auth.denied' AND $(pj reason) = 'crl_expired' AND $(pj subject) IN ('CN=subclient', 'CN=nextclient', 'CN=nextrevoked')"
+    have "H9 crl_missing" 1 "action = 'auth.denied' AND $(pj reason) = 'crl_missing' AND $(pj subject) = 'CN=unlistedclient'"
+    refused_start h9-expired h9 h9-expired "expired at"
+    ok "H9 several client CAs, some with an expired CRL"
+fi
+
+# === H10: SIGHUP while the server starts ===================================================
+# the start waits for the password of the TLS key in a FIFO (the key is not
+# encrypted, any password does)
+PORT=$((BASE + 8))
+mkfifo "$WORK/h10.fifo" || die "mkfifo failed"
+xs_config listen/port "$PORT" database/path "$(xs_str "$DB")" \
+    tls/cert "$(xs_str "$P/server.pem")" tls/key "$(xs_str "$P/server.key")" \
+    tls/key_password "$(xs_str "file:$WORK/h10.fifo")" \
+    tls/client_ca "$(xs_str "$P/root.pem")" tls/client_crl "$(xs_str "$P/h4-root2.pem")" \
+    roles "$(roles "$ALL")" > "$WORK/h10.json" || die "xs_config failed"
+"$SERVER" --config "$WORK/h10.json" > "$WORK/srv/h10.out" 2> "$WORK/srv/h10.err" &
+PID=$!
+# the shell opens the FIFO when the server reads it
+timeout 30 sh -c 'exec 9> "$1"; kill -HUP "$2"; sleep 0.5; echo password >&9' sh \
+    "$WORK/h10.fifo" "$PID" 2> /dev/null
+if up h10; then
+    until_true 30 logged h10 1 || fail "H10: no reload after the start: $(cat "$WORK/srv/h10.err")"
+    stop h10
+    have "H10 reload" 1 "action = 'config.reload' AND result = 'success'"
+    ok "H10 SIGHUP while the server starts"
 fi
 
 [ "$fails" -eq 0 ] || { log "FAIL: $fails check(s)"; exit 1; }
