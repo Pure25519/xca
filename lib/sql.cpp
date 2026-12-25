@@ -71,8 +71,9 @@ static bool beginOutermost(QSqlDatabase &db, bool read, QSqlError *e)
 		if (read)
 			return true;
 		XSqlQuery q;
-		SQL_PREPARE(q, "UPDATE settings SET value=value WHERE key_='schema'");
-		if (q.exec())
+		/* not prepared: Qt prepares on the PostgreSQL server, and after
+		 * a failed PREPARE exec() reports only that there is none */
+		if (q.exec("UPDATE settings SET value=value WHERE key_='schema'"))
 			return true;
 		*e = q.lastError();
 		q.finish();
