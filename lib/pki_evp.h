@@ -41,6 +41,10 @@ class pki_evp: public pki_key
 		/* decrypted: the password callback answered for this read,
 		 * so a decoding error is a wrong password too (BTD-294) */
 		bool openssl_pw_error(bool decrypted = false) const;
+		/* After a PEM key was not read: true to read it again, with
+		 * another form of the password or a new one; false if it is
+		 * refused for rec.reason */
+		bool readAgain(struct RecordedPass &rec, bool decrypted) const;
 
 	public:
 		/* The database password and its hash of the open session

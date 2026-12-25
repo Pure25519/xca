@@ -9,6 +9,7 @@
  * data/legacy-password (data/README.md).
  */
 
+#include <QBuffer>
 #include <QFile>
 #include <QSqlDatabase>
 #include <QSqlError>
@@ -46,6 +47,27 @@ static const QString umlautFile = QString::fromUtf8("Pr\u00fcfung");
 static const QString cyrillicFile = QString::fromUtf8(
 	"\u044d\u043a\u0441\u043f\u043e\u0440\u0442");
 
+/* the ways a private key file is encrypted; no program of the fork writes or
+ * reads an encrypted PVK */
+typedef std::function<int(BIO *, EVP_PKEY *, QByteArray &)> Writer;
+
+static const QMap<QString, Writer> &writers()
+{
+	static const QMap<QString, Writer> w {
+	{ "PKCS#8 PEM", [](BIO *b, EVP_PKEY *k, QByteArray &p) {
+		return PEM_write_bio_PKCS8PrivateKey(b, k, EVP_aes_256_cbc(),
+			p.data(), p.size(), nullptr, nullptr); } },
+	{ "PKCS#8 DER", [](BIO *b, EVP_PKEY *k, QByteArray &p) {
+		return i2d_PKCS8PrivateKey_bio(b, k, EVP_aes_256_cbc(),
+			p.data(), p.size(), nullptr, nullptr); } },
+	{ "RFC 1423 PEM", [](BIO *b, EVP_PKEY *k, QByteArray &p) {
+		return PEM_write_bio_PrivateKey_traditional(b, k,
+			EVP_aes_256_cbc(), (unsigned char *)p.data(), p.size(),
+			nullptr, nullptr); } },
+	};
+	return w;
+}
+
 class test_service_password_encoding : public ServiceTestCase
 {
 	Q_OBJECT
@@ -82,6 +104,8 @@ class test_service_password_encoding : public ServiceTestCase
 	void oldKeyFiles();
 	void wrongFilePassword();
 	void validPaddingByAccident();
+	void refusedContent();
+	void longFilePassword();
 	void oldHashes_data();
 	void oldHashes();
 	void ownPasswordBeforePkcs8();
@@ -244,6 +268,75 @@ void test_service_password_encoding::validPaddingByAccident()
 	EVP_PKEY_free(pkey);
 }
 
+/* The password is right and OpenSSL refuses the key: the reason is reported,
+ * the password is not asked for again */
+void test_service_password_encoding::refusedContent()
+{
+	const QByteArray password = umlaut.toUtf8();
+	PKCS8_PRIV_KEY_INFO *inf = PKCS8_PRIV_KEY_INFO_new();
+	unsigned char *key = (unsigned char *)OPENSSL_zalloc(16);
+	QCOMPARE(PKCS8_pkey_set0(inf, OBJ_txt2obj("1.2.3.4.5", 1), 0,
+			V_ASN1_NULL, nullptr, key, 16), 1);
+	X509_SIG *p8 = PKCS8_encrypt(-1, EVP_aes_256_cbc(),
+			password.constData(), password.size(), nullptr, 0,
+			2048, inf);
+	PKCS8_PRIV_KEY_INFO_free(inf);
+	QVERIFY(p8);
+	BioByteArray b;
+	QCOMPARE(PEM_write_bio_PKCS8(b, p8), 1);
+	X509_SIG_free(p8);
+	pwdialog->expect(password);
+	QString message;
+	try {
+		pki_evp read;
+		read.fromPEMbyteArray(b.byteArray(), "refused.key");
+	} catch (errorEx &err) {
+		message = err.getString();
+	} catch (enum open_result r) {
+		message = QString("asked again: %1").arg(r);
+	}
+	QVERIFY2(message.contains("cannot be read"), CCHAR(message));
+}
+
+/* 600 umlauts are 1200 bytes in UTF-8, more than OpenSSL reads: the file of
+ * the old version still opens, and no file is written that never would */
+void test_service_password_encoding::longFilePassword()
+{
+	QString text(600, QChar(0xfc));
+	QByteArray stored = text.toLatin1();
+	EVP_PKEY *pkey = EVP_EC_gen("P-256");
+	QVERIFY(pkey);
+	for (const QString &format : writers().keys()) {
+		BioByteArray b;
+		QCOMPARE(writers()[format](b, pkey, stored), 1);
+		pki_evp key;
+		pwdialog->expect(text.toUtf8());
+		try {
+			key.fromBytes(b.byteArray(), "long.key");
+		} catch (errorEx &err) {
+			QFAIL(CCHAR(format + ": " + err.getString()));
+		} catch (enum open_result r) {
+			QFAIL(CCHAR(QString("not read: %1").arg(r)));
+		}
+		QVERIFY(EVP_PKEY_eq(pkey, key.getPubKey()) == 1);
+	}
+	EVP_PKEY_free(pkey);
+
+	pki_evp *own = dynamic_cast<pki_evp *>(
+		Database.model<db_key>()->newKey(
+			ServiceContext(ServiceContext::cli, "os:service-test"),
+			keyjob("EC:prime256v1"), "long"));
+	QVERIFY(own);
+	QBuffer out;
+	QVERIFY(out.open(QIODevice::WriteOnly));
+	Passwd pass(text.toUtf8());
+	QVERIFY(fails([&]() {
+		own->writePKCS8(out, EVP_aes_256_cbc(), pass, true); }));
+	QVERIFY(fails([&]() {
+		own->writeKey(out, EVP_aes_256_cbc(), pass, true); }));
+	QCOMPARE(out.data().size(), 0);
+}
+
 /* The password fits the MAC and the content still cannot be decrypted: the
  * reason is reported, not a wrong password */
 void test_service_password_encoding::undecryptablePkcs12()
@@ -355,6 +448,9 @@ void test_service_password_encoding::legacyForm()
 	QCOMPARE(forms.isEmpty(), legacy.isEmpty());
 	if (!forms.isEmpty())
 		QCOMPARE(QByteArray(forms.first()), legacy);
+#ifndef Q_OS_WIN
+	QVERIFY(forms.size() <= 1);
+#endif
 }
 
 void test_service_password_encoding::oldDatabase_data()
@@ -468,27 +564,6 @@ void test_service_password_encoding::oldPkcs12()
 	} catch (enum open_result r) {
 		QFAIL(CCHAR(QString("not opened: %1").arg(r)));
 	}
-}
-
-/* the ways a private key file is encrypted; no program of the fork writes or
- * reads an encrypted PVK */
-typedef std::function<int(BIO *, EVP_PKEY *, QByteArray &)> Writer;
-
-static const QMap<QString, Writer> &writers()
-{
-	static const QMap<QString, Writer> w {
-	{ "PKCS#8 PEM", [](BIO *b, EVP_PKEY *k, QByteArray &p) {
-		return PEM_write_bio_PKCS8PrivateKey(b, k, EVP_aes_256_cbc(),
-			p.data(), p.size(), nullptr, nullptr); } },
-	{ "PKCS#8 DER", [](BIO *b, EVP_PKEY *k, QByteArray &p) {
-		return i2d_PKCS8PrivateKey_bio(b, k, EVP_aes_256_cbc(),
-			p.data(), p.size(), nullptr, nullptr); } },
-	{ "RFC 1423 PEM", [](BIO *b, EVP_PKEY *k, QByteArray &p) {
-		return PEM_write_bio_PrivateKey_traditional(b, k,
-			EVP_aes_256_cbc(), (unsigned char *)p.data(), p.size(),
-			nullptr, nullptr); } },
-	};
-	return w;
 }
 
 void test_service_password_encoding::oldKeyFiles_data()

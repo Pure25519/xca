@@ -106,6 +106,16 @@ int PwDialogCore::pwCallback(char *buf, int size, int rwflag, void *userdata)
 
 	try {
 		result = execute(p, &passwd, rwflag, false);
+		/* What is too long for OpenSSL encrypted no file, but the
+		 * shorter form of an older version may have (BTD-348) */
+		if (result == pw_ok && passwd.size() > size) {
+			for (const Passwd &old : legacyPasswords(passwd)) {
+				if (old.size() > size)
+					continue;
+				passwd = old;
+				break;
+			}
+		}
 		if (result == pw_ok && passwd.size() > size)
 			throw secretError(secretError::unreadable,
 				QObject::tr("The %1 is longer than %2 bytes: %3")
@@ -266,9 +276,10 @@ Passwd PwDialogHeadless::readSource(const QString &source, bool pin)
 		/* getenv() converts it to the ANSI code page */
 		QString text = qEnvironmentVariable(var.toLocal8Bit());
 		SecretGuard guard(text);
-		if (!pin)
+		if (!pin) {
 			pass = passwordBytes(text);
-		else
+			length = text.size();
+		} else
 #endif
 		pass.append(value);
 		chompLine(pass);
@@ -296,7 +307,9 @@ Passwd PwDialogHeadless::readSource(const QString &source, bool pin)
 				.arg(sourceName(source)));
 	if ((length < 0 ? pass.size() : length) > maxLength)
 		throw secretError(secretError::unreadable,
-			QObject::tr("The password from %1 is longer than %2 bytes")
+			(length < 0 ?
+			QObject::tr("The password from %1 is longer than %2 bytes") :
+			QObject::tr("The password from %1 is longer than %2 characters"))
 				.arg(sourceName(source)).arg(maxLength));
 	return pass;
 }

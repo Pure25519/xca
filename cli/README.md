@@ -45,7 +45,7 @@ bxc-pki export "BxC OT Issuing" --format trustlist --target-format opcua-dir --o
   opens with any password of the same shape until then: change the password (GUI, Extra > Change
   DataBase password). The same holds for a key with a password of its own, which the change of the
   database password does not touch: reset its password and set it again. A real `?` in a password
-  also accepts one other character there, in new databases too. On Windows `env:` is UTF-8 as well;
+  also accepts one character outside Latin-1 there, in new databases too. On Windows `env:` is UTF-8 as well;
   what older versions made of it, the ANSI code page, is tried as a third form. A token PIN from
   `pass:` or the GUI stays Latin-1, because a wrong second try would cost a retry of the token.
 - Keys: `--key <type>` generates a new key; the type names are exactly those of the bootstrap
