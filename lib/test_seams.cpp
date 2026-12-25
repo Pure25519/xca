@@ -38,6 +38,8 @@ bool TestSeams::openFailsAfterUnlock()
 	return fail;
 }
 
+std::function<void()> TestSeams::afterAuditKeyGenerated;
+
 static bool lateOpenFailure;
 
 void TestSeams::failNextOpenAfterModels()
@@ -55,7 +57,6 @@ bool TestSeams::openFailsAfterModels()
 std::function<void()> TestSeams::duringMigration;
 std::function<void()> TestSeams::duringAuditVerify;
 std::function<void()> TestSeams::duringAuditCompute;
-std::function<void()> TestSeams::afterAuditKeyGenerated;
 
 static unsigned long ecParamsFailure;
 

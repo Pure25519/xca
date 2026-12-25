@@ -549,9 +549,9 @@ void db_key::setOwnPass(QModelIndex idx, enum pki_key::passType x)
 	targetKey->setOwnPass(x);
 	try {
 		if (!targetKey->sqlUpdatePrivateKey())
-			targetKey->setOwnPass(old_type);
+			targetKey->revertOwnPass(old_type);
 	} catch (...) {
-		targetKey->setOwnPass(old_type);
+		targetKey->revertOwnPass(old_type);
 		throw;
 	}
 }

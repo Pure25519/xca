@@ -729,11 +729,14 @@ QByteArray db_base::exportItems(const ServiceContext &ctx,
 			AuditParams p = params;
 			p.set("name", key->getIntName());
 			p.set("fingerprint", key->fingerprint("der sha256"));
-			/* as written: the clipboard text is never encrypted,
-			 * also with the format "PEM + PKCS#8" (pki_evp::pem);
-			 * a PKCS#12 file with an empty password protects
-			 * nothing */
-			p.set("encrypted", encrypted && !pass.isEmpty());
+			/* as written: of the clipboard texts only the plain
+			 * PKCS#8 one is encrypted, not the format
+			 * "PEM + PKCS#8" (pki_evp::pem); a PKCS#12 file with
+			 * an empty password protects nothing */
+			p.set("encrypted", spec.clipboard ?
+				xport->match_all(F_PKCS8 | F_CRYPT) &&
+					!xport->match_all(F_PEM) :
+				encrypted && !pass.isEmpty());
 			QString enc = opts.mlDsaWritten.value(key);
 			if (!enc.isEmpty()) {
 				p.set("ml_dsa_encoding", enc);

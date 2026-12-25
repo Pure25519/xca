@@ -28,6 +28,7 @@ class pki_evp: public pki_key
 		 * password (BTD-349) */
 		QString encHash{};
 		void checkPasswordHash() const;
+		void forgetEncKey();
 		void init();
 		QByteArray getEncKey() const;
 		QString encKey_b64()
@@ -56,11 +57,16 @@ class pki_evp: public pki_key
 		 * one of the database now, asked for with the description
 		 * (BTD-349). In a transaction it does not ask because
 		 * another process has changed the password, but throws
-		 * database_password_changed */
-		static Passwd databasePassword(const QString &description);
+		 * database_password_changed. hash: the stored hash that the
+		 * password fits */
+		static Passwd databasePassword(const QString &description,
+				QString *hash = nullptr);
 		/* serviceError database_password_changed if the password
 		 * of the session is no longer the one of the database */
 		static void checkSessionPassword();
+		/* After a setOwnPass() that was not stored: the row is as it
+		 * was, and so is this object */
+		void revertOwnPass(enum passType stored);
 		[[noreturn]] static void throwPasswordChanged();
 		static QString md5passwd(QByteArray pass);
 		static QString sha512passwd(QByteArray pass, QString salt);

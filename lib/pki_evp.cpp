@@ -73,6 +73,10 @@ QString pki_evp::sessionHash()
 	XSqlQuery q;
 	SQL_PREPARE(q, "SELECT value FROM settings WHERE key_='pwhash'");
 	q.exec();
+	/* not readable is not unchanged */
+	if (q.lastError().isValid())
+		throwSqlError(q.lastError(), tr("The password of the database "
+			"could not be checked"));
 	QString stored = q.first() ? q.value(0).toString() : QString();
 	return stored.startsWith("T") ? stored : keys->passHash;
 }
@@ -95,9 +99,12 @@ void pki_evp::checkSessionPassword()
 		throwPasswordChanged();
 }
 
-Passwd pki_evp::databasePassword(const QString &description)
+Passwd pki_evp::databasePassword(const QString &description, QString *hash)
 {
 	Passwd pass = sessionPassword();
+	/* read before the check: a change after it is found when the key is
+	 * stored */
+	QString checked = sessionHash();
 	pass_info p(XCA_TITLE, description);
 	p.setPurpose(pass_info::DatabasePassword);
 	while (!validateDatabasePassword(pass)) {
@@ -106,8 +113,24 @@ Passwd pki_evp::databasePassword(const QString &description)
 		if (PwDialogCore::execute(&p, &pass,
 				sessionHash().isEmpty()) != pw_ok)
 			throw errorEx(tr("Password input aborted"));
+		checked = sessionHash();
 	}
+	if (hash)
+		*hash = checked;
 	return pass;
+}
+
+void pki_evp::forgetEncKey()
+{
+	encKey.fill(0);
+	encKey.clear();
+	secretCleanse(encHash);
+}
+
+void pki_evp::revertOwnPass(enum passType stored)
+{
+	forgetEncKey();
+	ownPass = stored;
 }
 
 /* In the transaction that stores encKey: the password must still be the one
@@ -172,14 +195,12 @@ bool pki_evp::sqlUpdatePrivateKey()
 		checkPasswordHash();
 	} catch (...) {
 		/* the stored one counts */
-		encKey.fill(0);
-		encKey.clear();
+		forgetEncKey();
 		throw;
 	}
 	bool ok = q.exec();
 
-	encKey.fill(0);
-	encKey.clear();
+	forgetEncKey();
 
 	if (!ok)
 		throwSqlError(q.lastError(), tr("The private key '%1' could "
@@ -301,6 +322,7 @@ pki_evp::pki_evp(const pki_evp *pk)
 	ownPass = pk->ownPass;
 	isPub = pk->isPub;
 	encKey = pk->getEncKey();
+	encHash = pk->encHash;
 }
 
 pki_evp::pki_evp(const QString &n, int type)
@@ -952,7 +974,7 @@ void pki_evp::encryptKey(const char *password)
 	Passwd ownPassBuf;
 
 	pki_openssl_error();
-	encHash.clear();
+	secretCleanse(encHash);
 	/* This key has its own, private password */
 	if (ownPass == ptPrivate) {
 		int ret;
@@ -973,11 +995,7 @@ void pki_evp::encryptKey(const char *password)
 			ownPassBuf = password;
 			pki_openssl_error();
 		} else {
-			/* A change after this hash is read is found when the
-			 * key is stored */
-			QString hash = sessionHash();
-			ownPassBuf = databasePassword(tr("Please enter the database password for encrypting the key"));
-			encHash = hash;
+			ownPassBuf = databasePassword(tr("Please enter the database password for encrypting the key"), &encHash);
 		}
 	}
 
@@ -1041,7 +1059,7 @@ void pki_evp::bogusEncryptKey()
 
 pki_evp::~pki_evp()
 {
-	encKey.fill(0);
+	forgetEncKey();
 }
 
 QSqlError pki_evp::insertSqlData()
@@ -1060,8 +1078,7 @@ QSqlError pki_evp::insertSqlData()
 	q.bindValue(1, ownPass);
 	q.bindValue(2, encKey_b64());
 	q.exec();
-	encKey.fill(0);
-	encKey.clear();
+	forgetEncKey();
 	return q.lastError();
 }
 

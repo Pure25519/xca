@@ -19,6 +19,7 @@
 
 #include <functional>
 
+#include <openssl/ec.h>
 #include <openssl/pem.h>
 #include <openssl/pkcs12.h>
 
@@ -29,6 +30,7 @@
 #include "lib/db_key.h"
 #include "lib/exception.h"
 #include "lib/func_base.h"
+#include "lib/importexport.h"
 #include "lib/pki_evp.h"
 #include "lib/pki_export.h"
 #include "lib/PwDialogCore.h"
@@ -65,6 +67,9 @@ class test_service_stale_password : public ServiceTestCase
 	void cancelledStoresNothing();
 	void changeBeforeStore();
 	void changeBeforeUpdate();
+	void changeDuringPrompt();
+	void importAfterChange();
+	void resetNotStored();
 	void noPromptInTransaction();
 	void passwordChangeRefused();
 	void newAuditKey();
@@ -77,6 +82,9 @@ class test_service_stale_password : public ServiceTestCase
 	void dumpKeyWithOwnPassword();
 	void dumpAfterPasswordChange();
 	void dumpFailureIsAudited();
+	void dumpNeedsItsAuditEntry();
+	void readOnlyDump();
+	void auditKeyWithStalePassword();
 	void clipboardAfterCancelledPrompt();
 };
 
@@ -201,6 +209,78 @@ void test_service_stale_password::changeBeforeUpdate()
 	evp = key->decryptKey();
 	QVERIFY(evp);
 	EVP_PKEY_free(evp);
+}
+
+/* The password changes while the prompt is open, and the new one is given:
+ * the key fits and is stored */
+void test_service_stale_password::changeDuringPrompt()
+{
+	class Changes : public PwDialogUI_i
+	{
+		std::function<int()> change;
+	  public:
+		explicit Changes(const std::function<int()> &c) : change(c) { }
+		enum open_result execute(pass_info *, Passwd *passwd, bool,
+				bool) override
+		{
+			if (change() != 0)
+				return pw_cancel;
+			*passwd = newPass;
+			return pw_ok;
+		}
+		int selectToken(const QStringList &) override { return -1; }
+		int selectKeySlot(const QString &, const QStringList &) override
+		{
+			return -1;
+		}
+		void pinPadLogin(pass_info *, QThread *) override { }
+	};
+	reopen("", pw_cancel);
+	pwdialog->delegateTo(new Changes([this]() {
+		return otherProcess(dbPassword, newPass); }));
+	QCOMPARE(code([&]() { newKey("second"); }), QString());
+	pwdialog->delegateTo(nullptr);
+	QCOMPARE(count("private_keys"), 2);
+	QVERIFY(fits(stored(lastKey), newPass));
+}
+
+/* An import encrypts within its transaction: refused */
+void test_service_stale_password::importAfterChange()
+{
+	EVP_PKEY *pkey = EVP_EC_gen("P-256");
+	QVERIFY(pkey);
+	BioByteArray pem;
+	QCOMPARE(PEM_write_bio_PrivateKey(pem, pkey, nullptr, nullptr, 0,
+			nullptr, nullptr), 1);
+	EVP_PKEY_free(pkey);
+	QCOMPARE(otherProcess(dbPassword, newPass), 0);
+	ImportSpec spec;
+	spec.data = pem.byteArray();
+	QCOMPARE(code([&]() { Database.importItems(ctx, spec); }),
+		QString("database_password_changed"));
+	QCOMPARE(count("private_keys"), 1);
+	QCOMPARE(otherProcess(newPass, thirdPass), 0);
+}
+
+/* "Reset password" that cannot be stored: the key keeps its own password in
+ * memory as in the database, and nothing is asked for on the way back */
+void test_service_stale_password::resetNotStored()
+{
+	db_key *keys = Database.model<db_key>();
+	pki_evp *key = Store.getAll<pki_evp>().first();
+	pwdialog->expect(keyPass);
+	keys->setOwnPass(keys->index(key), pki_key::ptPrivate);
+	QSqlQuery q;
+	QVERIFY(q.exec("CREATE TRIGGER refuse BEFORE UPDATE ON private_keys "
+		"BEGIN SELECT RAISE(ABORT, 'refused'); END"));
+	pwdialog->expect(keyPass);
+	code([&]() { keys->setOwnPass(keys->index(key), pki_key::ptCommon); });
+	QCOMPARE(key->getOwnPass(), pki_key::ptPrivate);
+	QVERIFY(q.exec("DROP TRIGGER refuse"));
+	pwdialog->expect(keyPass);
+	EVP_PKEY *pkey = key->decryptKey();
+	QVERIFY(pkey);
+	EVP_PKEY_free(pkey);
 }
 
 /* No question while the write lock is held */
@@ -389,6 +469,9 @@ void test_service_stale_password::dumpCancelled()
 	QString dir = out.filePath("none");
 	QVERIFY(!code([&]() { Database.dump(dir); }).isEmpty());
 	QCOMPARE(filesIn(dir), 0);
+	AuditEntry e = AuditLog::entries().last();
+	QCOMPARE(e.action, QString("database.dump"));
+	QCOMPARE(e.errorCode, QString("cancelled"));
 }
 
 void test_service_stale_password::dumpEmptyPassword()
@@ -442,6 +525,37 @@ void test_service_stale_password::dumpFailureIsAudited()
 	QCOMPARE(e.errorCode, QString("incomplete_dump"));
 }
 
+/* Without its audit entry no file is written */
+void test_service_stale_password::dumpNeedsItsAuditEntry()
+{
+	QSqlQuery q;
+	QVERIFY(q.exec("CREATE TRIGGER refuse BEFORE INSERT ON audit_log "
+		"BEGIN SELECT RAISE(ABORT, 'refused'); END"));
+	QString dir = out.filePath("unaudited");
+	QVERIFY(!code([&]() { Database.dump(dir); }).isEmpty());
+	QCOMPARE(filesIn(dir), 0);
+	QVERIFY(q.exec("DROP TRIGGER refuse"));
+}
+
+/* A dump needs its audit entry: refused before a question and a file */
+void test_service_stale_password::readOnlyDump()
+{
+	QString dir = out.filePath("readonly");
+	database_model::read_only = true;
+	QString result = code([&]() { Database.dump(dir); });
+	database_model::read_only = false;
+	QCOMPARE(result, QString("read_only_database"));
+	QVERIFY(!QDir(dir).exists());
+}
+
+/* A password that no longer fits encrypts no audit key */
+void test_service_stale_password::auditKeyWithStalePassword()
+{
+	QCOMPARE(otherProcess(dbPassword, newPass), 0);
+	QCOMPARE(code([&]() { AuditKey::generate(Passwd(dbPassword)); }),
+		QString("database_password_changed"));
+}
+
 /* PKCS#8 encrypted as clipboard format is written with the database
  * password, never with an empty one */
 void test_service_stale_password::clipboardAfterCancelledPrompt()
@@ -459,6 +573,20 @@ void test_service_stale_password::clipboardAfterCancelledPrompt()
 		(void *)dbPassword);
 	QVERIFY2(pkey, "not encrypted with the database password");
 	EVP_PKEY_free(pkey);
+
+	/* and its audit entry says so */
+	reopen(dbPassword, pw_ok);
+	ExportSpec spec;
+	spec.items << Store.getAll<pki_evp>().first();
+	spec.clipboard = true;
+	QString before = Settings["KeyFormat"];
+	Settings["KeyFormat"] = QString::number(28);
+	QByteArray text = Database.model<db_key>()->exportItems(ctx, spec);
+	Settings["KeyFormat"] = before;
+	QVERIFY(text.contains("ENCRYPTED PRIVATE KEY"));
+	AuditEntry e = AuditLog::entries().last();
+	QCOMPARE(e.action, QString("key.export_private"));
+	QCOMPARE(e.params.value("encrypted").toBool(), true);
 }
 
 XCA_SERVICE_TEST_MAIN(test_service_stale_password)

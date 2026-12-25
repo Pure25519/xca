@@ -512,7 +512,7 @@ void MainWindow::closeEvent(QCloseEvent *e)
 
 int MainWindow::checkOldGetNewPass(Passwd &pass)
 {
-	QString passHash = Settings["pwhash"];
+	QString passHash = pki_evp::sessionHash();
 	if (!passHash.isEmpty()) {
 		pass_info p(tr("Current Password"),
 			tr("Please enter the current database password"));
@@ -686,6 +686,7 @@ void MainWindow::enableWriteActions(bool enable)
 		"BNnewTemp", "BNimportTemp", "BNchangeTemp", "BNdeleteTemp",
 		"BNnewCrl", "BNimportCrl", "BNdeleteCrl",
 		"menu_import", "act_extra_changeDbPassword", "act_file_options",
+		"act_extra_dumpDatabase",	/* its audit entry, BTD-349 */
 	};
 	for (QWidget *w : findChildren<QWidget *>())
 		if (writing.contains(w->objectName()))

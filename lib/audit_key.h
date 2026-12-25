@@ -48,6 +48,14 @@ class AuditKey
 		/* The stored hash of the password that encrypts it, for
 		 * store(); never written or logged (BTD-349) */
 		QString passHash{};
+
+		Generated() = default;
+		Generated(const Generated &) = default;
+		Generated &operator=(const Generated &) = default;
+		~Generated()
+		{
+			secretCleanse(passHash);
+		}
 	};
 
 	/* The database password as pki_evp::tryDecryptKey() gets it: the
