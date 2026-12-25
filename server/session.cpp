@@ -20,6 +20,7 @@
 #include "lib/audit.h"
 #include "lib/database_model.h"
 #include "lib/exception.h"
+#include "lib/issuer_state.h"
 #include "lib/oid.h"
 #include "lib/pass_info.h"
 #include "lib/pki_export.h"
@@ -174,6 +175,8 @@ QJsonObject openSession(const Config &config, const QString &httpLibrary)
 			"write its audit entries").arg(config.databasePath));
 	}
 	try {
+		for (const QString &r : IssuerState::heal(serverContext()))
+			qWarning() << "Revocation restored or released:" << r;
 		AuditLog::append(serverContext(), AuditLog::actionServerStart,
 			"database", QString(), AuditParams()
 				.set("listen_address", config.listenAddress)

@@ -42,7 +42,10 @@ class db_key: public db_base
 		 * written by pki_scard::store_token() before): deletes key
 		 * and stores card, whose certificates and requests then
 		 * link to it (BTD-217). Throws the typed error of the store
-		 * step; card stays with the caller then. */
+		 * step; card stays with the caller then. A card with another
+		 * public key than key is refused with token_key_mismatch,
+		 * one the token has not signed with (store_token()) with
+		 * token_key_unproven, before anything changes (BTD-334). */
 		pki_key *replaceWithToken(const ServiceContext &ctx,
 				pki_key *key, pki_key *card);
 		void setOwnPass(QModelIndex idx, enum pki_key::passType);

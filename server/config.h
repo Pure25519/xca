@@ -2,7 +2,8 @@
  *
  * xca-server.json (BTD-154): the configuration of xca-server.
  *
- * Every member is required and explicit, unknown members are refused.
+ * Every member is required and explicit (but tls.key_password and
+ * limits.connections_per_peer_max), unknown members are refused.
  * A secret is a reference, "env:<variable>" or "file:<path>", never the
  * secret itself; an "op://" reference is resolved at deployment (op
  * inject, op run), not by the server. A refused file gives a ConfigError
@@ -53,6 +54,12 @@ class Limits
 	qint64 keepAliveMaxCount{};
 	qint64 jobTimeoutS{};
 	qint64 queueMax{};
+	/* the fixed threads of cpp-httplib and the bound of its accept
+	 * queue (BTD-304) */
+	qint64 workerThreads{};
+	qint64 acceptQueueMax{};
+	/* the open connections of one peer address, optional */
+	qint64 connectionsPerPeerMax{ 32 };
 };
 
 /* A client certificate of a role: its subject and issuer DN, exactly as

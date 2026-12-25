@@ -7,6 +7,8 @@
 
 
 #include "pki_x509.h"
+#include "issuer_state.h"
+#include "cert_index.h"
 #include "pki_x509req.h"
 #include "pki_evp.h"
 #include "pki_scard.h"
@@ -103,11 +105,17 @@ QSqlError pki_x509::insertSqlData()
 	q.bindValue(5, (int)isCA());
 	q.bindValue(6, i2d_b64());
 	q.exec();
+	if (q.lastError().isValid())
+		return q.lastError();
+	/* the filtered columns of the inventory filters (BTD-162) */
+	e = CertIndex::store(this);
+	if (e.isValid())
+		return e;
 
 	resetX509ReqCount();
 
 	if (!isCA())
-		return q.lastError();
+		return QSqlError();
 
 	SQL_PREPARE(q, "INSERT INTO authority (item, template, crlExpire, crlNo, crlDays) "
 			"VALUES (?, ?, ?, 0, ?)");
@@ -149,14 +157,18 @@ QSqlError pki_x509::deleteSqlData()
 	 * overwritten by the next statement's success (BTD-129) */
 	if (e.isValid())
 		return e;
+	/* deleting a CA leaves no generation to complete (BTD-342); asked
+	 * before its row goes */
+	bool current = isCA() && IssuerState::markerCurrent();
 	QStringList tasks; tasks
 		<< "DELETE FROM certs WHERE item=?"
 		<< "DELETE FROM authority WHERE item=?"
-		<< "UPDATE crls SET issuer=NULL WHERE issuer=?"
 		<< "UPDATE certs SET issuer=NULL WHERE issuer=?"
 		<< "DELETE FROM revocations WHERE caId=?"
 		<< "DELETE FROM takeys WHERE item=?"
 		<< "DELETE FROM renewals WHERE item=?"
+		<< "DELETE FROM cert_index WHERE item=?"
+		<< "DELETE FROM cert_san WHERE item=?"
 		;
 	foreach(QString task, tasks) {
 		SQL_PREPARE(q, task);
@@ -169,6 +181,21 @@ QSqlError pki_x509::deleteSqlData()
 	/* the profiles and policies assigned to it as a CA (BTD-167) */
 	SQL_PREPARE(q, "DELETE FROM assignments WHERE owner_type='ca' AND owner=?");
 	q.bindValue(0, sqlItemId.toString());
+	q.exec();
+	e = q.lastError();
+	if (e.isValid())
+		return e;
+	/* another generation of the issuer keeps the CRLs (BTD-342) */
+	QVariant next;
+	foreach(pki_x509 *g, IssuerState::generations(this)) {
+		if (g != this) {
+			next = g->getSqlItemId();
+			break;
+		}
+	}
+	SQL_PREPARE(q, "UPDATE crls SET issuer=? WHERE issuer=?");
+	q.bindValue(0, next);
+	q.bindValue(1, sqlItemId);
 	q.exec();
 	e = q.lastError();
 	if (e.isValid())
@@ -202,6 +229,8 @@ QSqlError pki_x509::deleteSqlData()
 		AffectedItems(q.value(0));
 
 	resetX509ReqCount();
+	if (current && !e.isValid())
+		IssuerState::saveMarker();
 	return q.lastError();
 }
 
@@ -800,9 +829,9 @@ QString pki_x509::getIndexEntry()
 
 bool pki_x509::pem(BioByteArray &b, const ExportOptions &opts)
 {
-	const pki_export *xport = pki_export::by_id(Settings["CertFormat"]);
+	const pki_export *xport = opts.clipboardFormat;
 
-	if (xport->match_all(F_PEM | F_CHAIN)) {
+	if (xport && xport->match_all(F_PEM | F_CHAIN)) {
 		pki_x509 *iss, *prev;
 		for (iss = this, prev = nullptr; iss && iss != prev;
 			prev = iss, iss = iss->getSigner())
@@ -811,7 +840,7 @@ bool pki_x509::pem(BioByteArray &b, const ExportOptions &opts)
 			export_check(PEM_write_bio_X509(b, iss->cert),
 					"PEM_write_bio_X509", iss->what());
 		}
-	} else if (xport->match_all(F_PEM | F_PRIVATE)) {
+	} else if (xport && xport->match_all(F_PEM | F_PRIVATE)) {
 		pki_key *key = getRefKey();
 		if (!key)
 			return false;

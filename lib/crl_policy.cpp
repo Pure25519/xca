@@ -4,6 +4,7 @@
  */
 
 #include "crl_policy.h"
+#include "issuer_state.h"
 
 #include <climits>
 #include <cmath>
@@ -273,8 +274,9 @@ pki_crl *CrlPolicy::latestCrl(const pki_x509 *ca)
 	a1int bestNo;
 	if (!ca)
 		return nullptr;
+	QList<pki_x509 *> gens = IssuerState::generations(ca);
 	for (pki_crl *crl : Store.getAll<pki_crl>()) {
-		if (crl->getIssuer() != ca)
+		if (crl->getIssuer() != ca && !gens.contains(crl->getIssuer()))
 			continue;
 		/* without a CRL number: 0 */
 		a1int no(0L);

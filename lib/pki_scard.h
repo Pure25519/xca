@@ -33,6 +33,9 @@ class pki_scard: public pki_key
 		QString slot_label{};
 		QString object_id{};
 		QList<CK_MECHANISM_TYPE> mech_list{};
+		/* store_token() saw the token sign with the private key of
+		 * this public key (BTD-334) */
+		bool key_proven{};
 		void init(void);
 
 	public:
@@ -82,6 +85,10 @@ class pki_scard: public pki_key
 		void initPin();
 		void changeSoPin();
 		bool isToken();
+		bool provenOnToken() const
+		{
+			return key_proven;
+		}
 		QVariant getIcon(const dbheader *hd) const;
 		QList<CK_MECHANISM_TYPE> getMech_list()
 		{

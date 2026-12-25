@@ -10,6 +10,7 @@
 #include "asn1int.h"
 #include "func.h"
 #include "exception.h"
+#include "issuance.h"
 #include "openssl_compat.h"
 #include <openssl/x509v3.h>
 #include <openssl/conf.h>
@@ -45,6 +46,39 @@ QStringList splitSanEntries(const QString &text)
 	return result;
 }
 
+/* The entry "DNS:copycn" stands for the common names. A CN is foreign
+ * text, for example from a request: it becomes one dNSName or none, never
+ * further entries (BTD-369) */
+static void expandCopyCn(QStringList &entries, X509 *subject)
+{
+	if (!entries.contains("DNS:copycn"))
+		return;
+	x509name xn(X509_get_subject_name(subject));
+	QStringList names;
+	for (int i = 0; i < xn.entryCount(); i++) {
+		if (xn.nid(i) != NID_commonName)
+			continue;
+		const QString cn = xn.getEntry(i);
+		for (const QChar &c : cn) {
+			if (c == ',' || c.unicode() < 0x20)
+				throw serviceError("invalid_extension",
+					QObject::tr("DNS:copycn: the common "
+					"name '%1' is not a DNS name").arg(cn));
+		}
+		names << "DNS:" + cn;
+	}
+	if (names.isEmpty())
+		return;
+	QStringList expanded;
+	for (const QString &entry : entries) {
+		if (entry == "DNS:copycn")
+			expanded << names;
+		else
+			expanded << entry;
+	}
+	entries = expanded;
+}
+
 /*
  * Build a subjectAltName / issuerAltName extension using an OpenSSL CONF
  * section.  This is required when one or more entry values contain a bare
@@ -71,7 +105,7 @@ static X509_EXTENSION *createExtBySection(int nid, bool critical,
 	QString confText    = QString("[%1]\n").arg(sectionName);
 
 	static const QRegularExpression typeRx("^[A-Za-z]+$");
-	static const QRegularExpression confSpecial("([\\\\\"'#$])");
+	static const QRegularExpression confSpecial("([\\\\\"'`#$])");
 	int idx = 0;
 	for (const QString &entry : entries) {
 		QString e = entry.trimmed();
@@ -92,9 +126,9 @@ static X509_EXTENSION *createExtBySection(int nid, bool critical,
 		confText += QString("%1.%2=%3\n").arg(type).arg(idx++).arg(value);
 	}
 
+	const QByteArray confBa = confBytes(confText, false);
 	CONF *conf = NCONF_new(NULL);
 	long err_line = 0;
-	QByteArray confBa = confText.toLocal8Bit();
 	if (NCONF_load_bio(conf, BioByteArray(confBa).ro(), &err_line) != 1) {
 		NCONF_free(conf);
 		return nullptr;
@@ -169,22 +203,6 @@ x509v3ext &x509v3ext::create(int nid, const QString &et, X509V3_CTX *ctx)
 	if (!et.isEmpty()) {
 		QString etext = et;
 
-		// DNS:copycn expansion
-		if (et.contains("DNS:copycn") && ctx && ctx->subject_cert &&
-		    nid == NID_subject_alt_name)
-		{
-			x509name xn(X509_get_subject_name(ctx->subject_cert));
-			QStringList new_san;
-			int i, max = xn.entryCount();
-			for (i = 0; i < max; i++) {
-				if (xn.nid(i) == NID_commonName)
-					new_san << QString("DNS:%1").arg(xn.getEntry(i));
-			}
-			qDebug() << "COUNT" << new_san.size() << new_san.join(", ");
-			if (new_san.size() > 0)
-				etext.replace(QString("DNS:copycn"), new_san.join(", "));
-		}
-
 		// SAN / IAN / nameConstraints preprocessing
 		if (nid == NID_subject_alt_name ||
 		    nid == NID_issuer_alt_name  ||
@@ -204,6 +222,10 @@ x509v3ext &x509v3ext::create(int nid, const QString &et, X509V3_CTX *ctx)
 			/* Split on ", " or on "," followed by a known SAN type
 			 * prefix -- see splitSanEntries() for the full rationale. */
 			QStringList sl = splitSanEntries(etext);
+
+			if (nid == NID_subject_alt_name && ctx &&
+			    ctx->subject_cert)
+				expandCopyCn(sl, ctx->subject_cert);
 
 			/* UPN: -> otherName:msUPN;UTF8: alias expansion */
 			QRegularExpression match("([a-z]+;)*UPN:");
@@ -369,7 +391,19 @@ QString x509v3ext::getConsoleValue(const QString &indent) const
 	return text;
 }
 
-static QString vlist2Section(QStringList vlist, QString tag, QString *sect)
+/* What vlist2Section() returned, as it is written into a configuration
+ * line: the reference to a section as it is, names escaped (BTD-369) */
+static QString confInline(const QString &ret, bool *ok)
+{
+	QString escaped;
+	if (ret.startsWith('@'))
+		return ret;
+	*ok &= confEscape(ret, &escaped);
+	return escaped;
+}
+
+static QString vlist2Section(QStringList vlist, QString tag, QString *sect,
+				bool *ok)
 {
 	/* Check for commas in the text */
 	if (!vlist.join("").contains(","))
@@ -380,8 +414,10 @@ static QString vlist2Section(QStringList vlist, QString tag, QString *sect)
 	for (int i=0; i<vlist.count(); i++) {
 		QString s = vlist[i];
 		int eq = s.indexOf(":");
-		*sect += QString("%1.%2=%3\n").arg(s.left(eq)).
-			arg(i).arg(s.mid(eq+1));
+		QString value;
+		*ok &= confEscape(s.mid(eq+1), &value);
+		*sect += QString("%1.%2=").arg(s.left(eq)).arg(i) + value +
+			"\n";
 	}
 	return QString("@%1_sect\n").arg(tag);
 }
@@ -489,6 +525,20 @@ genName2conf(GENERAL_NAME *gen, QString tag, QString *single, QString *sect)
 	const unsigned char *p;
 	QString ret;
 
+	/* a control character, or a word that means "copy from the
+	 * certificate", does not stay a name as text: DER (BTD-369) */
+	if (gen->type == GEN_EMAIL || gen->type == GEN_DNS ||
+	    gen->type == GEN_URI) {
+		const QString name = asn1ToQString(gen->d.ia5);
+		for (const QChar &c : name) {
+			if (c.unicode() < 0x20)
+				return false;
+		}
+		if ((gen->type == GEN_DNS && name.contains("copycn")) ||
+		    (gen->type == GEN_EMAIL && name == "copy"))
+			return false;
+	}
+
 	switch (gen->type) {
 	case GEN_EMAIL: ret = "email:%1"; break;
 	case GEN_DNS:   ret = "DNS:%1"; break;
@@ -497,10 +547,11 @@ genName2conf(GENERAL_NAME *gen, QString tag, QString *single, QString *sect)
 	case GEN_DIRNAME: {
 		tag += "_dirname";
 		x509name xn(gen->d.dirn);
+		bool ok;
 		*sect += QString("\n[%1]\n"). arg(tag);
-		*sect += xn.taggedValues();
+		*sect += xn.taggedValues(&ok);
 		*single = QString("dirName:") + tag;
-		return true;
+		return ok;
 	}
 	case GEN_IPADD:
 		p = ASN1_STRING_get0_data(gen->d.ip);
@@ -533,10 +584,14 @@ genName2conf(GENERAL_NAME *gen, QString tag, QString *single, QString *sect)
 		ASN1_STRING *a;
 		a = gen->d.otherName->value->value.asn1_string;
 		if (asn1TypePrintable(type)) {
-			*single = QString("otherName:%1;%2:%3").
+			const QString value = asn1ToQString(a);
+			for (const QChar &c : value) {
+				if (c.unicode() < 0x20)
+					return false;
+			}
+			*single = QString("otherName:%1;%2:").
 			arg(obj2SnOid(gen->d.otherName->type_id)).
-			arg(asn1Type2Name(type)).
-			arg(asn1ToQString(a, true));
+			arg(asn1Type2Name(type)) + value;
 		} else {
 			*single = QString("otherName:%1;FORMAT:HEX,%2").
 			arg(obj2SnOid(gen->d.otherName->type_id)).
@@ -552,7 +607,7 @@ genName2conf(GENERAL_NAME *gen, QString tag, QString *single, QString *sect)
 		return false;
 	}
 	if (!ret.isEmpty())
-		*single = ret.arg(asn1ToQString(gen->d.ia5, true));
+		*single = ret.arg(asn1ToQString(gen->d.ia5));
 	return true;
 }
 
@@ -560,6 +615,7 @@ static bool genNameStack2conf(STACK_OF(GENERAL_NAME) *gens, QString tag,
 				QString *single, QString *sect)
 {
 	int i;
+	bool ok = true;
 	QStringList sl;
 	for (i = 0; i < sk_GENERAL_NAME_num(gens); i++) {
 		QString one;
@@ -570,8 +626,8 @@ static bool genNameStack2conf(STACK_OF(GENERAL_NAME) *gens, QString tag,
 		}
 		sl << one;
 	}
-	*single = vlist2Section(sl, tag, sect);
-	return true;
+	*single = vlist2Section(sl, tag, sect, &ok);
+	return ok;
 }
 
 QString x509v3ext::parse_critical() const
@@ -605,7 +661,15 @@ bool x509v3ext::parse_ia5(QString *single, QString *adv) const
 	if (single)
 		*single = ret;
 	else if (adv)
-		*adv = QString("%1=%2\n").arg(OBJ_nid2sn(nid())).arg(ret) +*adv;
+	{
+		QString value;
+		if (!confEscape(ret, &value)) {
+			ASN1_STRING_free(str);
+			return false;
+		}
+		*adv = QString("%1=").arg(OBJ_nid2sn(nid())) + value + "\n" +
+			*adv;
+	}
 
 	ASN1_STRING_free(str);
 	return true;
@@ -627,8 +691,10 @@ bool x509v3ext::parse_generalName(QString *single, QString *adv) const
 	else if (sect.isEmpty() && single) {
 		*single = parse_critical() + ret;
 	} else if (adv) {
-		*adv = QString("%1=%2\n").arg(tag).
-			arg(parse_critical() +ret) + *adv + sect;
+		const QString line = confInline(ret, &retval);
+		if (retval)
+			*adv = QString("%1=").arg(tag) + parse_critical() +
+				line + "\n" + *adv + sect;
 	}
 	/* with its names: sk_GENERAL_NAME_free() left them (BTD-200) */
 	GENERAL_NAMES_free(gens);
@@ -682,12 +748,15 @@ bool x509v3ext::parse_ainfo(QString *single, QString *adv) const
 		sl << QString("%1;%2").arg(OBJ_obj2sn(desc->method)).arg(one);
 	}
 	if (retval) {
-		ret = vlist2Section(sl, tag, &sect);
+		ret = vlist2Section(sl, tag, &sect, &retval);
 		if (sect.isEmpty() && sk_ACCESS_DESCRIPTION_num(ainfo) == 1 && single) {
 			*single = parse_critical() + ret;
 		} else if (adv) {
-			*adv = QString("%1=%2\n").arg(tag).
-				arg(parse_critical() + ret) + *adv + sect;
+			const QString line = confInline(ret, &retval);
+			if (retval)
+				*adv = QString("%1=").arg(tag) +
+					parse_critical() + line + "\n" +
+					*adv + sect;
 		}
 	}
 	AUTHORITY_INFO_ACCESS_free(ainfo);
@@ -743,9 +812,15 @@ bool x509v3ext::parse_Crldp(QString *single, QString *adv) const
 			if (sect.isEmpty()) {
 				if (single)
 					*single = parse_critical() +ret;
-				else if (adv)
-					*adv = QString("%1=%2\n").arg(sn).
-					       arg(parse_critical() +ret) +*adv;
+				else if (adv) {
+					bool ok = true;
+					const QString line = confInline(ret, &ok);
+					if (!ok)
+						goto could_not_parse;
+					*adv = QString("%1=").arg(sn) +
+						parse_critical() + line + "\n" +
+						*adv;
+				}
 				CRL_DIST_POINTS_free(crld);
 				return true;
 			}
@@ -755,6 +830,7 @@ bool x509v3ext::parse_Crldp(QString *single, QString *adv) const
 		DIST_POINT *point = sk_DIST_POINT_value(crld, i);
 		QString tag = QString("crlDistributionPoint%1_sect").arg(i);
 		QString crldpsect = QString("\n[%1]\n").arg(tag);
+		bool ok = true;
 		if (point->distpoint) {
 			if (!point->distpoint->type) {
 				QString ret;
@@ -762,13 +838,14 @@ bool x509v3ext::parse_Crldp(QString *single, QString *adv) const
 						tag + "_fullname", &ret, &othersect))
 					goto could_not_parse;
 
-				crldpsect += "fullname=" + ret +"\n";
+				crldpsect += "fullname=" + confInline(ret, &ok) +
+						"\n";
 			} else {
 				QString mysect = tag + "_relativename";
 				x509name xn(point->distpoint->name.relativename);
 				crldpsect += "relativename=" + mysect + "\n";
 				othersect += QString("\n[%1]\n").arg(mysect) +
-						xn.taggedValues();
+						xn.taggedValues(&ok);
 			}
 		}
 		if (point->reasons) {
@@ -782,8 +859,10 @@ bool x509v3ext::parse_Crldp(QString *single, QString *adv) const
 			if (!genNameStack2conf(point->CRLissuer,
 					tag +"_crlissuer", &ret, &othersect))
 				goto could_not_parse;
-			crldpsect += "CRLissuer=" + ret + "\n";
+			crldpsect += "CRLissuer=" + confInline(ret, &ok) + "\n";
 		}
+		if (!ok)
+			goto could_not_parse;
 		crldps << tag;
 		othersect = crldpsect + othersect;
 	}
@@ -803,19 +882,30 @@ could_not_parse:
 	return false;
 }
 
-static void gen_cpol_notice(QString tag, USERNOTICE *notice, QString *adv)
+/* "name=value\n" with the value escaped (BTD-369) */
+static bool confLine(QString *out, const QString &name, const QString &value)
 {
+	QString escaped;
+	if (!confEscape(value, &escaped))
+		return false;
+	*out += name + "=" + escaped + "\n";
+	return true;
+}
+
+static bool gen_cpol_notice(QString tag, USERNOTICE *notice, QString *adv)
+{
+	bool ok = true;
 	*adv += QString("\n[%1]\n").arg(tag);
 	if (notice->exptext) {
-		*adv += QString("explicitText=%1\n").
-				arg(asn1ToQString(notice->exptext, true));
+		ok &= confLine(adv, "explicitText",
+				asn1ToQString(notice->exptext));
 	}
 	if (notice->noticeref) {
 		NOTICEREF *ref = notice->noticeref;
 		QStringList sl;
 		int i;
-		*adv += QString("organization=%1\n").
-		          arg(asn1ToQString(ref->organization, true));
+		ok &= confLine(adv, "organization",
+				asn1ToQString(ref->organization));
 		for (i = 0; i < sk_ASN1_INTEGER_num(ref->noticenos); i++) {
 			a1int num(sk_ASN1_INTEGER_value(ref->noticenos, i));
 			sl << num.toDec();
@@ -824,6 +914,7 @@ static void gen_cpol_notice(QString tag, USERNOTICE *notice, QString *adv)
 			*adv += QString("noticeNumbers=%1\n").
 					arg(sl.join(", "));
 	}
+	return ok;
 }
 
 static bool gen_cpol_qual_sect(QString tag, POLICYINFO *pinfo, QString *adv)
@@ -846,14 +937,17 @@ static bool gen_cpol_qual_sect(QString tag, POLICYINFO *pinfo, QString *adv)
 		POLICYQUALINFO *qualinfo = sk_POLICYQUALINFO_value(quals, i);
 		switch (OBJ_obj2nid(qualinfo->pqualid)) {
 		case NID_id_qt_cps:
-			polsect += QString("CPS.%1=%2\n").arg(i).
-					arg(asn1ToQString(qualinfo->d.cpsuri, true));
+			if (!confLine(&polsect, QString("CPS.%1").arg(i),
+					asn1ToQString(qualinfo->d.cpsuri)))
+				return false;
 			break;
 		case NID_id_qt_unotice:
 			noticetag = QString("%1_notice%2_sect").arg(tag).arg(i);
 			polsect += QString("userNotice.%1=@%2\n").arg(i).
 					arg(noticetag);
-			gen_cpol_notice(noticetag, qualinfo->d.usernotice, adv);
+			if (!gen_cpol_notice(noticetag,
+					qualinfo->d.usernotice, adv))
+				return false;
 			break;
 		default:
 			return false;
@@ -1093,9 +1187,10 @@ static bool nameConstraint(STACK_OF(GENERAL_SUBTREE) *trees,
 		qDebug("%s: %d '%s'\n", __func__, i, CCHAR(one));
 		sl << prefix + ";" + one;
 	}
-	*single = vlist2Section(sl, tag+prefix, sect);
+	bool ok = true;
+	*single = vlist2Section(sl, tag+prefix, sect, &ok);
 	qDebug("Single: '%s'\n", CCHAR(*single));
-	return true;
+	return ok;
 }
 
 bool x509v3ext::parse_nameConstraints(QString *single, QString *adv) const
@@ -1126,15 +1221,105 @@ bool x509v3ext::parse_nameConstraints(QString *single, QString *adv) const
 		qDebug() << retval << ret;
 		if (single)
 			*single = ret;
-		else if (adv)
-			*adv = QString("%1=%2\n").arg(tag).
-				arg(parse_critical() +ret) + *adv + sect;
+		else if (adv) {
+			/* "@permitted_sect\n, @excluded_sect\n" or names */
+			const QString line = confInline(ret, &retval);
+			if (retval)
+				*adv = QString("%1=").arg(tag) +
+					parse_critical() + line + "\n" +
+					*adv + sect;
+		}
 	}
 	NAME_CONSTRAINTS_free(cons);
 	return retval;
 }
 
+/* True if the text of genConf() builds the very extension it was made
+ * from, and nothing else: a value of a foreign object that left its value,
+ * or that OpenSSL reads differently, does not (BTD-369). The builders are
+ * those of an issuance. */
+static bool rebuilds(const x509v3ext &orig, const QString &single,
+			const QString &adv)
+{
+	int nid = orig.nid();
+	X509V3_CTX ctx{};
+	X509V3_set_ctx(&ctx, NULL, NULL, NULL, NULL, 0);
+	extList built;
+
+	/* the builders refuse an error left over from decoding */
+	ign_openssl_error();
+
+	try {
+		if (!adv.isEmpty()) {
+			ExtensionSpec spec;
+			spec.advanced = adv;
+			built = spec.advancedExts(&ctx);
+		}
+		if (!single.isEmpty()) {
+			x509v3ext e;
+			if (nid == NID_netscape_comment ||
+			    nid == NID_netscape_base_url ||
+			    nid == NID_netscape_revocation_url ||
+			    nid == NID_netscape_ca_revocation_url ||
+			    nid == NID_netscape_renewal_url ||
+			    nid == NID_netscape_ca_policy_url ||
+			    nid == NID_netscape_ssl_server_name)
+				e.create_ia5(nid, single, &ctx);
+			else
+				e.create(nid, single, &ctx);
+			built << e;
+		}
+	} catch (errorEx &) {
+		ign_openssl_error();
+		return false;
+	}
+	ign_openssl_error();
+	if (built.size() != 1 || !built[0].isValid())
+		return false;
+	X509_EXTENSION *a = orig.get(), *b = built[0].get();
+	unsigned char *da = nullptr, *db = nullptr;
+	int la = i2d_X509_EXTENSION(a, &da), lb = i2d_X509_EXTENSION(b, &db);
+	bool same = la > 0 && la == lb && !memcmp(da, db, la);
+	OPENSSL_free(da);
+	OPENSSL_free(db);
+	X509_EXTENSION_free(a);
+	X509_EXTENSION_free(b);
+	return same;
+}
+
 bool x509v3ext::genConf(QString *single, QString *adv) const
+{
+	switch (nid()) {
+	/* "hash" and "keyid" depend on the certificate, noCheck has no
+	 * value, and parse_generic() is DER already */
+	case NID_subject_alt_name:
+	case NID_issuer_alt_name:
+	case NID_crl_distribution_points:
+	case NID_info_access:
+	case NID_certificate_policies:
+	case NID_name_constraints:
+	case NID_netscape_comment:
+	case NID_netscape_base_url:
+	case NID_netscape_revocation_url:
+	case NID_netscape_ca_revocation_url:
+	case NID_netscape_renewal_url:
+	case NID_netscape_ca_policy_url:
+	case NID_netscape_ssl_server_name: {
+		/* these carry text of the object */
+		QString one, text;
+		if (!parseConf(single ? &one : nullptr,
+				adv ? &text : nullptr) ||
+		    !rebuilds(*this, one, text))
+			return false;
+		break;
+	}
+	default:
+		break;
+	}
+	return parseConf(single, adv);
+}
+
+bool x509v3ext::parseConf(QString *single, QString *adv) const
 {
 	int n = nid();
 	switch (n) {
