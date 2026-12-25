@@ -88,6 +88,10 @@ class database_model: public QObject
 		 * the CLI refuses writing commands and the GUI disables the
 		 * write actions; nothing is written during the open. */
 		static bool read_only;
+		/* false: the PKCS#11 libraries that the database names are
+		 * never loaded, accepted or not (xca-server, BTD-370). Set
+		 * before open() */
+		static bool token_libraries;
 		database_model(const QString &dbName,
 				const Passwd &pass = Passwd());
 		~database_model();

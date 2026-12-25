@@ -85,6 +85,33 @@ audit entry `cli.plan` (object type `object`) records the run with the parameter
 `planned` (`type:name,...`) and `count`; a failed plan writes it with result `failure` and the
 error code, after the failure entries of service calls.
 
+## PKCS#11 libraries (BTD-370)
+
+A database names the PKCS#11 libraries of its tokens. bxc-pki and XCA load one only if this user
+accepted it on this computer; the content of a database never decides that.
+
+- `bxc-pki token-library-accept <absolute path>` accepts a library. It opens no database, loads
+  nothing and prints no result document. The options dialog and the question of XCA write the same
+  list: `pkcs11-libraries.json` in the data directory of the user (Linux:
+  `~/.local/share/de.hohnstaedt.xca/`). It is no secret, but only the owner may write it. To withdraw a
+  library, remove its path there. A damaged list, and on Linux and macOS one that somebody else can write,
+  accepts nothing and is not overwritten (`write_failed`): correct or remove it. The portable
+  Windows application keeps the list in its own `settings` directory, so there it belongs to the
+  medium and not to the computer.
+- What is accepted and loaded is the canonical path: a link is followed first, so a link that leads
+  to another file needs a new yes. Not on Windows for a directory junction, or for any link on a
+  network share: there the path as written is accepted, wherever it leads later.
+- Token users do this once per computer, and again when an update of the library changes the file
+  that the path leads to. No command asks, and no option answers for the user.
+
+| Code | Where | Meaning |
+|---|---|---|
+| `token_library_not_accepted` | warning on stderr, `xca --no-gui` too | the database names a library that is not accepted; the command goes on without it |
+| `token_library_refused` | warning on stderr; error of `token-library-accept` (exit code 2) | the name is not an absolute path, or contains a NUL character or (not on Windows) a `$` |
+| `token_library_missing` | error of `token-library-accept` (exit code 2) | there is no such file |
+
+xca-server loads no library that its database names, accepted or not.
+
 ## Design (prepared for `bootstrap`, BTD-166)
 
 | Piece | File | What it does |

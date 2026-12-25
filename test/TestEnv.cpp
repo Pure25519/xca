@@ -8,9 +8,16 @@
 
 #include "TestEnv.h"
 
+#include <QStandardPaths>
+
 TestEnv::TestEnv(enum workDir w)
 	: home(QDir::tempPath() + "/xca-test-home-XXXXXX")
 {
+#if defined(Q_OS_MACOS)
+	/* HOME does not move the standard directories there: a test must not
+	 * change the accepted PKCS#11 libraries of the developer (BTD-370) */
+	QStandardPaths::setTestModeEnabled(true);
+#endif
 	static const char * const xdg[][2] = {
 		{ "XDG_CONFIG_HOME", "/.config" },
 		{ "XDG_DATA_HOME", "/.local/share" },
