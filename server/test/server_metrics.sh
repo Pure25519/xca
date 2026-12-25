@@ -8,7 +8,8 @@
 #     of the channel cli
 #  2. the remaining lifetime of all CA certificates (a renewed CA keeps its
 #     ca_id) and of the certificates, also of two with the same serial;
-#     none for a certificate without expiry; revoked and expired ones count
+#     none for a certificate without expiry; one whose notAfter cannot be
+#     read has a count of its own; revoked and expired ones count
 #     neither as expiring nor for the minimum; the nextUpdate of the client
 #     CRL; no series twice; labels hold ids, serials and fingerprints, no
 #     subject
@@ -121,7 +122,15 @@ o x509 -req -in "$P/ext-one.csr" -CA "$P/out-one.pem" -CAkey "$P/out-one.key" -s
     -out "$P/ext-one.pem" -days 20
 o x509 -req -in "$P/ext-two.csr" -CA "$P/out-two.pem" -CAkey "$P/out-two.key" -set_serial 0x4711 \
     -out "$P/ext-two.pem" -not_before 20250101000000Z -not_after 99991231235959Z
+# a third one with a notAfter nobody can read: month 13
+o req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout "$P/ext-bad.key" \
+    -out "$P/ext-bad.csr" -subj "/CN=ext-bad"
+o x509 -req -in "$P/ext-bad.csr" -CA "$P/out-one.pem" -CAkey "$P/out-one.key" -set_serial 0x4712 \
+    -outform DER -out "$P/ext-good.der" -not_before 20250101000000Z -not_after 20600102030405Z
+LC_ALL=C sed 's/20600102030405Z/20601302030405Z/' "$P/ext-good.der" > "$P/ext-bad.der"
+cmp -s "$P/ext-good.der" "$P/ext-bad.der" && die "the notAfter was not damaged"
 QT_QPA_PLATFORM=offscreen "$XCA" --no-gui --database="$DB" $PW --import "$P/ext-one.pem" "$P/ext-two.pem" \
+    "$P/ext-bad.der" \
     > "$WORK/import.out" 2>&1 || die "xca --import: $(cat "$WORK/import.out")"
 SERIAL=$(sql "SELECT serial FROM certs JOIN items ON items.id = certs.item WHERE items.name = 'device'")
 # bxc-pki bootstrap issues the two CA certificates with certificate.issue too
@@ -210,9 +219,14 @@ grep -q "^xca_certificate_expiry_seconds{ca_id=\"ca-a\",serial=\"$SERIAL\",finge
 twice=$(grep -v '^#' "$R/m1" | grep '^xca_' | sed 's/ [^ ]*$//' | sort | uniq -d)
 [ -z "$twice" ] || fail "series more than once: $twice"
 n=$(grep -c '^xca_certificate_expiry_seconds{ca_id="none"' "$R/m1")
-[ "$n" = 1 ] || fail "$n series of the certificates of unknown issuers, expected 1 (the other one never expires)"
-[ "$(value "$R/m1" 'xca_certificates{ca_id="none"}')" = 2 ] ||
-    fail "certificates of unknown issuers: $(value "$R/m1" 'xca_certificates{ca_id="none"}'), expected 2"
+[ "$n" = 1 ] || fail "$n series of the certificates of unknown issuers, expected 1 (one never expires, one cannot be read)"
+[ "$(value "$R/m1" 'xca_certificates{ca_id="none"}')" = 3 ] ||
+    fail "certificates of unknown issuers: $(value "$R/m1" 'xca_certificates{ca_id="none"}'), expected 3"
+# the one with the damaged notAfter is not silently one that never expires
+for s in 'none 1' 'ca-a 0'; do
+    v=$(value "$R/m1" "xca_certificates_unreadable_expiry{ca_id=\"${s% *}\"}")
+    [ "$v" = "${s#* }" ] || fail "unreadable expiry of ${s% *}: '$v', expected ${s#* }"
+done
 [ "$(value "$R/m1" 'xca_certificates_expiring{ca_id="none",within="30d"}')" = 1 ] ||
     fail "expiring, unknown issuers: $(value "$R/m1" 'xca_certificates_expiring{ca_id="none",within="30d"}'), expected 1"
 # the certificate of 5 days counts, not the revoked one of 3 days

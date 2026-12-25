@@ -12,12 +12,21 @@
 #  5. without "health" in xca-server.json nothing listens on that port
 #  6. an audit entry was lost while the database was locked: ready again as
 #     soon as it can be written, without a further entry
-#  7. silent connections: their number is bounded, and /health answers
-#     within seconds while four of them hold the threads
+#  7. silent connections: their number is bounded, and /health answers at
+#     once while a peer keeps opening new ones and drips bytes; one that
+#     drips is closed after its deadline as well
 #  8. a second server on the port of the TLS or the health listener does
 #     not start (listen_failed)
 #  9. while the server waits for the database at its start: /health 200,
 #     /ready 503
+# 10. several /ready at the same time share one job and get its answer; many
+#     of them while the worker is stuck leave a thread for /health
+# 11. a /ready that waits for the lock of another process keeps the worker
+#     for a second, not for the busy timeout of the connection
+# 12. an audit entry is lost with the transaction around it (the export of
+#     the audit log): not ready until an entry can be committed again
+# 13. a stop that waits for the database: /health 200, /ready 503 until the
+#     entry server.stop is written
 # Environment: SERVER, BXC_PKI, SQL_EXEC, OPENSSL, WORK, CMAKE,
 # SERVER_TEST_DIR, CURL, PYTHON.
 
@@ -59,6 +68,11 @@ o req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout "$P/server.key"
 printf 'subjectAltName=IP:127.0.0.1\nextendedKeyUsage=serverAuth\n' > "$P/server.ext"
 o x509 -req -in "$P/server.csr" -CA "$P/ca.pem" -CAkey "$P/ca.key" -CAcreateserial \
     -out "$P/server.pem" -days 2 -extfile "$P/server.ext"
+o req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout "$P/auditor.key" \
+    -out "$P/auditor.csr" -subj "/CN=auditor"
+printf 'extendedKeyUsage=clientAuth\n' > "$P/client.ext"
+o x509 -req -in "$P/auditor.csr" -CA "$P/ca.pem" -CAkey "$P/ca.key" -CAcreateserial \
+    -out "$P/auditor.pem" -days 2 -extfile "$P/client.ext"
 
 "$BXC_PKI" init --db "$DB" --password env:XCA_SERVER_DB_PASSWORD \
     --cn "Health Test CA" --validity P1Y > "$WORK/init.json" 2> "$WORK/init.err" ||
@@ -232,32 +246,69 @@ grep -q 'MISSING Transaction' "$WORK/server.err" &&
     fail "the probes write outside a transaction: $(grep -m 2 'MISSING Transaction' "$WORK/server.err")"
 ok "6. ready again after a lost audit entry"
 
-# 7. sixty connections that send nothing: four threads and sixteen that wait,
-# the others are closed at once; then four, which hold every thread
+# 7. sixty connections that send nothing: at most sixteen stay. Then one that
+# drips, and a peer that opens a new connection for every one that is closed
 "$PYTHON" - "$HPORT" > "$WORK/silent.out" 2>&1 <<'EOF' || fail "silent connections: $(cat "$WORK/silent.out")"
-import http.client, select, socket, sys, time
+import select, socket, sys, time
 port = int(sys.argv[1])
-def silent(n):
-    return [socket.create_connection(("127.0.0.1", port), 10) for _ in range(n)]
-conns = silent(60)
+conns = [socket.create_connection(("127.0.0.1", port), 10) for _ in range(60)]
 time.sleep(1)
 closed = len(select.select(conns, [], [], 0)[0])
 for c in conns:
     c.close()
 if closed < 40:
     sys.exit("only %d of 60 were closed" % closed)
-time.sleep(1)
-conns = silent(4)
-time.sleep(0.3)
+c = socket.create_connection(("127.0.0.1", port), 10)
+c.sendall(b"GET /health HTTP/1.1\r\nX: ")
 start = time.monotonic()
-probe = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
-probe.request("GET", "/health")
-status = probe.getresponse().status
+while time.monotonic() - start < 8:
+    if select.select([c], [], [], 0.3)[0]:
+        break
+    c.sendall(b"x")
 took = time.monotonic() - start
-if status != 200 or took > 4:
-    sys.exit("/health beside four of them: %d after %.1f s" % (status, took))
+if took > 4:
+    sys.exit("a connection that drips was open for %.1f s" % took)
 EOF
-ok "7. silent connections are bounded"
+cat > "$WORK/refill.py" <<'EOF'
+import select, socket, sys, time
+port, seconds = int(sys.argv[1]), float(sys.argv[2])
+def new(i):
+    c = socket.create_connection(("127.0.0.1", port), 10)
+    if i % 2:
+        c.sendall(b"GET /health HTTP/1.1\r\nX: ")
+    return c
+conns = [new(i) for i in range(40)]
+print("full", flush=True)
+end = time.monotonic() + seconds
+opened = 0
+while time.monotonic() < end:
+    for c in select.select(conns, [], [], 0.05)[0]:
+        i = conns.index(c)
+        c.close()
+        conns[i] = new(i)
+        opened += 1
+    for c in conns[1::2]:
+        try:
+            c.send(b"x")
+        except OSError:
+            pass
+print(opened)
+EOF
+"$PYTHON" "$WORK/refill.py" "$HPORT" 8 > "$WORK/refill.out" 2>&1 &
+refill=$!
+for _ in $(seq 1 100); do grep -q full "$WORK/refill.out" && break; sleep 0.1; done
+answered=0
+for _ in $(seq 1 20); do
+    get "$WORK/h7" GET /health --max-time 1
+    [ "$(code "$WORK/h7")" = 200 ] && answered=$((answered + 1))
+    sleep 0.1
+done
+kill -0 "$refill" 2> /dev/null || fail "the peer that refills ended early: $(cat "$WORK/refill.out")"
+wait "$refill" || fail "the peer that refills: $(cat "$WORK/refill.out")"
+[ "$(tail -1 "$WORK/refill.out")" -ge 100 ] 2> /dev/null ||
+    fail "the places were not refilled: $(cat "$WORK/refill.out")"
+[ "$answered" = 20 ] || fail "$answered of 20 /health beside a peer that refills the places"
+ok "7. silent connections are bounded and give way"
 
 # 8. a second server with a database of its own on one of the ports
 "$BXC_PKI" init --db "$WORK/second.xdb" --password env:XCA_SERVER_DB_PASSWORD \
@@ -292,6 +343,117 @@ wait "$LOCK"
 until_code "database free at the start" /ready 200 20
 ok "9. the probes answer while the database is opened"
 stop
+
+# 10. three at once while the worker is busy for a second; then ten while it
+# is stuck for longer than they wait
+CC="[ { \"subject\": \"CN=auditor\", \"issuer\": \"CN=xca-server health test CA\" } ]"
+config "$HEALTH" roles "[ $(xs_role auditor "\"client_certs\": $CC") ]" > "$WORK/xca-server.json" ||
+    die "no configuration"
+BXC_PKI_TEST_SEAMS=1
+export BXC_PKI_TEST_SEAMS
+start
+# together <n>: n GET /ready at the same time, the codes in $WORK/t.<i>.code
+together() {
+    pids=""
+    for i in $(seq 1 "$1"); do
+        get "$WORK/t.$i" GET /ready &
+        pids="$pids $!"
+    done
+}
+get "$WORK/s10" POST "/_test/stall?seconds=1"
+[ "$(code "$WORK/s10")" = 202 ] || fail "the stall seam: $(code "$WORK/s10")"
+together 3
+# shellcheck disable=SC2086
+wait $pids
+for i in 1 2 3; do
+    [ "$(code "$WORK/t.$i")" = 200 ] || fail "/ready $i of 3 at the same time: $(code "$WORK/t.$i")"
+done
+get "$WORK/s10" POST "/_test/stall?seconds=4"
+together 10
+sleep 0.5
+get "$WORK/h10" GET /health --max-time 1
+[ "$(code "$WORK/h10")" = 200 ] || fail "/health beside ten /ready: $(code "$WORK/h10")"
+# shellcheck disable=SC2086
+wait $pids
+for i in $(seq 1 10); do
+    [ "$(code "$WORK/t.$i")" = 503 ] || fail "/ready $i of 10, worker stuck: $(code "$WORK/t.$i")"
+done
+until_code "worker free after ten /ready" /ready 200 15
+unset BXC_PKI_TEST_SEAMS
+ok "10. /ready at the same time share one answer"
+
+# one connection of the auditor, whose login is done before the locks. A
+# connection closed early is a failed check, not the end of the shell
+trap '' PIPE
+mkfifo "$WORK/pipe"
+timeout 120 "$OPENSSL" s_client -quiet -connect "127.0.0.1:$PORT" -CAfile "$P/ca.pem" \
+    -cert "$P/auditor.pem" -key "$P/auditor.key" < "$WORK/pipe" > "$WORK/open" 2> /dev/null &
+open=$!
+exec 4> "$WORK/pipe"
+say() { printf 'GET %s HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n' "$1" >&4; }
+# answers <n>: waits up to 15 s until the connection has n answers
+answers() {
+    for _ in $(seq 1 75); do
+        [ "$(grep -ac '^HTTP/1.1 ' "$WORK/open")" -ge "$1" ] && return 0
+        sleep 0.2
+    done
+    fail "no answer $1 on the open connection: $(tail -c 300 "$WORK/open")"
+}
+say /v1/status
+answers 1
+
+# 11. another process writes: the read after the probe is answered in time
+hold IMMEDIATE 8
+get "$WORK/r11" GET /ready
+[ "$(code "$WORK/r11")" = 503 ] || fail "/ready while another process writes: $(code "$WORK/r11")"
+say /v1/status
+answers 2
+kill -0 "$LOCK" 2> /dev/null || fail "the lock was gone before the answer"
+[ "$(grep -a '^HTTP/1.1 ' "$WORK/open" | tail -1 | cut -d' ' -f2)" = 200 ] ||
+    fail "a read after /ready while another process writes: $(grep -a '^HTTP/1.1 ' "$WORK/open" | tail -1)"
+wait "$LOCK"
+until_code "write lock released" /ready 200 15
+ok "11. /ready gives the worker back after a second"
+
+# 12. another process reads: the export writes its entry, but the COMMIT of the
+# transaction around it fails after 10 s
+: > "$WORK/lock.out"
+"$SQL_EXEC" "$DB" -c BEGIN -c "SELECT COUNT(*) FROM audit_log" -c "SELECT 'locked'" --sleep 20 \
+    > "$WORK/lock.out" 2>&1 &
+LOCK=$!
+for _ in $(seq 1 100); do grep -qx locked "$WORK/lock.out" && break; sleep 0.1; done
+: > "$WORK/server.err"
+say /v1/audit
+i=0
+while [ $i -lt 15 ] && ! grep -q 'COMMIT failed' "$WORK/server.err"; do sleep 1; i=$((i + 1)); done
+grep -q 'COMMIT failed' "$WORK/server.err" || fail "the export did not fail: $(cat "$WORK/server.err")"
+get "$WORK/r12" GET /ready
+kill -0 "$LOCK" 2> /dev/null || fail "the lock was gone before /ready"
+[ "$(code "$WORK/r12")" = 503 ] || fail "/ready after the lost entry of an export: $(code "$WORK/r12")"
+wait "$LOCK"
+until_code "entry can be committed" /ready 200 15
+exec 4>&-
+kill "$open" 2> /dev/null
+wait "$open" 2> /dev/null
+ok "12. an entry lost with its transaction: not ready"
+
+# 13. a stop while another process has the lock: server.stop waits for it
+hold IMMEDIATE 6
+kill -TERM "$PID"
+sleep 2
+get "$WORK/h13" GET /health --max-time 1
+get "$WORK/r13" GET /ready --max-time 1
+kill -0 "$LOCK" 2> /dev/null || fail "the lock was gone before the probes of the stop"
+[ "$(code "$WORK/h13")" = 200 ] || fail "/health while the stop waits: $(code "$WORK/h13")"
+[ "$(code "$WORK/r13")" = 503 ] || fail "/ready while the stop waits: $(code "$WORK/r13")"
+wait "$LOCK"
+rc=0
+wait "$PID" || rc=$?
+PID=""
+[ "$rc" -eq 0 ] || fail "xca-server exit $rc after a stop that waited: $(cat "$WORK/server.err")"
+[ "$("$SQL_EXEC" "$DB" -c "SELECT action FROM audit_log ORDER BY seq DESC LIMIT 1")" = server.stop ] ||
+    fail "no server.stop after the lock"
+ok "13. the probes answer until the stop is written"
 
 [ "$fails" -eq 0 ] || { log "FAIL: $fails check(s)"; exit 1; }
 log "ok: xca-server health listener"

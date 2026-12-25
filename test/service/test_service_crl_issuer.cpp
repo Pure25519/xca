@@ -59,6 +59,7 @@ class test_service_crl_issuer : public ServiceTestCase
 	void otherKeySharesNothing();
 	void sameNameAndKeyShares();
 	void writtenToOneGenerationOnly();
+	void restoredFromCrlCountsOnce();
 	void crossCertificateShares();
 	void caWithoutPrivateKey();
 	void newerThanTheReleaseStays();
@@ -472,6 +473,32 @@ void test_service_crl_issuer::writtenToOneGenerationOnly()
 	pki_crl *next = crl(nu);
 	QCOMPARE(serials(next), QStringList{ "ABCD" });
 	QCOMPARE(number(next), 42);
+}
+
+/* a revocation only a stored CRL knows goes to every generation, but the log
+ * has it once: the other entries are copies (BTD-163, the counter
+ * xca_revocations_total leaves these out) */
+void test_service_crl_issuer::restoredFromCrlCountsOnce()
+{
+	pki_x509 *ca = issue("Issuer CA", nullptr, -1, 1825);
+	QVERIFY(ca);
+	pki_x509 *a = issue("leaf-a", ca, -1, 90);
+	QVERIFY(a);
+	pki_x509 *nu = renew(ca, "P20Y");
+	QVERIFY(nu);
+	revoke(a);
+	QVERIFY(crl(nu));
+	/* as if a program without audit log had written the CRL */
+	sql("DELETE FROM revocations", { });
+	sql("UPDATE audit_log SET action='test.gone' WHERE action=?",
+		{ AuditLog::actionRevoke });
+	sql("DELETE FROM settings WHERE key_=?", { "bxc_issuer_heal" });
+	QCOMPARE(IssuerState::heal(ctx).size(), 1);
+	QStringList from;
+	for (const AuditEntry &e : AuditLog::entries())
+		if (e.action == AuditLog::actionRevoke)
+			from << e.params.value("restored_from").toString();
+	QCOMPARE(from, (QStringList{ "crl", "sibling" }));
 }
 
 /* the same subject and key, certified by another root */
