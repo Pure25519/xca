@@ -434,8 +434,9 @@ export password, PKCS#12 included; `--interactive` asks for a new password twice
   with a new key the result carries the warning `predecessor_key_compromised`.
 - Only a certificate whose signature verifies with the key of its issuer is renewed or re-keyed
   (`signature_not_verified`, BTD-344). One that cannot be checked (signature that is no valid
-  encoding, algorithm this build does not know or has disabled) is still listed under the issuer
-  it names, but never renewed; the same holds for the renewal dialog.
+  encoding, algorithm this build has disabled or cannot compute) stays listed under the issuer it
+  names but is never renewed. With a signature OID that OpenSSL does not know at all it gets no
+  issuer (`unknown_issuer`). The same holds for the renewal dialog.
 - The profiles and policies assigned to a CA are the issuer's: every CA certificate with its name
   and key has all of them, so a renewed or imported generation keeps them; where generations
   differ, all assignments count (every policy applies). Unassigning removes them from all. A

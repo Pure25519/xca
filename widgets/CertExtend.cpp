@@ -44,7 +44,9 @@ void CertExtend::setSignKey(pki_key *key)
 	hashAlgo->setupHashes(key->possibleHashNids());
 	hashAlgo->setDefaultHash();
 	/* a configured default the key does not offer leaves the first
-	 * entry of the box: never preselect SHA-1 or MD5 */
+	 * entry of the box: never preselect SHA-1 or MD5. A token that
+	 * offers nothing else keeps it shown and the service refuses it
+	 * (signature_hash_not_allowed) */
 	if (hashAlgo->current().isInsecure())
 		hashAlgo->setCurrent(digest::getBuiltinDefault());
 }

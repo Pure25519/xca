@@ -287,6 +287,8 @@ void test_service_ca_renewal::unverifiableSignature_data()
 	QTest::newRow("unparsable ECDSA signature") << "EC";
 	/* -1 too: the build has no MD2 */
 	QTest::newRow("algorithm the build does not know") << "RSA";
+	/* an OID OpenSSL cannot match to any issuer */
+	QTest::newRow("unknown signature OID") << "OID";
 }
 
 /* AC 1: shown under the issuer it names, but never renewed */
@@ -304,27 +306,31 @@ void test_service_ca_renewal::unverifiableSignature()
 	} else {
 		const X509_ALGOR *outer = nullptr;
 		X509_get0_signature(nullptr, &outer, x.get());
+		ASN1_OBJECT *alg = type == "OID" ?
+			OBJ_txt2obj("1.3.6.1.4.1.99999.1", 1) :
+			OBJ_nid2obj(NID_md2WithRSAEncryption);
 		for (const X509_ALGOR *a : { outer,
 				X509_get0_tbs_sigalg(x.get()) })
 			X509_ALGOR_set0(const_cast<X509_ALGOR *>(a),
-				OBJ_nid2obj(NID_md2WithRSAEncryption),
-				V_ASN1_NULL, nullptr);
+				OBJ_dup(alg), V_ASN1_NULL, nullptr);
+		ASN1_OBJECT_free(alg);
 		QVERIFY(i2d_re_X509_tbs(x.get(), nullptr) > 0);
 	}
 	QCOMPARE(X509_verify(x.get(), X509_get0_pubkey(ca->getCert())), -1);
 	ERR_clear_error();
 	pki_x509 *evil = import(x.get());
 	QVERIFY(evil);
-	QCOMPARE(evil->getSigner(), ca);
+	/* with an unknown OID the database does not even name an issuer */
+	QCOMPARE(evil->getSigner(), type == "OID" ? nullptr : ca);
+	QString code = type == "OID" ? "unknown_issuer" :
+					"signature_not_verified";
 
 	int before = Store.getAll<pki_x509>().size();
-	QCOMPARE(renewCode(evil), QString("signature_not_verified"));
+	QCOMPARE(renewCode(evil), code);
 	/* a re-key copies its extensions, CA:TRUE included */
-	QCOMPARE(renewCode(evil, nullptr, newKey("another")),
-		QString("signature_not_verified"));
+	QCOMPARE(renewCode(evil, nullptr, newKey("another")), code);
 	QCOMPARE(Store.getAll<pki_x509>().size(), before);
-	QCOMPARE(AuditLog::entries().last().errorCode,
-		QString("signature_not_verified"));
+	QCOMPARE(AuditLog::entries().last().errorCode, code);
 }
 
 /* AC 2: a renewal with the same key keeps the rules of the CA */
