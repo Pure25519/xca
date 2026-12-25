@@ -30,6 +30,8 @@ bxc-pki export "BxC OT Issuing" --format trustlist --target-format opcua-dir --o
 - stderr carries messages, warnings, prompts and errors. An error is one error object
   (`urn:bxc-pki:schema:error:v1`) with a typed `code`; with `--text` a line `Error: <detail> [<code>]`.
 - Exit code 0 ok, 1 failure, 2 usage error (unknown option, wrong value, conflicting options).
+  `mtc-verify` is the exception: it prints its result document also with exit code 1, and its
+  `--ca` is a certificate file, not a database reference (section "mtc-verify").
 - Secrets only as `pass:`, `env:`, `file:`, `fd:` or `stdin`; an unprefixed value is rejected
   (`invalid_secret_source`), `pass:` warns. One option per purpose: `--password` (database and
   key passwords), `--sqlpass`, `--import-pass`, `--export-pass`; `--pin`, `--so-pin`, `--new-pin`,
@@ -66,11 +68,11 @@ Members of part 2 (BTD-42), present only when a command sets them:
 | Member | Set by | Content |
 |---|---|---|
 | `files` | every command with `--out`, `export` | one entry per file: `path`, `kind` (key, csr, crt, crl, der, chain, p12, public_key, pem_bundle, manifest), `secret`, `written`, `size` and `sha256` (not with `--plan`), `object_type`/`object_id`/`object_name` of the object in it; `export` adds `format`, `encrypted`, `pkcs12_algorithm` (p12) and `ml_dsa_encoding` (ML-DSA key) |
-| `crls` | init, revoke, crl, sign (re-issue), export trustlist | one entry per CRL: `ca_id`, `ca_name`, `crl_id`, `crl_name`, `crl_number`, `revoked_count`, `this_update`, `next_update`, `reissue_fraction`, `reissue_at`, `remaining_seconds`, `remaining_validity` (ISO 8601), `reissue_due`, `expired`, `der_size`, `size_budget`, `within_budget`, `trigger` (init, revoke, command, reissue_due, missing); trustlist also `role` (trusted, issuer) and `reissued`. With `--plan` a CRL to be issued has `crl_id` null and only the times and settings |
+| `crls` | init, revoke, crl, sign (re-issue), export trustlist | one entry per CRL: `ca_id`, `ca_name`, `crl_id`, `crl_name`, `crl_number`, `revoked_count`, `this_update`, `next_update`, `reissue_fraction`, `reissue_at`, `remaining_seconds`, `remaining_validity` (ISO 8601), `reissue_due`, `expired`, `der_size`, `size_budget`, `within_budget`, `trigger` (init, revoke, command, reissue_due, incomplete, missing); trustlist also `role` (trusted, issuer) and `reissued`. With `--plan` a CRL to be issued has `crl_id` null and only the times and settings |
 | `revocation` | revoke | `certificate_id`, `certificate_name`, `serial`, `reason` (RFC 5280 name), `ca_id`, `ca_name`, `revocation_date` (not with `--plan`) |
 | `renewal` | renew (BTD-56) | `predecessor` and `successor` (each `id`, `name`, `serial`; `successor` null with `--plan`), `rekey` |
 | `trust_list` | export trustlist | `target_format`, `size` (DER bytes of the CA certificates, CRLs and leaves), `budget`, `within_budget`, `on_budget_exceeded`, `ca_count`, `leaf_count` |
-| `warnings` | any | `code` and `detail` of what was accepted but must be seen: `budget_exceeded`, `crl_expired`, `crl_reissue_due`, `crl_missing` (trustlist with `--allow-stale-crl`), `cleanup_incomplete` (trustlist), `crl_not_issued` (init of a CA not valid now), `predecessor_key_compromised` (renew --rekey of a certificate revoked for keyCompromise); also printed on stderr |
+| `warnings` | any | `code` and `detail` of what was accepted but must be seen: `budget_exceeded`, `crl_expired`, `crl_reissue_due`, `crl_missing` (trustlist with `--allow-stale-crl`), `cleanup_incomplete` (trustlist), `crl_not_issued` (init of a CA not valid now), `predecessor_key_compromised` (renew --rekey of a certificate revoked for keyCompromise), `revocations_restored` and `revocations_incomplete` (see Revocations of an issuer); also printed on stderr |
 
 `--plan` (writing commands): nothing is generated, signed or stored. The handlers run the checks
 that need no signature — key type, inputs, `IssuanceChecks::preflight()` (spec, issuer chain,
@@ -160,6 +162,64 @@ Design ideas (job validation, staged atomic output with owner-only key files, na
 - `export <object>... --format pem|der|pkcs8|p12|chain|trustlist --out <dir>`: see Export.
 - `--out <dir>` on init, request-cert, sign, crl and revoke: see Files.
 
+### Revocations of an issuer (BTD-342)
+
+CA certificates with the same subject name and key are one issuer. All of them hold the same
+revocations and CRL number, and each of their CRLs lists every revocation of the issuer. A CRL
+that lacks one is signed anew (`trigger` `incomplete`); if that is not possible, a trust list
+export fails with `crl_incomplete` unless `--allow-stale-crl` is given.
+
+A database in which these certificates differ (renewed by an older build, or written by another
+program) is completed by the first command that writes: from the other certificates, stored CRLs
+with a valid signature and the audit log. It reports `revocations_restored`; `restored_revocations`
+lists "CA name: serial". Publish new CRLs afterwards. In a database without an audit log a
+released certificateHold may come back. Commands that only read write nothing and warn
+`revocations_incomplete`.
+
+### Filters of list and saved queries (BTD-162)
+
+`list --type <type>` takes filters; an object has to match all of them:
+
+| Options | Types |
+|---|---|
+| `--expires-before`, `--expires-after` (RFC 3339 with a zone), `--status` (`valid`, `expired`, `revoked`, `not_yet_valid`), `--profile`, `--san` | certificate |
+| `--ca` | certificate, crl |
+| `--subject` (RFC 4514 DN), `--subject-contains` | certificate, request |
+| `--key-type`, `--key-bits-min` | certificate, request, key |
+| `--used <true\|false>` | key |
+| `--next-update-before` | crl |
+
+- `--status` and `--key-type` take a comma-separated list, any of which matches. A revoked
+  certificate has only the status `revoked`.
+- `--ca` means the issuer, not one of its certificates: with the id or name of any generation of
+  a renewed CA (same subject name and key, see Revocations of an issuer) it lists what every
+  generation issued. A CA with the same name and another key is another issuer.
+- Times are kept in UTC and whole seconds, a fraction rounds up. A certificate without a
+  well-defined expiry (`99991231235959Z`) ends at the last second of 9999, so it is `valid` and
+  never `expired`. One with a time that cannot be read matches no time filter and no status but
+  `revoked`. A CRL without nextUpdate never matches `--next-update-before`.
+- `--key-type` takes the names `list` and `show` print (`RSA`, `EC`, `ED25519`, `ML-DSA-65`,
+  `RSA-PSS`, `DH`, ...) in any case, and `unknown` for a certificate whose key OpenSSL cannot
+  read; not the size (`rsa-2048` is `invalid_filter`; use `--key-bits-min`).
+- `--subject` and `--san` find certificates of other PKIs too, whose names `request-cert` would
+  refuse; `--subject` also takes the form `show` prints, with `#<hex>` for an attribute without
+  a name. `--subject-contains` ignores the case of all letters, not only of ASCII. It compares
+  the OID of an attribute whose name comes from `oids.txt`, not that name. A NUL in a name is
+  written `\00`.
+- The filters of certificates read columns that are written with the certificate. For
+  certificates of an older build or upstream XCA the next command with the database password
+  writes them; until then `list` warns `filter_index_incomplete` with their ids on stderr.
+- `--status` counts a revocation that stands under any generation of the issuer, also while the
+  command warns `revocations_incomplete`.
+- A wrong value, or a filter that does not apply to the type, is `invalid_filter` (exit code 2);
+  a filter without `--type` is `missing_option`.
+- `query-save <name> --type <type> <filters>` stores the filters under a name, `query-list`,
+  `query-show <name>` and `query-delete <name>` manage them, `list --query <name>` runs one.
+  Codes: `invalid_query_name`, `query_exists`, `unknown_query`. A query with `--ca` follows the
+  issuer when the certificate it was saved with is deleted; without any generation left it is
+  `unknown_reference`. A query this build cannot run is left out of `query-list` with the
+  warning `query_unreadable` on stderr and can still be deleted.
+
 ### CRL lifecycle (rule 7, PLAN.md 14.6)
 
 - `init` issues the empty CRL of the new CA at once (a CA not valid now, e.g. `--not-before` in
@@ -211,7 +271,9 @@ unchanged. A failure of the publish step is `publish_failed`: its detail names t
 are stored (id and name) and the files that are missing, and a failure entry `object.export`
 follows; export the objects again instead of issuing them twice. A run killed at any point
 leaves the target absent or complete (an old file unchanged); at most the hidden temporary file
-stays. Public files are not refused for their mode.
+stays. Public files are not refused for their mode. A file that is not a key file never
+holds a PEM private key: it is refused with `write_failed` before anything is stored. The
+GUI clipboard format of the database has no influence on any file.
 
 Hardening (BTD-210; POSIX, the Windows branch is BTD-13):
 
@@ -546,6 +608,51 @@ unchecked database: '/data/lab.xdb' does not exist: every object would be create
   `/cas/2/subject` for an attribute of `subject`): `/cas/2/subject: 'CN=R,O=' is no RFC 4514
   distinguished name: the value of O is empty`; on the command line the source is the option
   (`--subject 'CN=x,C=DEU' is no RFC 4514 distinguished name: ...`).
+
+## mtc-verify (BTD-337, experimental)
+
+Offline verification of Merkle Tree Certificates, `draft-ietf-plants-merkle-tree-certs-09`
+section 7.2. No database, no network.
+
+```
+bxc-pki mtc-verify --ca <file> [--at <RFC 3339 time>] [--text] <certificate>...
+```
+
+`--ca` is the MTC CA certificate; naming it makes it trusted. The result has **no transparency**:
+only the CA cosignature is required, other cosigners are ignored, and no trusted subtrees are
+configured, so a landmark-relative certificate does not verify.
+
+| Exit | Meaning | stdout |
+|---|---|---|
+| 0 | every certificate is valid | result document (`urn:bxc-pki:schema:mtc-verify:v1`) |
+| 1 | at least one certificate is invalid | result document |
+| 2 | no `--ca`, bad `--at`, no file, a file that cannot be read, a refused `--ca` | nothing; error object on stderr |
+
+A file is DER or PEM; in a PEM file only `CERTIFICATE` blocks count, and a file holds one
+certificate. `reason` of an invalid certificate is the first check that failed:
+
+- `proof_malformed`: the MTCProof does not decode, or its inclusion proof cannot be evaluated
+  (invalid subtree, index outside the subtree, wrong number of hashes); `detail` says which.
+- `signature_invalid`: the proof evaluates, but the CA cosignature does not verify over the
+  resulting subtree hash. This includes a signature made with a timestamp or for another log: an
+  MTCProof carries neither value.
+
+Accepted CA cosigner algorithms: ML-DSA-44/65/87, ECDSA P-256 with SHA-256, ECDSA P-384 with
+SHA-384, Ed25519. The log number and the issuer are checked before the serial range (steps 5 and
+6 of section 7.2 before step 4): a range belongs to one CA, and log number 0 is always below it.
+
+Not checked, listed in `not_checked`: revocation, trusted subtrees, external cosigners, the
+signature of the CA certificate, names, key usage of the end entity.
+
+A valid certificate has more than one valid encoding (draft-09, "Certificate Malleability"), so
+**its fingerprint does not identify it**; use the TBSCertificate or `leaf_hash`. No check covers:
+
+- the cosignatures of cosigners other than the CA, ID and signature: they can be changed, added
+  or removed (section 7.2 step 12, unrecognised cosigners are ignored);
+- with an ECDSA CA key, the CA signature (r, s) has the second form (r, n - s).
+
+Of the CA certificate, which is trusted as named, only what `--ca` requires and the result rests
+on is read: its signature, serial number, issuer and unread non-critical extensions can change.
 
 ## Tests
 

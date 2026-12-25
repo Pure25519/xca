@@ -237,6 +237,9 @@ void pki_x509super::opensslConf(QIODevice &file)
 
 	QString name = n.taggedValues();
 	QString final = oid_sect();
+	/* all values in one call: a "%1" inside a name or extension is text */
+	const QString mask = QString::number(
+				ASN1_STRING_get_default_mask(), 16);
 	final += QString("[ req ]\n"
 		"default_bits = 1024\n"
 		"default_keyfile = privkey.pem\n"
@@ -249,8 +252,7 @@ void pki_x509super::opensslConf(QIODevice &file)
 		"[ xca_dn ]\n"
 		"%1\n"
 		"[ xca_extensions ]\n"
-		"%2").arg(name).arg(extensions).
-			arg(ASN1_STRING_get_default_mask(), 0, 16);
+		"%2").arg(name, extensions, mask);
 
 	file.write(final.toUtf8());
 }

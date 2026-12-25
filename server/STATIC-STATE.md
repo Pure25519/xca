@@ -78,9 +78,20 @@ The kernel releases the lock when its holder ends, also after SIGKILL, so a kill
 for good, whatever its PID or host name was (a recreated container). The PID, application and host the server writes
 into the file are only a hint for the `database_in_use` message.
 
+The lock file for operators (BTD-315): its name comes from the canonical path of the database, so a symlink to the
+database shares the lock. The first user creates it (mode 0644 less the umask) and owns it; later users of any uid
+lock it read-only if they may not write it, so a server running as uid 1000 locks a file that a GUI run as root
+made. If it is missing and cannot be created (the directory is not writable for that user), the open is refused
+with the error code `database_lock_unavailable`, the directory and the fix named (make the directory writable, or
+create the lock file once with group read and write, chmod 664); only a user who cannot write the database goes on
+without a lock. **Do not delete the
+lock file while a server, a GUI or a command line has the database open**: the next user would create a new file
+and lock that one, and two holders would write the database. Delete it only when nothing has the database open.
+
 Network file systems: on NFS, Linux maps `flock()` to NFS byte-range locks that the NFS server coordinates
 between clients (NFSv4, or NFSv3 with lockd); a client that dies keeps its lock until its lease ends (NFSv4:
-about 90 seconds), and with the mount option `nolock` the lock covers only one client. SMB/CIFS mounts may keep
+about 90 seconds), an exclusive lock needs a writable descriptor there (so the lock file must be writable for every
+user of the database), and with the mount option `nolock` the lock covers only one client. SMB/CIFS mounts may keep
 the lock on the client. SQLite is not safe on such file systems either: keep the database on a local disk or
 on a volume of one host (one Docker host for the container).
 
@@ -93,6 +104,9 @@ on a volume of one host (one Docker host for the container).
 | Rate limit windows of `auth.denied` (`AuthAudit::limit`, a `DeniedLimit`: at most `auth.denied_peers_max` peer windows plus one overflow window and one total window, BTD-314) | `server/auth.cpp`, `server/denied_limit.cpp` | thread-safe: every call under the mutex of `AuthAudit`; the entries are written on the DB worker |
 | Operation table (`OperationTable`) | `server/auth.cpp`, from `roles.json` | parsed in `main()` before the threads, read-only afterwards |
 | Per connection: the identities with `auth.login`, the verify error of a refused certificate | `server/tls.cpp` (`ConnState`, SSL ex_data) | per connection: only the connection's own thread uses it; freed with the SSL object |
+| CRL snapshot of the client CAs (`ClientCrls`, BTD-313) | `server/tls.cpp` | thread-safe: a `shared_ptr` to an immutable CRL stack, with references to the client CA certificates it covers (only read: name and key), behind a mutex; each handshake and each request takes a snapshot and hands it to `X509_verify_cert` (OpenSSL sorts a CRL's revoked list under the CRL's own lock), the start sets it before `listen_after_bind()`, a reload (`POST /v1/reload`, SIGHUP) swaps it on the DB worker; the `SSL_CTX` and its store never change at run time |
+| Client CAs (`ClientCas`, BTD-313) | `server/main.cpp`, `server/tls.cpp` | read once at the start, a `shared_ptr` to an immutable list of certificates; read-only afterwards |
+| `stopSignal`, `reloadSignal` | `server/main.cpp` | atomics set by the signal handlers, read by the watcher thread |
 | Refusal hook of the TLS layer | `server/tls.cpp` | set before `listen_after_bind()`, cleared after it returned; read-only while connections run |
 | `current` (identity of the request between pre-routing and route) | `server/routes.cpp` | `thread_local`: per pool thread, one request at a time |
 | `PwDialogHeadless::readSource()` (the API keys, `tls.key_password`) | `lib/PwDialogCore.cpp` | at the start before the threads, and in the reload job on the DB worker; never on a request thread |

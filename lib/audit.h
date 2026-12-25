@@ -369,6 +369,10 @@ class AuditLog
 	static const char actionAuthLogin[];
 	static const char actionAuthDenied[];
 	static const char actionConfigReload[];
+	/* saved queries of the inventory filters (BTD-162): query.save and
+	 * query.delete, object type query, params name and collection */
+	static const char actionQuerySave[];
+	static const char actionQueryDelete[];
 	static const int defaultCheckpointInterval;
 	static const int maxCheckpointInterval;   // bound of the setting
 
@@ -493,6 +497,28 @@ class AuditLog
 	static QByteArray chainHash(const QByteArray &prevHashHex,
 			const QByteArray &canonical);
 	static QString rfc3339(const QDateTime &t);
+};
+
+/* The entries of a bulk writer (BTD-342): one "success" entry per call
+ * of append(), with the fields and params AuditLog::append() would
+ * write, in the caller's transaction. The head is read once and the
+ * insert prepared once; whether a checkpoint is due is decided by
+ * finish(). Only a log without any checkpoint is signed on the way, so
+ * that its first key never meets a tail longer than the interval
+ * (BTD-110). Nothing else may write an entry between append() calls. */
+class AuditBatch
+{
+  public:
+	explicit AuditBatch(const ServiceContext &ctx);
+	void append(const QString &action, const QString &objectType,
+			const QString &objectId, const AuditParams &params);
+	void finish();
+
+  private:
+	const ServiceContext &ctx;
+	XSqlQuery insert{};
+	AuditEntry head{};
+	bool started{}, unsigned_log{};
 };
 
 /* Failure entries of service calls inside a caller-owned transaction

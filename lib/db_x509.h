@@ -25,14 +25,20 @@ class IssuanceSpec;
 class RenewalSpec;
 class ServiceContext;
 
+class KeyUnlock;
+
 class db_x509: public db_x509super
 {
 	Q_OBJECT
 
 		static void writeTaggedPEM(const BioByteArray &b,
 						const QString &tag, QIODevice &file);
+		/* with planned: every step up to the serial and the
+		 * signature, *planned takes the extensions, nothing is
+		 * stored and nullptr returned (BTD-369) */
 		pki_x509 *issue(const IssuanceSpec &spec, AuditParams &params,
-				const ServiceContext &ctx, const QString &action);
+				const ServiceContext &ctx, const QString &action,
+				extList *planned = nullptr);
 		pki_x509 *issueAudited(const ServiceContext &ctx,
 				const IssuanceSpec &spec, const QString &action);
 	protected:
@@ -40,6 +46,10 @@ class db_x509: public db_x509super
 		void dereferenceIssuer();
 
 	public:
+		/* The extensions a certificate of spec would get, built and
+		 * checked as newCert() does, but never signed or stored
+		 * (--plan, BTD-369) */
+		extList plannedExtensions(const IssuanceSpec &spec);
 		db_x509();
 		pki_base *newPKI(enum pki_type type = none);
 		pki_x509 *findIssuer(pki_x509 *client);
@@ -129,8 +139,14 @@ class db_x509: public db_x509super
 		 * written (invalid_serial, invalid_reason, duplicate_serial,
 		 * issuer_not_ca, database_error, internal_error). An entry already
 		 * in a CRL keeps its revocation date and CRL number. */
+		/* every signing key before the transaction: no prompt while
+		 * the database is locked (BTD-273); a failure is audited */
+		void unlockRenewalKeys(const ServiceContext &ctx,
+				const QList<RenewalSpec> &specs,
+				KeyUnlock &unlock);
 		void setRevocations(const ServiceContext &ctx, pki_x509 *ca,
-				const x509revList &list);
+				const x509revList &list,
+				const x509revList *opened = nullptr);
 		/* The certificate of issuer with this serial (certstrap rule
 		 * 8): hex as XCA shows it, with or without "0x" and colons
 		 * (digits only too), or decimal with the prefix "dec:".

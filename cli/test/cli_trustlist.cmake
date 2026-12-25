@@ -217,6 +217,46 @@ foreach(f IN LISTS files)
     openssl_run(t crl -inform DER -in ${f} -noout)
   endif()
 endforeach()
+# --- BTD-341: the clipboard format of the GUI is no export format --------------
+# CertFormat 6 and 7 ("PEM + key", "PEM + PKCS#8") wrote the unencrypted CA
+# keys into trustlist.pem and the leaf key into leaves.pem; 2 ("PEM chain")
+# wrote every chain into the bundle. The settings row is what the context
+# menu "Clipboard format" stores
+function(certs_in file n)
+  file(READ "${file}" t)
+  string(REGEX MATCHALL "BEGIN CERTIFICATE" l "${t}")
+  list(LENGTH l got)
+  if(NOT got EQUAL ${n})
+    fail("${file}: ${got} certificates, expected ${n}")
+  endif()
+endfunction()
+foreach(fmt 6 7 2)
+  sql("no clipboard format" "DELETE FROM settings WHERE key_='CertFormat'")
+  sql("clipboard format ${fmt}"
+      "INSERT INTO settings (key_, value) VALUES ('CertFormat', '${fmt}')")
+  foreach(target opcua-dir pem-bundle der-files)
+    tl("CertFormat ${fmt}, ${target}" 0 cf${fmt}-${target} "TL Issuing"
+        --target-format ${target} --leaf plc11)
+    foreach(f IN LISTS files)
+      get_filename_component(abs "${f}" ABSOLUTE BASE_DIR "${WORK}")
+      # the text of every file, also a key appended to a DER object;
+      # DER itself must parse as what it is called
+      file(STRINGS "${abs}" hit REGEX "PRIVATE KEY")
+      if(hit)
+        fail("CertFormat ${fmt}, ${target}: a private key in ${f}")
+      endif()
+      if(f MATCHES "\\.der$")
+        openssl_run(t x509 -inform DER -in ${f} -noout)
+      elseif(f MATCHES "\\.crl$")
+        openssl_run(t crl -inform DER -in ${f} -noout)
+      endif()
+    endforeach()
+  endforeach()
+  certs_in("${WORK}/cf${fmt}-pem-bundle/trustlist.pem" 2)
+  certs_in("${WORK}/cf${fmt}-pem-bundle/leaves.pem" 1)
+endforeach()
+sql("default clipboard format" "DELETE FROM settings WHERE key_='CertFormat'")
+
 tl("unknown target format" 2 bad "TL Issuing" --target-format scalance)
 expect_error("unknown target format" invalid_value)
 tl("leaf as CA" 1 bad plc11)

@@ -50,6 +50,11 @@ profile.cpp	profile.h
 profile_store.cpp	profile_store.h
 request.cpp	request.h
 importexport.cpp	importexport.h
+issuer_state.cpp	issuer_state.h
+cert_index.cpp	cert_index.h
+inventory_filter.cpp	inventory_filter.h
+dn_text.cpp	dn_text.h
+saved_queries.cpp	saved_queries.h
 template.cpp	template.h
 XcaPresentation.cpp	XcaPresentation.h
 json_report.cpp	json_report.h
@@ -57,6 +62,8 @@ staged_file.cpp	staged_file.h
 test_seams.cpp	test_seams.h
 crl_policy.cpp	crl_policy.h
 database_lock.cpp	database_lock.h
+mtc_format.cpp	mtc_format.h	mtc_tree.cpp	mtc_tree.h
+mtc_verify.cpp	mtc_verify.h	mtc_der.h
 )
 macro(ExpandSources target)
   list(TRANSFORM ${target}_sources PREPEND ${PROJECT_SOURCE_DIR}/lib/)
@@ -112,6 +119,16 @@ if(BUILD_TESTING)
   Test(test_x509name x509name.cpp x509name.h func_base.h func_base.cpp
                                     BioByteArray.h BioByteArray.cpp )
   Test(test_digest digest.cpp digest.h func_base.cpp func_base.h)
+
+  add_executable(test_dn_text
+    ${PROJECT_SOURCE_DIR}/lib/test_dn_text.cpp
+    ${PROJECT_BINARY_DIR}/local.h
+  )
+  target_link_libraries(test_dn_text PRIVATE xcacore ${QT}::Test ${ASAN_LIB})
+  set_target_properties(test_dn_text PROPERTIES MACOSX_BUNDLE FALSE)
+  add_test(NAME test_dn_text COMMAND test_dn_text)
+  add_dependencies(tests test_dn_text)
+  set_tests_properties(test_dn_text PROPERTIES LABELS "console;lib")
 
   add_executable(test_x509v3ext
     ${PROJECT_SOURCE_DIR}/lib/test_x509v3ext.cpp

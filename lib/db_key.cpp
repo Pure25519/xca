@@ -16,6 +16,7 @@
 #include "audit_key.h"
 #include "entropy.h"
 #include "exception.h"
+#include "importexport.h"
 #include "pkcs11.h"
 
 #include "XcaWarningCore.h"
@@ -165,6 +166,28 @@ pki_key *db_key::insertKey(pki_key *lkey, pki_key *oldkey)
 pki_key *db_key::replaceWithToken(const ServiceContext &ctx, pki_key *key,
 				pki_key *card)
 {
+	/* The software key is destroyed below: never for a card with another
+	 * public key, nor for one the token has not signed with (BTD-334) */
+	pki_scard *token = dynamic_cast<pki_scard *>(card);
+	QString code, why;
+	if (EVP_PKEY_eq(key->getPubKey(), card->getPubKey()) != 1) {
+		ign_openssl_error();
+		code = "token_key_mismatch";
+		why = tr("The key on the token is not the key '%1': their "
+			"public keys differ. The key stays in the database.");
+	} else if (!token || !token->provenOnToken()) {
+		code = "token_key_unproven";
+		why = tr("The token has not shown that it holds the private "
+			"key of '%1'. The key stays in the database.");
+	}
+	if (!code.isEmpty()) {
+		serviceError err(code, why.arg(key->getIntName()));
+		AuditLog::appendFailure(ctx, AuditLog::actionDelete,
+			auditObjectType(key), key->getSqlItemId().toString(),
+			AuditParams().set("name", key->getIntName()), err.code);
+		throw err;
+	}
+
 	/* One transaction (BTD-217): the delete of the software key and
 	 * its audit entry join it, the token key relinks its certificates
 	 * and requests by key hash when it is stored (inToCont()), and a

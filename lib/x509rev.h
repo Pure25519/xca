@@ -123,6 +123,12 @@ class x509rev
 		{
 			ivalDate = t;
 		}
+		/* a code as stored: 0 is no reason */
+		void setReasonBit(int bit)
+		{
+			reason = bit == 0 ? noReason : bit;
+			reasonInvalid = false;
+		}
 		/* "Unspecified" of the dialog and the command line is no
 		 * reason: XCA writes no extension for it */
 		void setReason(const QString &name);

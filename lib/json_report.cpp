@@ -212,6 +212,11 @@ static QJsonArray extensions(const STACK_OF(X509_EXTENSION) *sk)
 	return list;
 }
 
+QJsonArray JsonReport::extensionList(const STACK_OF(X509_EXTENSION) *sk)
+{
+	return extensions(sk);
+}
+
 static QJsonValue algorithm(const X509_ALGOR *alg)
 {
 	const ASN1_OBJECT *obj = nullptr;
@@ -519,6 +524,18 @@ static QJsonObject list(const char *kind, const QJsonArray &items)
 	o["schema"] = SCHEMA("list");
 	o["kind"] = QString(kind);
 	o["items"] = items;
+	return o;
+}
+
+QJsonObject JsonReport::queryList(const QJsonArray &queries)
+{
+	return list("queries", queries);
+}
+
+QJsonObject JsonReport::savedQuery(const QJsonObject &query)
+{
+	QJsonObject o = query;
+	o["schema"] = SCHEMA("saved-query");
 	return o;
 }
 
