@@ -161,6 +161,8 @@ void database_model::backupBeforeMigration(QFile &source)
 		<< "before the schema upgrade";
 }
 
+static bool schemaUpgradeNeeded();
+
 QSqlError database_model::initSqlDB()
 {
 #define MAX_SCHEMAS 8
@@ -192,8 +194,11 @@ QSqlError database_model::initSqlDB()
 	/* before the transaction, so closed after it: backupBeforeMigration() */
 	QFile source(dbName);
 	Transaction;
+	/* Another process keeps the write lock: no reason to refuse a
+	 * database that needs no migration */
 	if (!TransBegin())
-		return DbTransaction::lastFailure();
+		return schemaUpgradeNeeded() ? DbTransaction::lastFailure() :
+			QSqlError();
 
 	bool existing = XSqlQuery::schemaVersion() > 0;
 	bool auditCreated = false;
