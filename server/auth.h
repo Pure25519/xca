@@ -238,11 +238,14 @@ class AuthAudit
 	std::mutex mutex{};
 	DeniedLimit limit;
 
-	bool write(const QString &actor, const QString &action,
+	/* wait false: only queues the entry (done), unless the queue is
+	 * full. A lost or late entry is reported on stderr. */
+	JobResult write(const QString &actor, const QString &action,
 		const QString &objectType, const QString &objectId,
 		const QVariantMap &params, const QString &result,
-		const QString &errorCode);
-	void summaries(const QList<DeniedLimit::Summary> &ended);
+		const QString &errorCode, bool wait = true);
+	void summaries(const QList<DeniedLimit::Summary> &ended,
+		bool wait = true);
 
   public:
 	AuthAudit(DbWorker &w, const Config &config)
@@ -251,10 +254,12 @@ class AuthAudit
 			config.deniedTotalPerMinute)
 	{
 	}
-	/* auth.login; false if it could not be written */
-	bool login(const Identity &identity, const QString &peer);
-	/* auth.denied, or counted for the summary of its peer and minute */
-	void denied(const DeniedEvent &e);
+	/* auth.login; done once it is written */
+	JobResult login(const Identity &identity, const QString &peer);
+	/* auth.denied, or counted for the summary of its peer and minute;
+	 * wait false for a refused handshake, which has no answer that
+	 * would have to wait for the entry */
+	void denied(const DeniedEvent &e, bool wait = true);
 	/* Writes the summaries of the minutes that ended */
 	void tick();
 	/* Writes the summaries of all minutes (at the stop) */

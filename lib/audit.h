@@ -129,13 +129,15 @@ class ServiceContext
 	ServiceContext(enum channel c, const QString &actor);
 	/* The operating system user running this process */
 	static ServiceContext localUser(enum channel c);
+	/* An authenticated caller of a server on this process' database */
+	static ServiceContext remoteUser(enum channel c, const QString &actor);
 	/* Channel of this process for entries without a caller, e.g. the
 	 * baseline written on a database upgrade. read_cmdline() sets cli. */
 	static enum channel processChannel;
 	/* Whether this process checked the database password against
 	 * pwhash when it opened the database: always in the GUI, in
 	 * xca --no-gui only with a password source (BTD-78). localUser()
-	 * copies it; append() records it as parameter "db_unlock_verified" */
+	 * and remoteUser() copy it; append() records it as parameter "db_unlock_verified" */
 	static bool processPasswordVerified;
 	static QString osUser();
 	static QString channelName(enum channel c);
@@ -255,6 +257,19 @@ class AuditStateMismatch
 	                         // 0 for a row no audit entry knows
 
 	QVariantMap toMap() const;
+};
+
+/* A part of the log as JSON Lines, see AuditLog::exportRange() */
+class AuditRange
+{
+  public:
+	QByteArray lines{};
+	/* the sequence numbers of its ends, 0 without entries */
+	qint64 first{};
+	qint64 last{};
+	qint64 count{};
+	/* of the whole log: like unanchored_entries of verify() */
+	qint64 unanchored{};
 };
 
 /* The checkpoint an export could not sign (BTD-112): the error code and
@@ -481,13 +496,14 @@ class AuditLog
 	 * the missing password source (audit_key_unavailable). Throws
 	 * errorEx for an entry without a canonical form and serviceError
 	 * for a wrong password source (audit_password_rejected) or a
-	 * database error. sign false never signs a checkpoint and writes
-	 * nothing: the export of xca-server's GET /audit (BTD-156), the
-	 * same lines as --audit-export without a password source. */
+	 * database error. */
 	static QByteArray exportJsonLines(const ServiceContext &ctx,
 			qint64 *unsignedEntries = nullptr,
-			AuditSkippedCheckpoint *skipped = nullptr,
-			bool sign = true);
+			AuditSkippedCheckpoint *skipped = nullptr);
+	/* The lines of at most limit (0: all) entries after the sequence
+	 * number after, as exportJsonLines() writes them: signs and writes
+	 * nothing (GET /v1/audit of xca-server, BTD-156) */
+	static AuditRange exportRange(qint64 after, qint64 limit);
 	/* The same for the local user on the channel of this process */
 	static QByteArray exportJsonLines(qint64 *unsignedEntries = nullptr,
 			AuditSkippedCheckpoint *skipped = nullptr);

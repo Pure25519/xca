@@ -5,7 +5,6 @@
 
 #include <cstdio>
 #include <exception>
-#include <limits>
 #include <memory>
 
 #include <openssl/crypto.h>
@@ -302,6 +301,9 @@ void reload(Context &ctx, const Identity &id, const httplib::Request &req,
 	answer(res, r);
 }
 
+/* The largest integer every JSON reader has exactly (RFC 8259 section 6) */
+const qint64 maxJsonInteger = 9007199254740991LL;
+
 /* An integer query parameter in [min, max], def when it is absent; false
  * after a 400 invalid_value naming it */
 bool queryInt(const httplib::Request &req, httplib::Response &res,
@@ -335,11 +337,10 @@ bool readOperation(Context &ctx, const Operation &op,
 	if (o == "listObjects") {
 		qint64 limit, after;
 		if (!queryInt(req, res, "limit", 1, 1000, 100, &limit) ||
-		    !queryInt(req, res, "after", 0,
-				std::numeric_limits<qint64>::max(), 0, &after))
+		    !queryInt(req, res, "after", 0, maxJsonInteger, 0, &after))
 			return true;
 		QString collection = params.value("collection");
-		r = ctx.worker.call([collection, scope, after, limit]() {
+		r = ctx.worker.read([collection, scope, after, limit]() {
 			return listObjectsJob(collection, scope, after,
 					int(limit));
 		}, ctx.timeout);
@@ -353,12 +354,12 @@ bool readOperation(Context &ctx, const Operation &op,
 				params.value("id").left(64)));
 			return true;
 		}
-		r = ctx.worker.call([collection, item, scope]() {
+		r = ctx.worker.read([collection, item, scope]() {
 			return getObjectJob(collection, item, scope);
 		}, ctx.timeout);
 	} else if (o == "listProfiles" || o == "listPolicies") {
 		QString kind = o == "listProfiles" ? "profile" : "policy";
-		r = ctx.worker.call([kind, scope]() {
+		r = ctx.worker.read([kind, scope]() {
 			return listDocumentsJob(kind, scope);
 		}, ctx.timeout);
 		if (r.state == JobResult::done) {
@@ -369,7 +370,7 @@ bool readOperation(Context &ctx, const Operation &op,
 		QString kind = o == "getProfile" ? "profile" : "policy";
 		QString name = params.value(o == "getProfile" ? "profileId" :
 				"policyId");
-		r = ctx.worker.call([kind, name, scope]() {
+		r = ctx.worker.read([kind, name, scope]() {
 			return getDocumentJob(kind, name, scope);
 		}, ctx.timeout);
 	} else if (o == "exportIndex") {
@@ -382,17 +383,17 @@ bool readOperation(Context &ctx, const Operation &op,
 			return true;
 		}
 		bool hierarchy = h == "true";
-		r = ctx.worker.call([hierarchy, scope]() {
+		r = ctx.worker.read([hierarchy, scope]() {
 			return indexJob(hierarchy, scope);
 		}, ctx.timeout);
 	} else if (o == "listTokens") {
-		r = ctx.worker.call([]() { return tokensJob(); }, ctx.timeout);
+		r = ctx.worker.read([]() { return tokensJob(); }, ctx.timeout);
 		if (r.state == JobResult::done) {
 			jsonArray(res, r.body["slots"].toArray());
 			return true;
 		}
 	} else if (o == "verifyAudit") {
-		r = ctx.worker.call([]() { return verifyAuditJob(); },
+		r = ctx.worker.read([]() { return verifyAuditJob(); },
 				ctx.timeout);
 		if (r.state == JobResult::done) {
 			/* the bytes of --audit-verify */
@@ -402,13 +403,16 @@ bool readOperation(Context &ctx, const Operation &op,
 			return true;
 		}
 	} else if (o == "exportAudit") {
-		qint64 after;
-		if (!queryInt(req, res, "after", 0,
-				std::numeric_limits<qint64>::max(), 0, &after))
+		/* without limit the whole log; its audit.export entry says
+		 * what was sent, so a Range header is not used */
+		qint64 limit, after;
+		if (!queryInt(req, res, "limit", 1, 100000, 0, &limit) ||
+		    !queryInt(req, res, "after", 0, maxJsonInteger, 0, &after))
 			return true;
+		const_cast<httplib::Request &>(req).ranges.clear();
 		QString actor = id.actor;
-		r = ctx.worker.call([actor, after]() {
-			return exportAuditJob(actor, after);
+		r = ctx.worker.read([actor, after, limit]() {
+			return exportAuditJob(actor, after, limit);
 		}, ctx.timeout);
 		if (r.state == JobResult::done) {
 			/* JSON Lines as --audit-export writes them; nothing
@@ -484,15 +488,18 @@ void handle(Context &ctx, const Operation &op, const httplib::Request &req,
 		QString refText = ref.isDouble() ?
 			QString::number(qint64(ref.toDouble())) :
 			ref.toString().left(128);
-		JobResult r = ctx.worker.call([ref, issuerOf]() {
+		/* one answer for a CA outside the scope, an unknown and an
+		 * ambiguous one: which it is, is only in auth.denied */
+		QString notThisCa = QObject::tr("The roles of %1 do not allow "
+				"%2 for this CA").arg(id.actor, op.id);
+		JobResult r = ctx.worker.read([ref, issuerOf]() {
 			return caScopeJob(ref, issuerOf);
 		}, ctx.timeout);
 		if (r.state == JobResult::failed &&
 		    (r.code == "unknown_reference" ||
 		     r.code == "ambiguous_reference")) {
-			deny(ctx, req, res, 403, "forbidden", QObject::tr(
-				"The CA of %1 is not known: %2").arg(op.id,
-				r.detail), id, &op, "ca_unknown",
+			deny(ctx, req, res, 403, "forbidden", notThisCa,
+				id, &op, "ca_unknown",
 				QVariantMap{ { "ca_ref", refText } });
 			return;
 		}
@@ -504,10 +511,9 @@ void handle(Context &ctx, const Operation &op, const httplib::Request &req,
 		for (const QJsonValue &v : r.body["bootstrap_ids"].toArray())
 			allowed = allowed || access.cas.contains(v.toString());
 		if (!allowed) {
-			deny(ctx, req, res, 403, "forbidden", QObject::tr(
-				"The roles of %1 do not allow %2 for this "
-				"CA").arg(id.actor, op.id), id, &op,
-				"ca_scope", QVariantMap{ { "ca_ref", refText } });
+			deny(ctx, req, res, 403, "forbidden", notThisCa,
+				id, &op, "ca_scope",
+				QVariantMap{ { "ca_ref", refText } });
 			return;
 		}
 	}
@@ -515,7 +521,7 @@ void handle(Context &ctx, const Operation &op, const httplib::Request &req,
 	if (op.id == "getStatus") {
 		QString actor = id.actor;
 		CaScope scope{ access.allCas, access.cas };
-		answer(res, ctx.worker.call([actor, scope]() {
+		answer(res, ctx.worker.read([actor, scope]() {
 			return statusJob(actor, scope);
 		}, ctx.timeout));
 		return;
@@ -674,8 +680,10 @@ void installRoutes(httplib::Server &srv, DbWorker &worker,
 				"No resource at '%1'").arg(path));
 			return httplib::Server::HandlerResponse::Handled;
 		}
-		if (health ? !get : !op) {
-			if (allow.contains("GET"))
+		/* no HEAD where a GET writes an audit entry of what it sent */
+		bool head = path != "/v1/audit";
+		if (health ? !get : !op || (method == "HEAD" && !head)) {
+			if (allow.contains("GET") && head)
 				allow << "HEAD";
 			res.set_header("Allow", allow.join(", ").toStdString());
 			problem(res, 405, "method_not_allowed", QObject::tr(
@@ -683,10 +691,9 @@ void installRoutes(httplib::Server &srv, DbWorker &worker,
 			return httplib::Server::HandlerResponse::Handled;
 		}
 		if (!health && !loggedIn(sslOf(req), id.actor.toStdString())) {
-			JobResult r;
-			if (!ctx->audit.login(id, peerOf(req))) {
-				/* no work without its login entry */
-				r.state = JobResult::queueFull;
+			/* no work without its login entry */
+			JobResult r = ctx->audit.login(id, peerOf(req));
+			if (r.state != JobResult::done) {
 				answer(res, r);
 				return httplib::Server::HandlerResponse::Handled;
 			}

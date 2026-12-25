@@ -37,7 +37,9 @@ class CaScope
 	QStringList cas{};
 };
 /* The item ids of the CA certificates of the bootstrap CA ids (settings
- * rows bootstrap_<hash> of kind ca) */
+ * rows bootstrap_<hash> of kind ca). A CA is its name and key: every
+ * certificate of it counts, also a renewed one the row does not name. A CA
+ * whose certificate of the row was deleted has none. */
 QList<qint64> caItems(const QStringList &ids);
 /* GET /v1/status: database, schema versions, object counts, the CA scope
  * and whether it ran on the DB worker; actor is the caller. For a scope of

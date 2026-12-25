@@ -44,7 +44,10 @@ class ConnState
 	int verifyCode{};
 	QString subject{};
 	QString issuer{};
-	bool refused{};
+	/* asked at the start: a client that is gone has none any more */
+	QString peer{};
+	/* the handshake has ended: refused, or completed */
+	bool ended{};
 };
 
 int connIndex = -1;
@@ -298,16 +301,25 @@ int verifyCallback(int ok, X509_STORE_CTX *x)
 /* A fatal alert the server sends during the handshake: refused */
 void infoCallback(const SSL *ssl, int where, int ret)
 {
-	if (!(where & SSL_CB_WRITE_ALERT) || SSL_is_init_finished(ssl))
-		return;
-	if (std::strcmp(SSL_alert_type_string(ret), "F") != 0)
-		return;
 	ConnState *st = state(ssl);
-	if (!st || st->refused)
+	if (!st || st->ended)
 		return;
-	st->refused = true;
+	/* SSL_is_init_finished() does not tell: it is false again after an
+	 * error, for example when the client closes without close_notify */
+	if (where & SSL_CB_HANDSHAKE_START) {
+		st->peer = peerAddress(ssl);
+		return;
+	}
+	if (where & SSL_CB_HANDSHAKE_DONE) {
+		st->ended = true;
+		return;
+	}
+	if (!(where & SSL_CB_WRITE_ALERT) ||
+	    std::strcmp(SSL_alert_type_string(ret), "F") != 0)
+		return;
+	st->ended = true;
 	HandshakeRefusal r;
-	r.peer = peerAddress(ssl);
+	r.peer = st->peer;
 	r.alert = QString::fromUtf8(SSL_alert_desc_string_long(ret));
 	r.verifyError = st->verifyError;
 	r.reason = revocationReason(st->verifyCode);

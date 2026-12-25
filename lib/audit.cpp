@@ -90,7 +90,12 @@ bool ServiceContext::isConfirmed(const QString &id) const
 
 ServiceContext ServiceContext::localUser(enum channel c)
 {
-	ServiceContext ctx(c, "os:" + osUser());
+	return remoteUser(c, "os:" + osUser());
+}
+
+ServiceContext ServiceContext::remoteUser(enum channel c, const QString &actor)
+{
+	ServiceContext ctx(c, actor);
 	ctx.pwVerified = processPasswordVerified;
 	return ctx;
 }
@@ -911,9 +916,9 @@ static bool canonicalParams(const QString &stored, QVariantMap *params)
 }
 
 /* badParams collects the entries whose params column is not the
- * canonical JSON of an object */
+ * canonical JSON of an object; limit 0: all entries from fromSeq on */
 static QList<AuditEntry> readEntries(QSet<qint64> *badParams,
-					qint64 fromSeq = 1)
+					qint64 fromSeq = 1, qint64 limit = 0)
 {
 	XSqlQuery q;
 	QList<AuditEntry> list;
@@ -921,7 +926,8 @@ static QList<AuditEntry> readEntries(QSet<qint64> *badParams,
 	SQL_PREPARE(q, "SELECT seq, created, actor, channel, action, "
 			"object_type, object_id, params, result, error_code, "
 			"prev_hash, hash FROM audit_log WHERE seq >= ? "
-			"ORDER BY seq");
+			"ORDER BY seq" + (limit > 0 ?
+				QString(" LIMIT %1").arg(limit) : QString()));
 	q.bindValue(0, fromSeq);
 	q.exec();
 	throwOnError(q);
@@ -1188,17 +1194,49 @@ QByteArray AuditLog::exportJsonLines(qint64 *unsignedEntries,
 			skipped);
 }
 
-QByteArray AuditLog::exportJsonLines(const ServiceContext &ctx,
-				qint64 *unsignedEntries,
-				AuditSkippedCheckpoint *skipped, bool sign)
+/* The lines of entries as every export writes them */
+static QByteArray jsonLines(const QList<AuditEntry> &entries)
 {
 	QByteArray out;
+	for (const AuditEntry &e : entries) {
+		try {
+			out += AuditLog::canonicalJson(e.toMap(true)) + "\n";
+		} catch (errorEx &err) {
+			throw errorEx(QString("Audit entry %1 cannot be exported, "
+				"run --audit-verify: %2").arg(e.seq)
+				.arg(err.getString()));
+		}
+	}
+	return out;
+}
+
+AuditRange AuditLog::exportRange(qint64 after, qint64 limit)
+{
+	AuditRange r;
+	QList<AuditEntry> list = readEntries(nullptr, after + 1, limit);
+	r.lines = jsonLines(list);
+	r.count = list.size();
+	if (!list.isEmpty()) {
+		r.first = list.first().seq;
+		r.last = list.last().seq;
+	}
+	XSqlQuery q;
+	SQL_PREPARE(q, "SELECT COUNT(*) FROM audit_log");
+	q.exec();
+	throwOnError(q);
+	r.unanchored = (q.next() ? q.value(0).toLongLong() : 0) -
+		lastParams(actionCheckpoint).value("checkpoint_seq").toLongLong();
+	return r;
+}
+
+QByteArray AuditLog::exportJsonLines(const ServiceContext &ctx,
+				qint64 *unsignedEntries,
+				AuditSkippedCheckpoint *skipped)
+{
 	QList<AuditEntry> list = entries();
 	qint64 lastCheckpoint = 0;
 
-	if (!sign) {
-		/* read-only by request (BTD-156): nothing signed */
-	} else if (!list.isEmpty() && list.last().action != actionCheckpoint &&
+	if (!list.isEmpty() && list.last().action != actionCheckpoint &&
 	    database_model::read_only) {
 		/* nothing can be signed on a read-only database (BTD-214) */
 		if (skipped) {
@@ -1237,16 +1275,7 @@ QByteArray AuditLog::exportJsonLines(const ServiceContext &ctx,
 						.toLongLong();
 	if (unsignedEntries)
 		*unsignedEntries = list.size() - lastCheckpoint;
-	for (const AuditEntry &e : list) {
-		try {
-			out += canonicalJson(e.toMap(true)) + "\n";
-		} catch (errorEx &err) {
-			throw errorEx(QString("Audit entry %1 cannot be exported, "
-				"run --audit-verify: %2").arg(e.seq)
-				.arg(err.getString()));
-		}
-	}
-	return out;
+	return jsonLines(list);
 }
 
 void AuditLog::writeBaseline()

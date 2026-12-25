@@ -24,6 +24,7 @@
 #include "lib/oid.h"
 #include "lib/pass_info.h"
 #include "lib/pki_export.h"
+#include "lib/pki_x509.h"
 #include "lib/settings.h"
 #include "lib/sql.h"
 #include "lib/XcaProgress.h"
@@ -125,9 +126,13 @@ QList<qint64> caItems(const QStringList &ids)
 {
 	QMap<QString, qint64> cas = bootstrapCas();
 	QList<qint64> items;
-	for (const QString &id : ids)
-		if (cas.contains(id) && !items.contains(cas[id]))
-			items << cas[id];
+	for (const QString &id : ids) {
+		pki_x509 *ca = dynamic_cast<pki_x509 *>(
+				Store.find(quint64(cas.value(id))));
+		for (const QVariant &v : IssuerState::ids(ca))
+			if (!items.contains(v.toLongLong()))
+				items << v.toLongLong();
+	}
 	return items;
 }
 
@@ -250,7 +255,7 @@ QJsonObject appendEntry(const QString &actor, const QString &action,
 		throw serviceError("no_database",
 			QObject::tr("No database is open"));
 	ServiceContext ctx = actor.isEmpty() ? serverContext() :
-			ServiceContext(ServiceContext::rest, actor);
+			ServiceContext::remoteUser(ServiceContext::rest, actor);
 	AuditEntry e = AuditLog::append(ctx, action, objectType, objectId,
 			AuditParams::fromMap(params), result, errorCode);
 	return QJsonObject{ { "seq", e.seq } };
@@ -310,10 +315,9 @@ QJsonObject caScopeJob(const QJsonValue &reference, bool issuerOf)
 		item = q.value(0).toLongLong();
 	}
 	QJsonArray ids;
-	QMap<QString, qint64> cas = bootstrapCas();
-	for (auto it = cas.begin(); it != cas.end(); ++it)
-		if (it.value() == item)
-			ids << it.key();
+	for (const QString &id : bootstrapCas().keys())
+		if (caItems({ id }).contains(item))
+			ids << id;
 	return QJsonObject{ { "item", item }, { "bootstrap_ids", ids } };
 }
 

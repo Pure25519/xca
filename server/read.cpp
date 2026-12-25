@@ -5,8 +5,9 @@
 
 #include "read.h"
 
+#include <memory>
+
 #include <QJsonArray>
-#include <QJsonDocument>
 #include <QObject>
 #include <QSet>
 #include <QStringList>
@@ -17,7 +18,9 @@
 #include "lib/json_report.h"
 #include "lib/pkcs11.h"
 #include "lib/pki_base.h"
+#include "lib/pki_key.h"
 #include "lib/pki_x509.h"
+#include "lib/pki_x509req.h"
 #include "lib/profile_store.h"
 #include "lib/sql.h"
 
@@ -66,30 +69,34 @@ QString caList(const CaScope &scope)
 	return items.isEmpty() ? QString("NULL") : items.join(',');
 }
 
+/* The certificates the scope sees, as SELECT of their item ids */
+QString scopeCerts(const CaScope &scope)
+{
+	return QString("SELECT c.item FROM certs c JOIN items ci ON "
+		"ci.id = c.item WHERE ci.del = 0 AND (c.item IN (%1) OR "
+		"c.issuer IN (%1))").arg(caList(scope));
+}
+
 /* An SQL condition on items.id: the objects of the collection the scope
- * sees (read.h); empty for every CA */
+ * sees (read.h); empty for every CA. For requests only the hash of the
+ * public key is compared, inScope() has the last word. */
 QString scopeCondition(const QString &collection, const CaScope &scope)
 {
 	if (scope.all)
 		return QString();
-	QString in = caList(scope);
-	QString certs = QString("SELECT c.item FROM certs c JOIN items ci ON "
-		"ci.id = c.item WHERE ci.del = 0 AND (c.item IN (%1) OR "
-		"c.issuer IN (%1))").arg(in);
-	QString keys = QString("SELECT x.pkey FROM x509super x WHERE x.item "
-		"IN (%1)").arg(certs);
+	QString certs = scopeCerts(scope);
 	if (collection == "certificates")
 		return QString("items.id IN (%1)").arg(certs);
 	if (collection == "crls")
 		return QString("items.id IN (SELECT item FROM crls WHERE issuer "
-			"IN (%1))").arg(in);
+			"IN (%1))").arg(caList(scope));
 	if (collection == "keys")
-		return QString("items.id IN (%1)").arg(keys);
-	/* requests: the request a certificate in the scope was issued
-	 * from, the one with its key */
+		return QString("items.id IN (SELECT x.pkey FROM x509super x "
+			"WHERE x.item IN (%1))").arg(certs);
 	return QString("items.id IN (SELECT r.item FROM x509super r JOIN "
-		"items ri ON ri.id = r.item WHERE ri.type = %1 AND r.pkey IN "
-		"(%2))").arg(int(x509_req)).arg(keys);
+		"requests ON requests.item = r.item WHERE r.key_hash IN "
+		"(SELECT x.key_hash FROM x509super x WHERE x.item IN (%1)))")
+		.arg(certs);
 }
 
 QList<qint64> ids(const QString &sql, const QList<QVariant> &values)
@@ -111,6 +118,53 @@ QSet<qint64> idSet(const QString &sql, const QList<QVariant> &values)
 	for (qint64 id : ids(sql, values))
 		out << id;
 	return out;
+}
+
+/* The certificates of the scope with the public key of the request */
+int visibleCerts(const pki_x509req *req, const CaScope &scope)
+{
+	std::unique_ptr<pki_key> key(req->getPubKey());
+	if (!key)
+		return 0;
+	int n = 0;
+	for (qint64 id : ids(QString("SELECT x.item FROM x509super x WHERE "
+			"x.key_hash = ? AND x.item IN (%1)")
+			.arg(scopeCerts(scope)), { req->pubHash() })) {
+		pki_x509 *cert = Store.lookupPki<pki_x509>(QVariant(id));
+		if (cert && cert->compareRefKey(key.get()))
+			n++;
+	}
+	return n;
+}
+
+/* Whether the scope sees an object that scopeCondition() selected */
+bool inScope(const pki_base *pki, const CaScope &scope)
+{
+	const pki_x509req *req = dynamic_cast<const pki_x509req *>(pki);
+	return scope.all || !req || visibleCerts(req, scope) > 0;
+}
+
+/* The document of an object without what lies outside the scope */
+QJsonObject scopedDocument(const pki_base *pki, const CaScope &scope)
+{
+	QJsonObject o = JsonReport::object(pki);
+	if (scope.all)
+		return o;
+	QJsonObject issuer = o["issuer_item"].toObject();
+	if (!issuer.isEmpty() && ids(QString("SELECT items.id FROM items WHERE "
+			"items.id = ? AND %1").arg(scopeCondition(
+			"certificates", scope)), { issuer["id"].toVariant() })
+			.isEmpty())
+		o["issuer_item"] = QJsonValue();
+	if (const pki_x509req *req = dynamic_cast<const pki_x509req *>(pki))
+		o["certificate_count"] = visibleCerts(req, scope);
+	/* the requests with a visible key are all visible */
+	if (dynamic_cast<const pki_key *>(pki))
+		o["use_count"] = int(ids(QString("SELECT x.item FROM x509super x "
+			"WHERE x.pkey = ? AND (x.item IN (%1) OR x.item IN "
+			"(SELECT item FROM requests))").arg(scopeCerts(scope)),
+			{ pki->getSqlItemId() }).size());
+	return o;
 }
 
 /* The CAs (item ids of their certificates) a profile or policy is bound
@@ -137,9 +191,12 @@ QSet<qint64> boundCas(const QString &kind, const QString &name)
 		profiles << q.value(0).toString();
 	for (const QString &profile : profiles)
 		cas += boundCas("profile", profile);
-	cas += idSet("SELECT c.issuer FROM issued_profiles ip JOIN certs c ON "
-		"c.item = ip.item WHERE ',' || ip.policy_names || ',' LIKE ?",
-		{ QString("%,%1,%").arg(name) });
+	SQL_PREPARE(q, "SELECT DISTINCT c.issuer, ip.policy_names FROM "
+		"issued_profiles ip JOIN certs c ON c.item = ip.item");
+	execOrThrow(q, "read");
+	while (q.next())
+		if (q.value(1).toString().split(',').contains(name))
+			cas << q.value(0).toLongLong();
 	return cas;
 }
 
@@ -163,24 +220,30 @@ QJsonObject listObjectsJob(const QString &collection, const CaScope &scope,
 {
 	needDatabase();
 	QString cond = scopeCondition(collection, scope);
-	/* one more than asked: whether a next page exists */
-	QList<qint64> page = ids(QString("SELECT items.id FROM items WHERE "
+	QString sql = QString("SELECT items.id FROM items WHERE "
 		"items.del = 0 AND items.type IN (%1) AND items.id > ? %2 "
 		"ORDER BY items.id LIMIT ?").arg(typeList(typesOf(collection)),
-		cond.isEmpty() ? QString() : "AND " + cond),
-		{ after, limit + 1 });
-	bool more = page.size() > limit;
-	if (more)
-		page.removeLast();
+		cond.isEmpty() ? QString() : "AND " + cond);
 	QList<pki_base *> items;
-	for (qint64 id : page) {
-		pki_base *pki = Store.lookupPki<pki_base>(QVariant(id));
-		if (pki)
-			items << pki;
+	qint64 last = after;
+	bool more = true;
+	/* inScope() may drop some of a page: fill it from the next ones */
+	while (more && items.size() < limit) {
+		/* one more than asked: whether a next page exists */
+		int wanted = limit - int(items.size());
+		QList<qint64> page = ids(sql, { last, wanted + 1 });
+		more = page.size() > wanted;
+		if (more)
+			page.removeLast();
+		for (qint64 id : page) {
+			pki_base *pki = Store.lookupPki<pki_base>(QVariant(id));
+			if (pki && inScope(pki, scope))
+				items << pki;
+			last = id;
+		}
 	}
 	QJsonObject list = JsonReport::itemList(items);
-	list["next"] = more && !page.isEmpty() ?
-			QJsonValue(page.last()) : QJsonValue();
+	list["next"] = more ? QJsonValue(last) : QJsonValue();
 	return list;
 }
 
@@ -207,10 +270,10 @@ QJsonObject getObjectJob(const QString &collection, qint64 id,
 		throw serviceError("wrong_object_type", QObject::tr(
 			"The object %1 is not in %2").arg(id).arg(collection));
 	pki_base *pki = Store.lookupPki<pki_base>(QVariant(id));
-	if (!pki)
+	if (!pki || !inScope(pki, scope))
 		throw serviceError("unknown_reference", QObject::tr(
 			"No object with the id %1").arg(id));
-	return JsonReport::object(pki);
+	return scopedDocument(pki, scope);
 }
 
 QJsonObject listDocumentsJob(const QString &kind, const CaScope &scope)
@@ -227,11 +290,12 @@ QJsonObject getDocumentJob(const QString &kind, const QString &name,
 		const CaScope &scope)
 {
 	needDatabase();
-	ProfileStore::Document d = ProfileStore::show(kind, name);
-	if (!sees(kind, name, scope))
-		throw serviceError("document_not_found", QObject::tr(
-			"There is no %1 '%2'").arg(kind, name));
-	return d.document;
+	/* one answer for no document and for one outside the scope */
+	for (const ProfileStore::Document &d : ProfileStore::list(kind))
+		if (d.name == name && sees(kind, name, scope))
+			return d.document;
+	throw serviceError("document_not_found", QObject::tr(
+		"There is no %1 '%2'").arg(kind, name));
 }
 
 QJsonObject indexJob(bool hierarchy, const CaScope &scope)
@@ -286,36 +350,25 @@ QJsonObject verifyAuditJob()
 	}
 }
 
-QJsonObject exportAuditJob(const QString &actor, qint64 after)
+QJsonObject exportAuditJob(const QString &actor, qint64 after, qint64 limit)
 {
 	needDatabase();
-	qint64 unanchored = 0;
-	QByteArray all = AuditLog::exportJsonLines(ServiceContext(
-			ServiceContext::rest, actor), &unanchored, nullptr,
-			false);
-	/* the lines after the sequence number after, byte for byte */
-	QByteArray lines;
-	qint64 first = 0, last = 0, count = 0;
-	for (const QByteArray &line : all.split('\n')) {
-		if (line.isEmpty())
-			continue;
-		qint64 seq = qint64(QJsonDocument::fromJson(line).object()
-				.value("seq").toDouble());
-		if (seq <= after)
-			continue;
-		lines += line + '\n';
-		if (!first)
-			first = seq;
-		last = seq;
-		count++;
+	AuditRange r;
+	try {
+		r = AuditLog::exportRange(after, limit);
+	} catch (errorEx &err) {
+		appendEntry(actor, AuditLog::actionExport, "database", QString(),
+			QVariantMap{ { "after", after } }, "failure",
+			JsonReport::error(err)["code"].toString());
+		throw;
 	}
 	appendEntry(actor, AuditLog::actionExport, "database", QString(),
-		QVariantMap{ { "after", after }, { "first_seq", first },
-			{ "last_seq", last }, { "count", count },
-			{ "unanchored_entries", unanchored } },
+		QVariantMap{ { "after", after }, { "first_seq", r.first },
+			{ "last_seq", r.last }, { "count", r.count },
+			{ "unanchored_entries", r.unanchored } },
 		"success", QString());
-	return QJsonObject{ { "lines", QString::fromUtf8(lines) },
-		{ "unanchored", unanchored }, { "count", count } };
+	return QJsonObject{ { "lines", QString::fromUtf8(r.lines) },
+		{ "unanchored", r.unanchored } };
 }
 
 }

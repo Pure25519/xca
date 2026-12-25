@@ -12,7 +12,8 @@
  *
  * The queue is bounded (queue_max): a full queue refuses the job at once.
  * A job that does not finish within the job timeout is reported as timed
- * out to its caller; it still finishes (and is audited) on the worker.
+ * out to its caller; it still finishes (and is audited) on the worker,
+ * except a read that had not started yet.
  */
 
 #ifndef __XCA_SERVER_WORKER_H
@@ -45,10 +46,11 @@ class JobResult
 class DbWorker: public QThread
 {
 	using Job = std::function<QJsonObject()>;
+	using Finish = std::function<void(const JobResult &)>;
 	struct Task
 	{
 		Job job;
-		std::shared_ptr<std::promise<JobResult>> result;
+		Finish finish;
 	};
 
 	const QString passwordSource;
@@ -69,10 +71,18 @@ class DbWorker: public QThread
 	DbWorker(const QString &passwordSource, size_t queueMax);
 	~DbWorker();
 
+	/* Queues job without waiting: done (queued), queueFull or stopping.
+	 * finish gets the result of a queued job, also stopping if the
+	 * server stops before; it runs on the worker, or on the thread that
+	 * calls shutdown(). */
+	enum JobResult::state submit(Job job, Finish finish);
 	/* Queues job and waits at most timeoutS seconds (0: no limit) for
 	 * its result; queueFull, stopping and timedOut without waiting
 	 * longer. Any thread but the worker. */
 	JobResult call(Job job, qint64 timeoutS = 0);
+	/* call() for a job that only reads: not started any more once its
+	 * caller has given up waiting */
+	JobResult read(Job job, qint64 timeoutS);
 	/* Stops accepting jobs, refuses the queued ones (stopping), lets
 	 * the running job finish, runs last on the worker and waits for the
 	 * end of the thread. Returns the result of last. */

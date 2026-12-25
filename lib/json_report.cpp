@@ -613,7 +613,8 @@ QJsonObject JsonReport::hierarchy(const QSet<qint64> *only)
 		QJsonObject node, issuer;
 		issuer["id"] = ca->getSqlItemId().toLongLong();
 		issuer["name"] = ca->getIntName();
-		node["issuer"] = issuer;
+		node["issuer"] = !only || only->contains(
+			ca->getSqlItemId().toLongLong()) ? issuer : QJsonValue();
 		node["entries"] = indexEntries(Store.sqlSELECTpki<pki_x509>(
 			"SELECT item FROM certs WHERE issuer=?",
 			QList<QVariant>() << QVariant(ca->getSqlItemId())), only);
