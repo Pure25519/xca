@@ -68,8 +68,9 @@ QJsonObject getDocumentJob(const QString &kind, const QString &name,
 		const CaScope &scope);
 /* exportIndex: the list document of kind index or hierarchy */
 QJsonObject indexJob(bool hierarchy, const CaScope &scope);
-/* listTokens: {"slots": [...]}, the slots of the loaded PKCS#11 libraries
- * (settings pkcs11path) */
+/* listTokens: {"slots": [...]}, the slots of the loaded PKCS#11 libraries.
+ * Always empty today: the server loads no library, whatever the database
+ * names (BTD-370) */
 QJsonObject tokensJob();
 /* verifyAudit: {"report": <the canonical JSON of --audit-verify>} */
 QJsonObject verifyAuditJob();

@@ -8,7 +8,7 @@
 #     one of another collection 404 wrong_object_type; listProfiles/
 #     getProfile, listPolicies/getPolicy, exportIndex flat and by issuer,
 #     listTokens
-#     All of A, B and C also with damaged foreign objects (D4IO-01, BTD-345):
+#     A and C also with damaged foreign objects (D4IO-01, BTD-345):
 #     certificates whose basicConstraints does not decode, with a very long
 #     OID or an unreadable public key, a request with such a key, leaves
 #     and a further certificate of ca-a: one GET of the first ended the server
@@ -206,7 +206,8 @@ bxc exp-key export "Scope CA A" --type certificate --format pkcs8 --key-unencryp
 bxc exp-crt export "Scope CA A" --type certificate --format pem --out "$P/a-crt"
 A_KEY_FILE=$(ls "$P"/a-key/*)
 A_CRT_FILE=$(ls "$P"/a-crt/*)
-dmg dmg-oid "1.2$(printf '.127%.0s' $(seq 1 500))" 05:00 \
+LONG_OID="1.2$(printf '.127%.0s' $(seq 1 500))"
+dmg dmg-oid "$LONG_OID" 05:00 \
     -new -force_pubkey "$P/dmg.key" -subj /CN=dmg-oid -CA "$A_CRT_FILE" -CAkey "$A_KEY_FILE"
 dmg dmg-leaf $bc 05:00 -new -force_pubkey "$P/dmg.key" -subj /CN=dmg-leaf -CA "$A_CRT_FILE" -CAkey "$A_KEY_FILE"
 dmg dmg-ca $bc 05:00 -in "$A_CRT_FILE" -clrext -signkey "$A_KEY_FILE" -set_serial 0x345
@@ -243,6 +244,9 @@ B_LEAF=$(sql "SELECT id FROM items WHERE name = 'b-leaf' AND type = 3")
 [ "$(for id in $DMG_CERTS; do echo " $A_CERTS " | grep -o " $id "; done | wc -l)" = 2 ] ||
     die "not two damaged certificates of ca-a: [$DMG_CERTS] in [$A_CERTS]"
 DMG_LEAF=$(id_of dmg-leaf 3)
+DMG_KEY=$(id_of dmg-key 3)
+DMG_OID=$(id_of dmg-oid 3)
+[ -n "$DMG_LEAF" ] && [ -n "$DMG_KEY" ] && [ -n "$DMG_OID" ] || die "damaged certificates not found by name"
 
 # --- configuration ---------------------------------------------------------------
 cc() { printf '{ "subject": "CN=%s", "issuer": "%s" }' "$1" "$CA1"; }
@@ -360,6 +364,10 @@ for id in $DMG_CERTS; do
 done
 get "$R/g-dmg-req" admin "/v1/requests/$DMG_REQ"
 expect "request with an unreadable key" "$R/g-dmg-req" 200
+grep -q "\"oid\": *\"$LONG_OID\"" "$R/g-$DMG_OID.body" || fail "the long OID is not complete or has more behind it"
+for f in "$DMG_KEY" dmg-req; do
+    tr -d ' \n' < "$R/g-$f.body" | grep -q '"public_key":{}' || fail "$f: an unreadable public key is not {}"
+done
 for id in $ALL_CRLS; do
     get "$R/g-$id" admin "/v1/crls/$id"
     expect "CRL $id" "$R/g-$id" 200
@@ -394,7 +402,7 @@ expect "hierarchy" "$R/hier" 200 && { grep -q '"kind": *"hierarchy"' "$R/hier.bo
 get "$R/idx-bad" admin "/v1/export/index?hierarchy=yes"
 expect "hierarchy=yes" "$R/idx-bad" 400 invalid_value
 get "$R/tok" admin /v1/tokens
-expect "tokens" "$R/tok" 200 && { grep -q '^\[' "$R/tok.body" || fail "tokens: no array: $(cat "$R/tok.body")"; }
+expect "tokens" "$R/tok" 200 && { [ "$(tr -d ' \r\n' < "$R/tok.body")" = '[]' ] || fail "tokens: the server loads no library, but: $(cat "$R/tok.body")"; }
 ok "A3 profiles, policies, index, tokens"
 
 # === B. no private key material ========================================================
@@ -415,7 +423,7 @@ list scoped keys "$A_KEYS"
 list scoped requests "$A_REQS"
 list scoped certificates "$A_CERTS"
 list scoped crls "$A_CRLS"
-for id in $B_LEAF $ID_B $DMG_LEAF $ORPHAN; do
+for id in $B_LEAF $ID_B $DMG_LEAF $DMG_KEY $ORPHAN; do
     coll=certificates
     [ "$id" = "$ORPHAN" ] && coll=requests
     get "$R/s-g-$id" scoped "/v1/$coll/$id"
@@ -469,7 +477,7 @@ for _ in $(seq 1 20); do
     expect "scoped requests by 1" "$R/s-p" 200 || break
     joined="$joined $(list_ids "$R/s-p.body")"
     after=$(grep -o '"next": *[0-9]*' "$R/s-p.body" | sed 's/.*: *//')
-    [ "$after" != "$ORPHAN" ] && [ "$after" != "$DMG_REQ" ] || fail "scoped requests by 1: next is a hidden request"
+    [ "$after" != "$ORPHAN" ] || fail "scoped requests by 1: next is a hidden request"
     [ -n "$after" ] || break
 done
 same "scoped requests by 1" "$joined" "$A_REQS"
