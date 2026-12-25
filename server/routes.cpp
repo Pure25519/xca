@@ -582,21 +582,21 @@ void handle(Context &ctx, const Operation &op, const httplib::Request &req,
 	 * a reload makes it start again; not of one that is not authenticated */
 	const std::chrono::steady_clock::time_point t0 =
 				std::chrono::steady_clock::now();
-	for (int i = 0; i < 3; i++) {
+	bool old = true;
+	for (int i = 0; i < 3 && old; i++) {
 		Authorized authorized(ctx);
 		run(ctx, authorized, op, params, req, res);
-		if (!authorized.old) {
-			if (res.status != 401)
-				ctx.metrics.observe(op.id,
-					std::chrono::duration<double>(
-					std::chrono::steady_clock::now() -
-					t0).count());
-			return;
-		}
+		old = authorized.old;
 	}
-	res.set_header("Retry-After", "1");
-	problem(res, 503, "job_timeout", QObject::tr("The configuration was "
-		"reloaded several times meanwhile; try again later"));
+	if (old) {
+		res.set_header("Retry-After", "1");
+		problem(res, 503, "job_timeout", QObject::tr("The "
+			"configuration was reloaded several times meanwhile; "
+			"try again later"));
+	}
+	if (res.status != 401)
+		ctx.metrics.observe(op.id, std::chrono::duration<double>(
+			std::chrono::steady_clock::now() - t0).count());
 }
 
 void run(Context &ctx, Authorized &authorized, const Operation &op,
