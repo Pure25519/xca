@@ -661,9 +661,10 @@ try:
         t.start()
     time.sleep(1)
     rt = 2
-    # 6 rounds of the queue: the deadline and its credit, then at most one
-    # full queue ahead of the last byte, each job a read_timeout_s long
-    limit = rt * (1 + 6) + rt * 6
+    # the bound of connections.h: R = 6 rounds of the queue, and the workers
+    # are busy with bodies that do not come. Only 3 blockers queue here, not
+    # the 5 of a full queue, which leaves 6 s for the server's own time
+    limit = rt * (1 + 2 * 6)
     raw = REQUEST + b"X-A: " + b"a" * 1000
     pieces = (slow.record(raw[n:n + 1]) for n in range(len(raw)))
     took = drip(slow.s, pieces, 2 * limit, 0.1)

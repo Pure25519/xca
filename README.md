@@ -61,7 +61,10 @@ To build XCA you need:
    command line only, or a distribution package without the server, sets
    `-DXCA_BUILD_SERVER=OFF`. On Windows the server is not set up and the
    option is OFF. The test of slow and
-   silent clients (`test_server_slow`) runs on Linux only.
+   silent clients (`test_server_slow`) runs on Linux only. While all workers
+   are busy, a request may take longer than `limits.read_timeout_s`: the wait
+   for a worker is added, at most that value times the rounds of a full queue
+   (`server/connections.h`).
 
 ### Apple macos
 

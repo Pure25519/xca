@@ -198,7 +198,7 @@ class TlsServer::Stream final : public httplib::Stream
 	void begin(Clock::time_point deadline)
 	{
 		start = Clock::now();
-		left = start;
+		fromSocket = false;
 		readDeadline = deadline;
 		writeDeadline = Clock::time_point();
 		error_ = httplib::Error::Success;
@@ -225,20 +225,9 @@ class TlsServer::Stream final : public httplib::Stream
 
 	ssize_t read(char *ptr, size_t size) override
 	{
-		/* what the server did since the last read, such as writing
-		 * auth.login, is not the peer's time */
-		readDeadline += Clock::now() - left;
 		/* a response starts after the last read: "100 Continue" does
 		 * not start its deadline */
 		writeDeadline = Clock::time_point();
-		ssize_t n = receive(ptr, size);
-		left = Clock::now();
-		return n;
-	}
-
-  private:
-	ssize_t receive(char *ptr, size_t size)
-	{
 		int len = int(std::min<size_t>(size, 1 << 20));
 		if (c.hasBuffered()) {
 			size_t n = std::min(size_t(len),
@@ -246,6 +235,13 @@ class TlsServer::Stream final : public httplib::Stream
 			c.buffer.copy(ptr, n, c.offset);
 			c.offset += n;
 			return ssize_t(n);
+		}
+		/* the header was read ahead: what the server did until the
+		 * body is read, such as writing auth.login, is not the peer's
+		 * time. Once per request */
+		if (!fromSocket) {
+			fromSocket = true;
+			readDeadline += Clock::now() - start;
 		}
 		for (;;) {
 			/* also when there is always something to read */
@@ -275,7 +271,6 @@ class TlsServer::Stream final : public httplib::Stream
 		}
 	}
 
-  public:
 	ssize_t write(const char *ptr, size_t size) override
 	{
 		Clock::time_point end = writeEnd();
@@ -329,8 +324,8 @@ class TlsServer::Stream final : public httplib::Stream
 	const std::atomic<bool> &stopping;
 	const std::chrono::seconds writeTimeout;
 	Clock::time_point start{};
-	/* the return of the last read */
-	Clock::time_point left{};
+	/* a read of this request has gone to the socket */
+	bool fromSocket{};
 	Clock::time_point readDeadline{};
 	mutable Clock::time_point writeDeadline{};
 };
@@ -612,6 +607,17 @@ class TlsServer::Front final : public httplib::TaskQueue
 								waiting, c);
 					} else if (signalled.count(
 							(*c)->number)) {
+						/* the request starts with its
+						 * first byte: the wait for a
+						 * worker counts against its
+						 * credit */
+						if ((*c)->state ==
+						    Connection::idle) {
+							(*c)->state =
+							Connection::request;
+							expire(**c,
+								readTimeout);
+						}
 						queueLocked(std::move(*c));
 						waiting.erase(c);
 					}
@@ -678,18 +684,15 @@ class TlsServer::Front final : public httplib::TaskQueue
 			 * waits */
 			c->certificate =
 				SSL_get0_peer_certificate(c->ssl) != nullptr;
-			c->state = Connection::idle;
 			c->events = POLLIN;
 			expire(*c, readTimeout);
 			if (!SSL_has_pending(c->ssl)) {
+				c->state = Connection::idle;
 				park(std::move(c));
 				return;
 			}
-		}
-		if (c->state == Connection::idle) {
-			/* the request starts with its first byte */
+			/* the first bytes of the request came with it */
 			c->state = Connection::request;
-			expire(*c, readTimeout);
 		}
 		serve(std::move(c));
 	}

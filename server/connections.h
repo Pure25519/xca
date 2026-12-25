@@ -39,9 +39,20 @@
  *   one request: line, headers, body  limits.read_timeout_s
  *   one response                      limits.write_timeout_s
  *   idle between two requests         the keep-alive timeout of the library
- * The time a connection waits for a worker is added to its deadline, up to
- * read_timeout_s for each full round of the queue ahead of it; so is the
- * time the server takes itself between two reads (auth.login).
+ * A request starts with its first byte. The time the server takes itself
+ * before it reads the body (auth.login) is added to its deadline.
+ *
+ * So is the time a connection waits for a worker, per request at most
+ * R * read_timeout_s, where R = ceil((worker_threads + accept_queue_max) /
+ * worker_threads) is the number of rounds of a full queue. The longest a
+ * request that never completes keeps its connection, from its first byte:
+ *   read_timeout_s * (1 + R)   its deadline with all of that credit
+ *   + R * J                    one last wait that began before it
+ * where J is the longest a worker is busy with one job: read_timeout_s for
+ * a body and write_timeout_s for a response of a slow peer, and the
+ * server's own time. A job never gets more read time than read_timeout_s,
+ * the credit only makes up for the waiting. With bodies that do not come,
+ * J is read_timeout_s: read_timeout_s * (1 + 2 R) in all.
  *
  * A stop closes every waiting connection at once and ends a read in
  * progress; a request that is being handled gets its response.
