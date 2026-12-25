@@ -3,6 +3,10 @@
 # migrates it, the others wait for its write lock. Every process succeeds,
 # every request is stored, the database is intact, there is one copy of
 # the old file, and the audit log verifies.
+# The settings of the dump hold the old PKCS#12 default, which the first
+# process migrates as well: the others read the settings again under the lock.
+# Two init at once on one new file with different passwords: one creates
+# the database, the other one fails.
 # Before, the copy of the old file dropped the write lock in the middle of
 # the migration: with two processes nearly every round damaged an index or
 # ended with exit 1 for a stored request.
@@ -25,6 +29,7 @@ function(round dump count)
   if(NOT r EQUAL 0)
     fail("${label}: loading the dump: ${e}")
   endif()
+  sql("${label}: old default" "INSERT INTO settings (key_, value) VALUES ('pkcs12_enc_algo', 'PBE-SHA1-3DES')")
   set(run "")
   set(wait "")
   foreach(i RANGE 1 ${count})
@@ -38,6 +43,9 @@ function(round dump count)
     file(READ "${WORK}/${i}.err" err_text)
     if(NOT "\n${codes}" MATCHES "\n${i}=0\n")
       string(APPEND bad "process ${i}: ${err_text}\n")
+    endif()
+    if(err_text MATCHES "not stored|rolled back")
+      string(APPEND bad "process ${i} used old settings: ${err_text}\n")
     endif()
     if(err_text MATCHES "Audit entry lost")
       string(APPEND bad "process ${i} lost an audit entry: ${err_text}\n")
@@ -78,3 +86,39 @@ foreach(dump schema8-fork.sql schema8-bxc3.sql schema8-legacy-keys.sql)
   round(${dump} 2)
   round(${dump} 5)
 endforeach()
+
+# two init with different passwords
+set(ENV{BXC_PW_1} first-password)
+set(ENV{BXC_PW_2} second-password)
+foreach(r RANGE 1 6)
+  file(GLOB rest "${DB}*")
+  if(rest)
+    file(REMOVE ${rest})
+  endif()
+  set(run "")
+  foreach(i 1 2)
+    string(APPEND run "'${BXC_PKI}' init --db '${DB}' --password env:BXC_PW_${i} --cn init-${i} --validity P1Y </dev/null >'${WORK}/i${i}.out' 2>'${WORK}/i${i}.err' & p${i}=$!; ")
+  endforeach()
+  execute_process(COMMAND sh -c "${run}wait $p1; echo 1=$?; wait $p2; echo 2=$?"
+    WORKING_DIRECTORY "${WORK}" OUTPUT_VARIABLE codes TIMEOUT ${T120})
+  if(codes MATCHES "1=0\n2=0")
+    fail("two init with different passwords, both succeed (round ${r})")
+  elseif(codes MATCHES "1=0")
+    set(won 1)
+    set(lost 2)
+  elseif(codes MATCHES "2=0")
+    set(won 2)
+    set(lost 1)
+  else()
+    fail("two init, none succeeds (round ${r}): ${codes}")
+  endif()
+  file(READ "${WORK}/i${lost}.err" err_text)
+  if(NOT err_text MATCHES "\"code\":\"password_rejected\"")
+    fail("the second init (round ${r}): ${err_text}")
+  endif()
+  bxc("list, password of the first init (round ${r})" 0 list --db "${DB}" --password env:BXC_PW_${won})
+  if(NOT out MATCHES "init-${won}" OR out MATCHES "init-${lost}")
+    fail("the database of init ${won} (round ${r}):\n${out}")
+  endif()
+endforeach()
+message(STATUS "two init with different passwords: one fails")

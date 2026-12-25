@@ -76,6 +76,12 @@ class database_model: public QObject
 		 * migrate an older database: schema_upgrade_required, nothing
 		 * written (BTD-70) */
 		static bool refuse_schema_upgrade;
+		/* Whether this program may make the tables of an empty remote
+		 * database (BTD-346): init, bootstrap without --plan and the
+		 * GUI. Any other open of one ends with no_database before the
+		 * first statement that writes; a mistyped name or prefix is
+		 * no new database. */
+		static bool create_remote_tables;
 		/* The open database cannot be written: the write probe after
 		 * the unlock failed with "read-only" (BTD-214). Reading works,
 		 * the CLI refuses writing commands and the GUI disables the

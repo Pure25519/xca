@@ -4,6 +4,7 @@
  */
 
 #include "audit.h"
+#include "test_seams.h"
 #include "audit_key.h"
 #include "database_model.h"
 #include "asn1time.h"
@@ -1414,6 +1415,10 @@ AuditVerifyResult AuditLog::verify(const AuditVerifyPins &pins)
 	AuditVerifyResult r;
 	QSet<qint64> badParams;
 	QList<AuditEntry> list = readEntries(&badParams);
+#ifdef BXC_PKI_TEST_SEAMS
+	if (TestSeams::duringAuditVerify)
+		TestSeams::duringAuditVerify();
+#endif
 	QList<AuditEntry> verified;
 	QByteArray prev = genesisHash;
 	qint64 expected = 1;

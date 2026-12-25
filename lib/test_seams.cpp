@@ -53,6 +53,7 @@ bool TestSeams::openFailsAfterModels()
 }
 
 std::function<void()> TestSeams::duringMigration;
+std::function<void()> TestSeams::duringAuditVerify;
 
 static unsigned long ecParamsFailure;
 

@@ -38,11 +38,13 @@
 #include "db_temp.h"
 #include "audit.h"
 #include "cert_index.h"
+#include "staged_file.h"
 #include "test_seams.h"
 
 xca_db Database;
 
 bool database_model::refuse_schema_upgrade = false;
+bool database_model::create_remote_tables = false;
 bool database_model::open_without_password = false;
 bool database_model::read_only = false;
 
@@ -151,6 +153,7 @@ void database_model::backupBeforeMigration(QFile &source)
 		ok = !part.isEmpty() && file.write(part) == part.size();
 	}
 	ok = ok && file.flush() && file.size() == source.size() &&
+		!StagedFile::faultAt(StagedFile::recheck, copy) &&
 		file.setPermissions(source.permissions()) && file.rename(copy);
 	if (!ok)
 		throw errorEx(tr("No copy of the database '%1' could be written "
