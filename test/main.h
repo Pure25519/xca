@@ -55,6 +55,11 @@ class test_main: public QObject
 	/* crlRefused.cpp */
 	void crlRefusedWithoutCrlSign();
 
+	/* damagedExtensions.cpp */
+	void damagedCertificateDetails();
+	void unreadableKeyDetails();
+	void requestAttributeNoString();
+
 	/* dialogParent.cpp */
 	void passwordDialogParent();
 	void helpWithoutCollection();

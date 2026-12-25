@@ -45,13 +45,22 @@ DbTransaction::~DbTransaction()
 		rollback("Destructor", 0);
 }
 
+static bool noSuchTable(const QSqlDatabase &db, const QSqlError &e)
+{
+	QString native = e.nativeErrorCode();
+	return db.driverName() == "QPSQL" ? native == "42P01" :
+		native == "1146";      /* ER_NO_SUCH_TABLE */
+}
+
 /* The BEGIN of the outermost transaction (BTD-274). Qt's transaction()
  * is a deferred BEGIN on SQLite, so a write transaction sends BEGIN
  * IMMEDIATE itself; the commit and rollback of Qt end it. On a database
  * file that cannot be written SQLite refuses BEGIN IMMEDIATE with
  * SQLITE_READONLY: there is no lock to wait for, the deferred BEGIN lets
  * the reads run and the first write fails typed (read_only_database), as
- * before. On the other drivers a no-op update locks the settings row. */
+ * before. On the other drivers a no-op update locks the settings row; an
+ * empty database has none yet, there the transaction that creates the
+ * tables runs without (BTD-346). */
 static bool beginOutermost(QSqlDatabase &db, bool read, QSqlError *e)
 {
 	if (db.driverName() != "QSQLITE") {
@@ -62,11 +71,19 @@ static bool beginOutermost(QSqlDatabase &db, bool read, QSqlError *e)
 		if (read)
 			return true;
 		XSqlQuery q;
-		SQL_PREPARE(q, "UPDATE settings SET value=value WHERE key_='schema'");
-		if (q.exec())
+		/* not prepared: Qt prepares on the PostgreSQL server, and after
+		 * a failed PREPARE exec() reports only that there is none */
+		if (q.exec("UPDATE settings SET value=value WHERE key_='schema'"))
 			return true;
 		*e = q.lastError();
+		q.finish();
 		db.rollback();
+		if (!noSuchTable(db, *e))
+			return false;
+		/* PostgreSQL takes nothing more in the failed transaction */
+		if (db.transaction())
+			return true;
+		*e = db.lastError();
 		return false;
 	}
 	QSqlQuery q(db);
@@ -105,6 +122,37 @@ bool DbTransaction::begin(const char *file, int line)
 	return ret;
 }
 
+/* The stamp tells other processes which items changed */
+QSqlError DbTransaction::setStamps()
+{
+	mutex++;
+	XSqlQuery q;
+	SQL_PREPARE(q, "SELECT MAX(stamp) +1 from items");
+	q.exec();
+	/* no row: a database without the table items yet */
+	QSqlError e;
+	if (q.first()) {
+		DatabaseStamp = q.value(0).toULongLong();
+
+		SQL_PREPARE(q, "UPDATE items SET stamp=? WHERE stamp=0");
+		q.bindValue(0, DatabaseStamp);
+		q.exec();
+		e = q.lastError();
+
+		SQL_PREPARE(q, "UPDATE items SET stamp=? WHERE id=?");
+		q.bindValue(0, DatabaseStamp);
+		foreach(quint64 id, DbTransaction::items) {
+			if (e.isValid())
+				break;
+			q.bindValue(1, id);
+			q.exec();
+			e = q.lastError();
+		}
+	}
+	mutex--;
+	return e;
+}
+
 bool DbTransaction::finish(bool commit, const char *file, int line)
 {
 	const char *oper = commit ? "Commit" : "Rollback";
@@ -136,29 +184,24 @@ bool DbTransaction::finish(bool commit, const char *file, int line)
 			<< "rolled back after the rollback at" << firstRollback;
 		return false;
 	}
-	mutex++;
-	XSqlQuery q;
-	SQL_PREPARE(q, "SELECT MAX(stamp) +1 from items");
-	q.exec();
-	if (q.first())
-		DatabaseStamp = q.value(0).toULongLong();
-
-	SQL_PREPARE(q, "UPDATE items SET stamp=? WHERE stamp=0");
-	q.bindValue(0, DatabaseStamp);
-	q.exec();
-
-	SQL_PREPARE(q, "UPDATE items SET stamp=? WHERE id=?");
-	q.bindValue(0, DatabaseStamp);
-	foreach(quint64 id, DbTransaction::items) {
-		q.bindValue(1, id);
-		q.exec();
-	}
-	mutex--;
+	/* a read transaction changed nothing, and SQLite refuses it the write
+	 * lock at once, without the busy timeout, while another process has
+	 * it (BTD-346) */
+	QSqlError stampError;
+	if (kind != read)
+		stampError = setStamps();
 	items.clear();
 
-	bool ret = hasTransaction ? db.commit() : true;
+	/* nothing can have changed in a read-only database */
+	if (sqlErrorCode(db.driverName(), stampError.nativeErrorCode()) ==
+			"read_only_database")
+		stampError = QSqlError();
+	/* the stamp tells other processes about the change: without it the
+	 * transaction fails like a failed COMMIT (BTD-350) */
+	bool ret = !stampError.isValid() &&
+			(hasTransaction ? db.commit() : true);
 	if (!ret) {
-		failure = db.lastError();
+		failure = stampError.isValid() ? stampError : db.lastError();
 		/* TransCommitThrow() throws it typed */
 		qWarning() << "COMMIT failed:" << failure.databaseText();
 		/* SQLite keeps the transaction open after a failed COMMIT
@@ -292,12 +335,27 @@ void execOrThrow(XSqlQuery &q, const QString &what)
 
 QString XSqlQuery::table_prefix;
 
+bool XSqlQuery::hasSettings()
+{
+	QSqlDatabase db = QSqlDatabase::database();
+	if (db.driverName() != "QSQLITE")
+		return db.tables().contains(table_prefix + "settings");
+	QSqlQuery q(db);
+	if (!q.prepare("SELECT 1 FROM sqlite_master WHERE type='table' "
+			"AND name=?"))
+		throwSqlError(q.lastError(),
+			QObject::tr("The database cannot be read"));
+	q.addBindValue(table_prefix + "settings");
+	if (!q.exec())
+		throwSqlError(q.lastError(),
+			QObject::tr("The database cannot be read"));
+	return q.next();
+}
+
 int XSqlQuery::schemaVersion()
 {
 	qDebug() << "table_prefix:" << table_prefix;;
-	return QSqlDatabase::database().tables()
-			.contains(table_prefix + "settings") ?
-				Settings["schema"] : 0;
+	return hasSettings() ? Settings["schema"] : 0;
 }
 
 QString XSqlQuery::rewriteQuery(QString _q)

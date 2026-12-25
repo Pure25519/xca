@@ -107,6 +107,11 @@ CA and calls `createCa()`, the code path of init, inside one `runInTransaction()
 PKI is written in one transaction (all or nothing). Its `--plan` evaluates without a
 transaction and writes nothing.
 
+Only `init`, `bootstrap` without `--plan` and the GUI create a database. That includes the tables
+in an empty remote one: any other command, every `--plan` and `xca --no-gui` end with
+`no_database` before the first statement that writes, so a mistyped name or prefix is reported and
+not filled with tables (BTD-346).
+
 Design ideas (job validation, staged atomic output with owner-only key files, name-constraint check over the issuer chain) follow jstillwa/xca --certgen by John Stillwagen (https://github.com/jstillwa/xca, evaluated in bxc-pki docs/findings/BTD-53-certgen-evaluation.md). No code was copied.
 
 ## Rules (bxc-pki PLAN.md 8.4) in part 1

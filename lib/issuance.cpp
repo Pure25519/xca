@@ -432,14 +432,16 @@ static bool verifies(const pki_x509 *cert, const pki_x509 *signer)
 	return ok;
 }
 
-/* The newest CA certificate with the name and key of stored that is valid
- * now and not revoked; stored when there is none */
+/* The newest CA certificate with the name and key of stored that may sign,
+ * is valid now and not revoked; stored when there is none */
 static pki_x509 *currentGeneration(pki_x509 *stored)
 {
 	QDateTime now = QDateTime::currentDateTimeUtc();
 	pki_x509 *best = nullptr;
 	for (pki_x509 *g : IssuerState::generations(stored)) {
-		if (g->isRevoked() || g->getNotBefore() > now ||
+		/* isCA(): a damaged one is a generation, but signs
+		 * nothing (BTD-345) */
+		if (!g->isCA() || g->isRevoked() || g->getNotBefore() > now ||
 		    g->getNotAfter() < now)
 			continue;
 		/* a root renewed with the AKI of its predecessor is stored

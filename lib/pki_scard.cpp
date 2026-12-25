@@ -92,8 +92,10 @@ QSqlError pki_scard::insertSqlData()
 	foreach(CK_MECHANISM_TYPE m, mech_list) {
 		q.bindValue(1, QVariant((uint)m));
 		q.exec();
+		if (q.lastError().isValid())
+			return q.lastError();
 	}
-	return q.lastError();
+	return QSqlError();
 }
 
 void pki_scard::restoreSql(const QSqlRecord &rec)

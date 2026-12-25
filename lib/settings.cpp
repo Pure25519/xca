@@ -116,6 +116,13 @@ void settings::migrateOptionflags()
 	Transaction;
 	if (!TransBegin())
 		return;
+	/* as they are under the write lock: another process may have been
+	 * quicker (BTD-346) */
+	clear();
+	if (legacyOptionflags.isEmpty()) {
+		TransRollback();
+		return;
+	}
 	foreach(QString flag, legacyOptionflags.split(",", Qt::SkipEmptyParts)) {
 		if (flag == "dont_colorize_expiries")
 			flag = "no_expire_colors";
@@ -142,9 +149,15 @@ QString settings::defaults(const QString &key)
 
 void settings::load_settings()
 {
-	if (loaded || !QSqlDatabase::database().isOpen())
+	/* a new database has no table yet: read it later, do not count the
+	 * defaults as its settings (BTD-346) */
+	if (loaded || !QSqlDatabase::database().isOpen() ||
+	    !XSqlQuery::hasSettings())
 		return;
 	XSqlQuery q("SELECT key_, value FROM settings");
+	if (q.lastError().isValid())
+		throwSqlError(q.lastError(), QObject::tr(
+			"The settings of the database cannot be read"));
 	while (q.next()) {
 		QString key = q.value(0).toString().simplified();
 		QString value = q.value(1).toString();
@@ -198,8 +211,14 @@ void settings::set(QString key, QString value)
 	if (!TransBegin())
 		return;
 
-	bool insert = !db_keys.contains(key);
-	if (insert) {
+	/* asked under the write lock: another process may have stored the key
+	 * since the settings were read (BTD-346) */
+	SQL_PREPARE(q, "SELECT 1 FROM settings WHERE key_=?");
+	q.bindValue(0, key);
+	bool stored = q.exec() && q.next();
+	q.finish();
+	bool known = db_keys.contains(key);
+	if (!stored) {
 		SQL_PREPARE(q, "INSERT INTO settings (value, key_) VALUES (?,?)");
 	} else {
 		SQL_PREPARE(q, "UPDATE settings SET value=? WHERE key_=?");
@@ -219,13 +238,13 @@ void settings::set(QString key, QString value)
 		return;
 	bool hadValue = values.contains(origkey);
 	QString oldValue = values.value(origkey);
-	if (insert)
+	if (!known)
 		db_keys << key;
 	setAction(origkey, value);
 	/* the caller's transaction may still roll back (BTD-130) */
-	DbTransaction::onRollback([this, key, origkey, insert, hadValue,
+	DbTransaction::onRollback([this, key, origkey, known, hadValue,
 				oldValue]() {
-		if (insert)
+		if (!known)
 			db_keys.removeAll(key);
 		if (hadValue)
 			setAction(origkey, oldValue);
@@ -260,6 +279,9 @@ void settings::update(const ServiceContext &ctx,
 {
 	Transaction;
 	TransThrow();
+	/* old_value is what the database holds under the write lock, not
+	 * what this process read at the open (BTD-346) */
+	clear();
 	for (auto i = changes.cbegin(); i != changes.cend(); ++i) {
 		QString old = get(i.key());
 		set(i.key(), i.value());

@@ -839,7 +839,7 @@ DeleteResult db_base::deleteItems(const ServiceContext &ctx,
 			params = AuditParams();
 			params.set("name", current.name);
 			pki_x509 *ca = dynamic_cast<pki_x509 *>(pki);
-			if (ca && ca->isCA()) {
+			if (ca && ca->countsAsCA()) {
 				params.set("issuer_id", IssuerState::issuerId(ca));
 				/* the assignments of the issuer and the CA
 				 * certificate that carries them on; empty
@@ -852,15 +852,10 @@ DeleteResult db_base::deleteItems(const ServiceContext &ctx,
 					params.set("profile", profiles.join(","));
 				if (!policies.isEmpty())
 					params.set("policies", policies.join(","));
-				for (const QVariant &id : IssuerState::ids(ca)) {
-					if ((profiles.isEmpty() &&
-					     policies.isEmpty()) ||
-					    id.toULongLong() ==
-					    ca->getSqlItemId().toULongLong())
-						continue;
-					params.set("ca_id", id.toLongLong());
-					break;
-				}
+				QVariant heir = IssuerState::heir(ca);
+				if (heir.isValid() && !(profiles.isEmpty() &&
+							policies.isEmpty()))
+					params.set("ca_id", heir.toLongLong());
 			}
 
 			QList<pki_base *> deps = dependentsOf(pki, &revocations);

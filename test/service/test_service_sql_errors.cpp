@@ -28,6 +28,7 @@
 #include "lib/exception.h"
 #include "lib/issuance.h"
 #include "lib/pki_evp.h"
+#include "lib/pki_scard.h"
 #include "lib/pki_x509.h"
 #include "lib/pki_x509req.h"
 #include "lib/profile_store.h"
@@ -119,6 +120,7 @@ class test_service_sql_errors : public ServiceTestCase
 	void issueFromRequestStops();
 	void privateKeyUpdate();
 	void taKeyNotStored();
+	void taKeyBesideAWriter();
 	void noStatementInText();
 	void lastErrorWithoutStatement();
 	void auditErrorWithoutEntry();
@@ -129,6 +131,11 @@ class test_service_sql_errors : public ServiceTestCase
 	void profileStoreTyped();
 	void crlPolicyTyped();
 	void itemStoreTyped();
+	void tokenMechanismStops();
+	void stampStops_data();
+	void stampStops();
+	void caInsertRollsBack_data();
+	void caInsertRollsBack();
 };
 
 void test_service_sql_errors::cleanup()
@@ -390,6 +397,28 @@ void test_service_sql_errors::taKeyNotStored()
 	QCOMPARE(rows("takeys"), 0);
 }
 
+/* A new tls-auth key waits for the write lock of another process, a stored
+ * one is read beside it. Before, the INSERT came in a read transaction and
+ * failed at once, without the busy timeout (BTD-346). */
+void test_service_sql_errors::taKeyBesideAWriter()
+{
+	pki_x509 *ca = issue("BTD-346 VPN CA", nullptr);
+	QVERIFY(ca);
+	QString made, read;
+	{
+		OtherWriter writer;
+		QVERIFY(writer.start(dbFile, 1));
+		QCOMPARE(codeOf([&]() { made = ca->getTaKey(); }).second,
+			QString());
+	}
+	OtherWriter writer;
+	QVERIFY(writer.start(dbFile, 30));
+	QCOMPARE(codeOf([&]() { read = ca->getTaKey(); }).second, QString());
+	QVERIFY(writer.running());
+	QVERIFY(!made.isEmpty());
+	QCOMPARE(read, made);
+}
+
 /* The text of a typed SQL error never carries the statement or its bound
  * values: the driver text of XSqlQuery holds both, and a value may be a
  * tls-auth key or an encrypted private key (review of xca#68, blocker 2).
@@ -536,6 +565,103 @@ void test_service_sql_errors::commitErrorReachesCaller()
 		CCHAR(r.second));
 	QCOMPARE(rows("items"), items);
 	QCOMPARE(Store.getAll<pki_key>().size(), 0);
+}
+
+/* a token key without a token: the insert reads the public key */
+class TestCard : public pki_scard
+{
+  public:
+	TestCard() : pki_scard("BTD-350 card")
+	{
+		EVP_PKEY_free(key);
+		key = EVP_PKEY_Q_keygen(nullptr, nullptr, "EC", "P-256");
+	}
+};
+
+/* BTD-350: a mechanism row that fails is an error, also when a later one
+ * succeeds; only the error of the last one was returned */
+void test_service_sql_errors::tokenMechanismStops()
+{
+	int items = rows("items");
+	QCOMPARE(sql("CREATE TEMP TRIGGER btd50_fault BEFORE INSERT ON "
+		"token_mechanism WHEN NEW.mechanism=1 BEGIN SELECT "
+		"RAISE(ABORT, '" INJECTED "'); END"), QString());
+	pki_scard *card = new TestCard;
+	card->setMech_list(QList<CK_MECHANISM_TYPE>{ 1, 2 });
+	auto r = codeOf([&]() {
+		Database.model<db_key>()->insertPKI(card);
+	});
+	clearFault();
+	QCOMPARE(r.first, QString("database_error"));
+	QCOMPARE(rows("items"), items);
+	QCOMPARE(rows("token_mechanism"), 0);
+	delete card;
+}
+
+void test_service_sql_errors::stampStops_data()
+{
+	QTest::addColumn<QString>("kind");
+	QTest::newRow("abort") << "ABORT";
+	QTest::newRow("rolled back by SQLite") << "ROLLBACK";
+}
+
+/* BTD-350: the stamp written at the end of a transaction is part of it.
+ * Its error was not looked at: the change was committed without a stamp,
+ * so other processes did not see it. */
+void test_service_sql_errors::stampStops()
+{
+	QFETCH(QString, kind);
+	int items = rows("items");
+	QCOMPARE(sql(QString("CREATE TEMP TRIGGER btd50_fault BEFORE UPDATE "
+		"OF stamp ON items BEGIN SELECT RAISE(%1, '" INJECTED "'); END")
+		.arg(kind)), QString());
+	auto r = codeOf([&]() { key("no stamp"); });
+	clearFault();
+	QCOMPARE(r.first, QString("database_error"));
+	QVERIFY2(r.second.contains(INJECTED), CCHAR(r.second));
+	QCOMPARE(rows("items"), items);
+	QCOMPARE(Store.getAll<pki_key>().size(), 0);
+	/* the connection is usable again */
+	QVERIFY(key("next"));
+	QCOMPARE(rows("items"), items + 1);
+}
+
+void test_service_sql_errors::caInsertRollsBack_data()
+{
+	QTest::addColumn<QString>("table");
+	QTest::addColumn<QString>("kind");
+	for (const char *t : { "certs", "cert_index", "authority" }) {
+		for (const char *k : { "ABORT", "ROLLBACK" })
+			QTest::addRow("%s %s", t, k) << t << k;
+	}
+}
+
+/* BTD-350: the error of the certificate row of a CA was overwritten by
+ * the success of its authority row. RAISE(ROLLBACK) is what SQLite does
+ * on a full disk: the transaction is gone, a later statement would be
+ * committed on its own (GSQLFAULT-1). */
+void test_service_sql_errors::caInsertRollsBack()
+{
+	QFETCH(QString, table);
+	QFETCH(QString, kind);
+	int entries = AuditLog::entries().size();
+	QCOMPARE(sql(QString("CREATE TEMP TRIGGER btd50_fault BEFORE INSERT "
+		"ON %1 BEGIN SELECT RAISE(%2, '" INJECTED "'); END")
+		.arg(table, kind)), QString());
+	auto r = codeOf([&]() { issue("lost CA", nullptr); });
+	clearFault();
+	QCOMPARE(r.first, QString("database_error"));
+	QVERIFY2(r.second.contains(INJECTED), CCHAR(r.second));
+	for (const char *t : { "certs", "x509super", "authority",
+			"cert_index", "revocations" })
+		QVERIFY2(rows(t) == 0, t);
+	for (const AuditEntry &e : AuditLog::entries().mid(entries))
+		QVERIFY2(e.action != "certificate.issue" ||
+			e.result != "success", CCHAR(e.action));
+	QVERIFY(AuditLog::verify().ok());
+	QVERIFY(issue("next CA", nullptr));
+	reopenDatabase();
+	QCOMPARE(Store.getAll<pki_x509>().size(), 1);
 }
 
 XCA_SERVICE_TEST_MAIN(test_service_sql_errors)

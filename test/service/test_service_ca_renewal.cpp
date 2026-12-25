@@ -29,6 +29,7 @@
 #include "lib/exception.h"
 #include "lib/importexport.h"
 #include "lib/issuance.h"
+#include "lib/issuer_state.h"
 #include "lib/pki_evp.h"
 #include "lib/pki_x509.h"
 #include "lib/profile_store.h"
@@ -97,6 +98,7 @@ class test_service_ca_renewal : public ServiceTestCase
 	void rekeyRootWithoutUsableSki_data();
 	void rekeyRootWithoutUsableSki();
 	void movedAssignmentsAreAudited();
+	void damagedGenerationDoesNotBypass();
 };
 
 static const char labOnly[] = "{\"schema\":\"urn:bxc-pki:schema:policy:v1\","
@@ -764,6 +766,52 @@ void test_service_ca_renewal::movedAssignmentsAreAudited()
 	QCOMPARE(e.params.value("policies").toString(), QString("labonly"));
 	QCOMPARE(e.params.value("ca_id").toLongLong(),
 		nu->getSqlItemId().toLongLong());
+}
+
+/* A second CA certificate with the same name and key and an extension that
+ * does not decode: it signs nothing, no renewal picks it, and the rules of
+ * the issuer keep holding (review D1, BTD-345) */
+void test_service_ca_renewal::damagedGenerationDoesNotBypass()
+{
+	pki_x509 *ca = issue(caSpec("Guarded Root"));
+	QVERIFY(ca);
+	policy(ca, labOnly);
+	pki_x509 *leaf = issue(leafSpec("guarded leaf", ca, "a.lab.example"));
+	QVERIFY(leaf);
+	/* newer than ca, no key usage, a subjectAltName of NULL */
+	pki_x509 *damaged = reissued(ca, ca, [](X509 *x) {
+		X509_EXTENSION_free(X509_delete_ext(x,
+			X509_get_ext_by_NID(x, NID_key_usage, -1)));
+		ASN1_OCTET_STRING *value = ASN1_OCTET_STRING_new();
+		ASN1_OCTET_STRING_set(value,
+				(const unsigned char *)"\x05\x00", 2);
+		X509_EXTENSION *san = X509_EXTENSION_create_by_NID(nullptr,
+				NID_subject_alt_name, 0, value);
+		X509_add_ext(x, san, -1);
+		X509_EXTENSION_free(san);
+		ASN1_OCTET_STRING_free(value);
+		X509_gmtime_adj(X509_getm_notBefore(x), -3600);
+	});
+	QVERIFY(damaged);
+	QVERIFY(!damaged->isCA());
+
+	QVERIFY(IssuerState::ids(damaged).contains(ca->getSqlItemId()));
+	QCOMPARE(issueCode(leafSpec("bypass", damaged, "evil.example")),
+		QString("issuer_damaged"));
+	QCOMPARE(issueCode(leafSpec("refused", ca, "evil.example")),
+		QString("policy_name_not_allowed"));
+	QCOMPARE(RenewalSpec::issuerOf(leaf), ca);
+	pki_x509 *renewed = nullptr;
+	QCOMPARE(renewCode(leaf, &renewed), QString("<renewed>"));
+	QCOMPARE(renewed->getSigner(), ca);
+
+	/* a healthy generation takes over before the damaged one */
+	pki_x509 *next = reissued(ca, ca);
+	QVERIFY(next);
+	QCOMPARE(IssuerState::heir(ca), next->getSqlItemId());
+	certs()->deleteItems(ctx, { ca, next });
+	QCOMPARE(ProfileStore::assigned(damaged, "policy"),
+		QStringList({ "labonly" }));
 }
 
 XCA_SERVICE_TEST_MAIN(test_service_ca_renewal)
