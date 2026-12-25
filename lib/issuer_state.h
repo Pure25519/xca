@@ -113,6 +113,9 @@ class IssuerState
 	static QStringList heal(const ServiceContext &ctx);
 	/* For readers, writes nothing: a heal would change something */
 	static bool incomplete();
+	/* For readers, too: the certificate items whose revocation stands
+	 * under another generation of their issuer only. Empty once healed */
+	static QList<qint64> revokedElsewhere();
 	/* The text of the warning revocations_restored */
 	static QString restoredText(const QStringList &restored);
 

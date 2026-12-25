@@ -1037,7 +1037,9 @@ void registerCommands(Registry &r)
 		opt("next-update-before", OptionSpec::string, "<RFC 3339>",
 			QObject::tr("CRLs whose nextUpdate is before the time")),
 		opt("ca", OptionSpec::string, "<reference>",
-			QObject::tr("certificates and CRLs issued by this CA")),
+			QObject::tr("certificates and CRLs issued by this CA, by "
+				"any of its certificates with the same subject "
+				"name and key (a renewed CA)")),
 		opt("profile", OptionSpec::string, "<name>",
 			QObject::tr("certificates issued under this profile")),
 		opt("status", OptionSpec::string, "<status,...>",

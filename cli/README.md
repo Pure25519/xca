@@ -174,6 +174,32 @@ lists "CA name: serial". Publish new CRLs afterwards. In a database without an a
 released certificateHold may come back. Commands that only read write nothing and warn
 `revocations_incomplete`.
 
+### Filters of list and saved queries (BTD-162)
+
+`list --type <type>` takes filters; an object has to match all of them:
+
+| Options | Types |
+|---|---|
+| `--expires-before`, `--expires-after` (RFC 3339 with a zone), `--status` (`valid`, `expired`, `revoked`, `not_yet_valid`), `--profile`, `--san` | certificate |
+| `--ca` | certificate, crl |
+| `--subject` (RFC 4514 DN), `--subject-contains` | certificate, request |
+| `--key-type`, `--key-bits-min` | certificate, request, key |
+| `--used <true\|false>` | key |
+| `--next-update-before` | crl |
+
+- `--status` and `--key-type` take a comma-separated list, any of which matches. A revoked
+  certificate has only the status `revoked`.
+- `--ca` means the issuer, not one of its certificates: with the id or name of any generation of
+  a renewed CA (same subject name and key, see Revocations of an issuer) it lists what every
+  generation issued. A CA with the same name and another key is another issuer.
+- `--status` counts a revocation that stands under any generation of the issuer, also while the
+  command warns `revocations_incomplete`.
+- A wrong value, or a filter that does not apply to the type, is `invalid_filter` (exit code 2);
+  a filter without `--type` is `missing_option`.
+- `query-save <name> --type <type> <filters>` stores the filters under a name, `query-list`,
+  `query-show <name>` and `query-delete <name>` manage them, `list --query <name>` runs one.
+  Codes: `invalid_query_name`, `query_exists`, `unknown_query`.
+
 ### CRL lifecycle (rule 7, PLAN.md 14.6)
 
 - `init` issues the empty CRL of the new CA at once (a CA not valid now, e.g. `--not-before` in

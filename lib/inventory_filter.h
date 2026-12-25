@@ -6,8 +6,10 @@
  * filter (AND of plain fields, no query language).
  *
  *   certificates  expires_before, expires_after (RFC 3339; not_after is
- *                 before / at or after the time), ca (item id of the
- *                 issuing CA certificate), profile (issued under it),
+ *                 before / at or after the time), ca (item id of a CA
+ *                 certificate; means the issuer, subject name and key,
+ *                 so every generation of a renewed CA, see
+ *                 IssuerState::ids()), profile (issued under it),
  *                 status (array of valid, expired, revoked, not_yet_valid;
  *                 revoked wins, the others compare with now), key_type
  *                 (array of key type names), key_bits_min, subject (exact,

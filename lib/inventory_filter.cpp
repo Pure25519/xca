@@ -17,9 +17,11 @@
 #include "cert_index.h"
 #include "dn_text.h"
 #include "exception.h"
+#include "issuer_state.h"
 #include "pki_crl.h"
 #include "pki_key.h"
 #include "pki_lookup.h"
+#include "pki_x509.h"
 #include "pki_x509req.h"
 #include "sql.h"
 
@@ -127,6 +129,26 @@ QString placeholders(int n)
 	return p.join(", ");
 }
 
+QString idList(const QList<qint64> &ids)
+{
+	QStringList l;
+	for (qint64 id : ids)
+		l << QString::number(id);
+	return l.join(", ");
+}
+
+/* The item ids of every generation of the CA id (BTD-342); an id that is
+ * no CA certificate stays alone */
+QString generationsOf(const QJsonValue &ca)
+{
+	qint64 id = ca.toInteger();
+	QList<qint64> ids;
+	for (const QVariant &v : IssuerState::ids(
+				Store.lookupPki<pki_x509>(QVariant(id))))
+		ids << v.toLongLong();
+	return idList(ids.isEmpty() ? QList<qint64>{ id } : ids);
+}
+
 /* SQL conditions on items.id with their values */
 class Sql
 {
@@ -164,7 +186,7 @@ void certificateSql(const QJsonObject &f, qint64 now, Sql &s)
 		cond("x.not_after >= ?", { rfc3339("expires_after",
 						f["expires_after"]) });
 	if (f.contains("ca"))
-		cond("c.issuer = ?", { f["ca"].toVariant().toLongLong() });
+		cond(QString("c.issuer IN (%1)").arg(generationsOf(f["ca"])));
 	if (f.contains("profile"))
 		cond("c.item IN (SELECT item FROM issued_profiles WHERE "
 			"profile = ?)", { f["profile"].toString() });
@@ -189,8 +211,13 @@ void certificateSql(const QJsonObject &f, qint64 now, Sql &s)
 			"AND value = ?)", { CertIndex::hash(san), san });
 	}
 	if (f.contains("status")) {
-		const QString revoked = "EXISTS (SELECT 1 FROM revocations r "
-			"WHERE r.caId = c.issuer AND r.serial = c.serial)";
+		/* a reader does not complete the generations of an issuer */
+		QList<qint64> elsewhere = IssuerState::revokedElsewhere();
+		const QString revoked = QString("(EXISTS (SELECT 1 FROM "
+			"revocations r WHERE r.caId = c.issuer AND "
+			"r.serial = c.serial)%1)").arg(elsewhere.isEmpty() ?
+			QString() : QString(" OR c.item IN (%1)")
+				.arg(idList(elsewhere)));
 		QStringList any;
 		QList<QVariant> av;
 		for (const QJsonValue &st : f["status"].toArray()) {
@@ -416,8 +443,8 @@ QList<qint64> InventoryFilter::page(qint64 after, int limit,
 	else if (collection == "keys")
 		keySql(fields, s);
 	else if (collection == "crls" && fields.contains("ca"))
-		s.add("items.id IN (SELECT item FROM crls WHERE issuer = ?)",
-			{ fields["ca"].toVariant().toLongLong() });
+		s.add(QString("items.id IN (SELECT item FROM crls WHERE "
+			"issuer IN (%1))").arg(generationsOf(fields["ca"])));
 	if (!scope.isEmpty())
 		s.add(scope);
 	bool inMemory = collection == "requests" ||
