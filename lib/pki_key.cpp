@@ -97,7 +97,9 @@ QByteArray pki_key::i2d() const
 
 bool pki_key::pem(BioByteArray &b, const ExportOptions &opts)
 {
-	return pem(b, pki_export::by_id(Settings["KeyFormat"]), opts);
+	/* 19: PEM public */
+	return pem(b, opts.clipboardFormat ? opts.clipboardFormat :
+				pki_export::by_id(19), opts);
 }
 
 bool pki_key::pem(BioByteArray &b, const pki_export *xport,

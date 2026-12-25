@@ -34,6 +34,7 @@
 
 #include <QByteArray>
 #include <QJsonObject>
+#include <QSet>
 #include <QJsonValue>
 #include <QList>
 #include <QString>
@@ -67,6 +68,8 @@ class JsonReport
 	static QJsonObject crl(const pki_crl *crl);
 	static QJsonObject key(const pki_key *key);
 	static QJsonObject temp(const pki_temp *temp);
+	/* the member "extensions" of the object documents */
+	static QJsonArray extensionList(const STACK_OF(X509_EXTENSION) *sk);
 	/* One of the above by the type of pki; an empty object for a
 	 * type without schema */
 	static QJsonObject object(const pki_base *pki);
@@ -75,9 +78,15 @@ class JsonReport
 	 * hierarchy). index() and hierarchy() read the certificates of
 	 * the open database like db_x509::writeIndex() does. */
 	static QJsonObject itemList(const QList<pki_base *> &items);
+	/* saved queries (BTD-162): the list (kind queries) and one query
+	 * (schema saved-query) of SavedQueries::Query::toJson() */
+	static QJsonObject queryList(const QJsonArray &queries);
+	static QJsonObject savedQuery(const QJsonObject &query);
 	static QJsonObject issuerList(const QList<pki_x509 *> &issuers);
-	static QJsonObject index();
-	static QJsonObject hierarchy();
+	/* only: the item ids of the certificates to list (xca-server's CA
+	 * scope, BTD-156); every certificate without it */
+	static QJsonObject index(const QSet<qint64> *only = nullptr);
+	static QJsonObject hierarchy(const QSet<qint64> *only = nullptr);
 
 	/* Error object (error schema without the REST members status and
 	 * instance). The code of a serviceError; missing_password or

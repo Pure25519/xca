@@ -12,6 +12,7 @@ set(CLI_SOURCES
 	${CLI_DIR}/commands.cpp
 	${CLI_DIR}/lifecycle.cpp
 	${CLI_DIR}/export.cpp
+	${CLI_DIR}/mtc.cpp
 	${CLI_DIR}/output.cpp
 	${CLI_DIR}/bootstrap.h
 	${CLI_DIR}/bootstrap.cpp
@@ -73,8 +74,12 @@ if(BUILD_TESTING)
   CliTest(cli_json_forms)
   CliTest(cli_keytypes)
   CliTest(cli_plan)
+  # revocations of an issuer over all CA generations (BTD-342)
+  CliTest(cli_issuer)
   # rules 1 and 5 through the checks of BTD-55
   CliTest(cli_sign_checks)
+  # values of foreign certificates through a template (BTD-369)
+  CliTest(cli_foreign_values)
   # rule 3, key usage by key type for templates (BTD-195)
   CliTest(cli_sign_checks_pending)
   # part 2 (BTD-42): revoke, crl, export, --out, trust lists, files
@@ -102,6 +107,9 @@ if(BUILD_TESTING)
   CliTest(cli_dn_bounds)
   # renewal and re-key (BTD-56)
   CliTest(cli_renew)
+  # list with the inventory filters (BTD-162)
+  CliTest(cli_list_filters)
+  CliTest(cli_saved_queries)
   # bootstrap (BTD-166): CAs, profiles and policies from one file
   CliTest(cli_bootstrap)
   CliTest(cli_bootstrap_errors)
@@ -112,4 +120,6 @@ if(BUILD_TESTING)
   # parallel writers and lost failure entries (BTD-274)
   CliTest(cli_parallel_writes)
   CliTest(cli_audit_lost)
+  # the offline verifier of Merkle Tree Certificates (BTD-337)
+  CliTest(cli_mtc_verify)
 endif()

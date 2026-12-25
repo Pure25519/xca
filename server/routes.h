@@ -12,9 +12,14 @@
  *   3. the route: an unknown path is 404, another method on a known path
  *      405 (Allow); /v1/health needs no role
  *   4. auth.login, once per connection and identity (not for /v1/health)
- *   5. the role and CA check of the operation: 403 forbidden + auth.denied
+ *   5. the body is read, then authentication once more: a reload meanwhile
+ *      may have revoked the certificate or changed the roles (BTD-313)
+ *      the role and CA check of the operation: 403 forbidden + auth.denied
  *   6. the handler: GET /v1/status and POST /v1/reload; every other
  *      operation of roles.json is a stub that answers 501 not_implemented
+ * The certificate of a connection is verified for each request, with the
+ * CRLs in use (tls.h): one that has been revoked, or whose CRL has expired,
+ * is 401 with the reason in auth.denied, and the connection is closed.
  * Every error is application/problem+json with the members type, title,
  * status, detail and code; a full job queue or a job timeout is 503 with
  * Retry-After.
@@ -23,27 +28,45 @@
 #ifndef __XCA_SERVER_ROUTES_H
 #define __XCA_SERVER_ROUTES_H
 
+#include <memory>
 #include <string>
 
 #include <httplib.h>
 
+#include "worker.h"
+
 namespace xcaserver {
 
 class AuthAudit;
+class ClientCas;
 class Config;
 class DbWorker;
 class Metrics;
 class OperationTable;
+class PeerCertificate;
 class RoleHolder;
 
 /* "cert:<lowercase hex SHA-256 of the peer certificate DER>", empty
  * without a peer certificate */
 std::string certActor(const httplib::Request &req);
+/* The reload of POST /v1/reload and of SIGHUP: re-reads the roles and the
+ * CRLs of the client CAs from the configuration file on the DB worker and
+ * writes config.reload with the result. The client CAs themselves need a
+ * restart, also if only the content of their file has changed. An error
+ * changes nothing; its body has the members invalid_config, field and
+ * detail. caller (may be null): the certificate of the client that asks;
+ * CRLs that are unusable for it are refused, while a CRL that revokes it
+ * applies. */
+JobResult reloadConfiguration(DbWorker &worker, const Config &config,
+		std::shared_ptr<const ClientCas> cas, RoleHolder &roles,
+		const QString &actor,
+		std::shared_ptr<const PeerCertificate> caller, qint64 timeout);
 /* Applies the limits of config and installs the routes of operations;
  * all objects must outlive the server */
 void installRoutes(httplib::Server &srv, DbWorker &worker,
 		const Config &config, const OperationTable &operations,
-		RoleHolder &roles, AuthAudit &audit, Metrics &metrics);
+		std::shared_ptr<const ClientCas> cas, RoleHolder &roles,
+		AuthAudit &audit, Metrics &metrics);
 
 }
 

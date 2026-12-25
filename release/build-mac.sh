@@ -3,10 +3,12 @@ set -x
 
 do_openssl()
 {
-  test -x $INSTALL_DIR/lib/libcrypto.dylib && return
+  # an installed OpenSSL of another version is built again (BTD-331)
+  test -x $INSTALL_DIR/lib/libcrypto.dylib && grep -qF "OPENSSL_VERSION_STR \"${OSSL#openssl-}\"" "$INSTALL_DIR/include/openssl/opensslv.h" && return
 
   test -f "$OSSL".tar.gz || curl -L -O https://github.com/openssl/openssl/releases/download/$OSSL/${OSSL}.tar.gz
-  test -d "$OSSL" || tar zxf "$OSSL".tar.gz
+  echo "$OSSL_SHA256  ${OSSL}.tar.gz" | shasum -a 256 -c - || exit 1
+  test -d "$OSSL" || tar zxf "$OSSL".tar.gz
   mkdir -p ${INSTALL_DIR}/lib
   for arch in x86_64 arm64; do
     mkdir -p "${OSSL}-${arch}"
@@ -114,7 +116,8 @@ do_qsql()
 }
 
 OSSL_MAJOR="4"
-OSSL="openssl-4.1.0"
+OSSL="openssl-4.1.1"
+OSSL_SHA256="cb6a1080edd2f71fd0cf785d57df479fe67998aa166151f407cb50e50db8fc62"
 XCA_DIR="$(cd `dirname $0`/.. && pwd)"
 TOP_DIR="`dirname $XCA_DIR`"
 QT_DIR="$TOP_DIR/6.8.3/macos"

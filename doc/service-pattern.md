@@ -310,6 +310,17 @@ Templates, rename and delete (BTD-35):
   `object_id` (CKA_ID or fingerprint, never a numeric item id, so `verify()` does not replay it
   as a removed CA); nothing deleted is the failure `nothing_deleted`, a token error
   `token_error` (BTD-248).
+- Which objects on a token are a key (BTD-334): a public key object counts when its public key
+  is the key's; a private key object when it shows that public key (RSA) or signs a random probe
+  that the public key verifies. Curve, domain parameters and CKA_ID alone prove nothing. Delete
+  and rename act on these objects only and fail with `token_key_ambiguous` when a private key
+  object under the CKA_ID cannot be shown to be the key's or another key's.
+  `pki_scard::store_token()` and `generate()` write no key slot that is in use
+  (`token_slot_occupied`). What `store_token()` created is removed again when the key does not
+  sign afterwards; where the token cannot do that (ykcs11 keeps the key), the error says so.
+  `db_key::replaceWithToken()` deletes the software key only for a card key with the
+  same public key (`token_key_mismatch`) that `store_token()` has seen sign
+  (`token_key_unproven`); both refusals are an `object.delete` failure.
 - `lib/` signatures of the group take `pki_base *`; `db_base::remFromCont(pki_base *)` replaces
   the `QModelIndex` variant and `db_base::removeItem()` the old `deletePKI(QModelIndex)` (no
   audit, used by the import that completes a public key). Only the Qt model override

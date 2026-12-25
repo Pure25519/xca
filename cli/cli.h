@@ -161,6 +161,9 @@ class CommandContext
 	QString auditAction{}, auditObject{};
 	bool plan{};                // --plan: evaluate, write nothing
 	bool text{};                // --text instead of JSON
+	/* Exit code of a command that does not write and did not fail:
+	 * mtc-verify reports an invalid certificate with 1 */
+	int status{ exitOk };
 	QString database{};
 	ResultCollector *result{};
 	/* What the handler is writing now, for error messages naming
@@ -254,7 +257,9 @@ class ResultCollector
 	/* --plan: an object that would be written; no document, because
 	 * nothing is signed (id and document null) */
 	void planned(const QString &type, const QString &name);
-	void plannedCertificate(const IssuanceSpec &spec);
+	/* extensions: those the certificate would get (BTD-369) */
+	void plannedCertificate(const IssuanceSpec &spec,
+				const extList *extensions = nullptr);
 	/* "type:name" of every object, for the cli.plan audit entry */
 	QStringList plannedObjects() const;
 	QJsonObject document() const;
@@ -432,6 +437,7 @@ pki_x509 *selectedCertificate(const Options &o, pki_x509 **ca);
 void selectorParams(const Options &o, const pki_x509 *ca, AuditParams &p);
 void registerExportCommands(Registry &r);     // export
 void registerBootstrapCommand(Registry &r);   // bootstrap (BTD-166)
+void registerMtcCommands(Registry &r);        // mtc-verify (BTD-337)
 
 /* --- CA creation (init, bootstrap) -------------------------------------- */
 
@@ -479,6 +485,8 @@ CaCreated createCa(CommandContext &ctx, const CaExtras &x = CaExtras());
  * back and the failure audit entries of the service calls are written
  * again (AuditFailureCapture). Bootstrap (BTD-166) passes many steps:
  * one transaction, all or nothing; --plan evaluates them all. */
+/* The warning revocations_incomplete of a command that only reads */
+QString incompleteText();
 void runInTransaction(CommandContext &ctx,
 		const QList<std::function<void(CommandContext &)> > &steps);
 

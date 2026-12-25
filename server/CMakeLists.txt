@@ -5,6 +5,26 @@
 
 set(SERVER_DIR ${PROJECT_SOURCE_DIR}/server)
 
+# XCA_BUILD_SERVER (BTD-305): build, test and install xca-server. ON by
+# default where the server is set up (POSIX hosts), OFF on Windows, where
+# the server is not set up yet. A GUI-only or a distribution build sets it
+# OFF: then no target, no server test and no install rule exist, and the
+# GUI build is the same. The bxc-pki build image sets it ON explicitly.
+if(WIN32)
+  set(server_default OFF)
+else()
+  set(server_default ON)
+endif()
+option(XCA_BUILD_SERVER "Build, test and install xca-server" ${server_default})
+if(XCA_BUILD_SERVER AND WIN32)
+  message(FATAL_ERROR "XCA_BUILD_SERVER=ON: xca-server is not set up "
+	"for Windows yet")
+endif()
+if(NOT XCA_BUILD_SERVER)
+  message(STATUS "xca-server is not built (XCA_BUILD_SERVER=OFF)")
+  return()
+endif()
+
 # The tests name the binary by its path, so they run (and fail) also before
 # the target exists
 set(XCA_SERVER_BIN ${PROJECT_BINARY_DIR}/xca-server)
@@ -58,8 +78,10 @@ const char rolesJson[] = R\"xcaroles(@server_roles_json@)xcaroles\";
 	${SERVER_DIR}/tls.cpp ${SERVER_DIR}/tls.h
 	${PROJECT_BINARY_DIR}/xca_server_roles.cpp
 	${SERVER_DIR}/config.cpp ${SERVER_DIR}/config.h
+	${SERVER_DIR}/connections.cpp ${SERVER_DIR}/connections.h
 	${SERVER_DIR}/worker.cpp ${SERVER_DIR}/worker.h
 	${SERVER_DIR}/session.cpp ${SERVER_DIR}/session.h
+	${SERVER_DIR}/read.cpp ${SERVER_DIR}/read.h
 	${SERVER_DIR}/routes.cpp ${SERVER_DIR}/routes.h
 	${PROJECT_BINARY_DIR}/local.h)
   # SYSTEM: the OpenSSL 4.1 deprecations inside the header (condition 6)
@@ -67,6 +89,16 @@ const char rolesJson[] = R\"xcaroles(@server_roles_json@)xcaroles\";
   target_include_directories(xca-server SYSTEM PRIVATE ${SERVER_DIR}/third_party)
   # server code only, no httplib::Client is used (condition 4)
   target_compile_definitions(xca-server PRIVATE CPPHTTPLIB_OPENSSL_SUPPORT)
+  # One header line may be as long as limits.header_max_bytes allows (its
+  # maximum, server/config.cpp), so that a line over the configured limit
+  # gets 431 from the pre-routing handler, not 400 from the parser
+  # (BTD-319). cpp-httplib keeps up to 100 lines of a request before that
+  # check: 16 KiB bounds that at 1.6 MiB per connection. For the whole
+  # target, as every translation unit must see the same httplib.h.
+  # The library uses the same limit for a trailer line, a header line of a
+  # multipart body and the bytes around a chunk.
+  target_compile_definitions(xca-server PRIVATE
+	CPPHTTPLIB_HEADER_MAX_LENGTH=16384)
   # GCC 14 with -fsanitize=address (dev.py asan) reports a false
   # -Wmaybe-uninitialized inside libstdc++'s std::regex, which the route
   # patterns of cpp-httplib instantiate in routes.cpp; SYSTEM does not

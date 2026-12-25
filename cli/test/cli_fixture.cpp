@@ -7,6 +7,11 @@
  *     a template (db_temp::newTemplate) with CA:FALSE, the given extended
  *     key usages (short names or dotted OIDs) and key usages, period 1 year
  *
+ * cli_fixture <database> <password source> transform <name> <PEM file>
+ *     a template made from a foreign certificate as "Transform >
+ *     Template" makes it (TemplateSpec::fromObject, newTemplate,
+ *     BTD-369)
+ *
  * cli_fixture <database> <password source> ownpass <key> [<key password source>]
  *     gives the key a password of its own (pki_key::ptPrivate): the one of
  *     the key password source, by default the database password
@@ -52,7 +57,7 @@
 static int usage(QTextStream &err)
 {
 	err << "usage: cli_fixture <db> <password source> template <name> "
-		"<eku,...> [<ku,...>] | ownpass <key> [<key password source>] "
+		"<eku,...> [<ku,...>] | transform <name> <PEM file> | ownpass <key> [<key password source>] "
 		"| revocations <ca> <count> | guicrl <ca> "
 		"| retire <profile|policy> <id>\n";
 	return 1;
@@ -68,11 +73,12 @@ int main(int argc, char *argv[])
 	QString cmd = args.value(2);
 
 	if ((cmd == "template" && args.size() < 5) ||
+	    (cmd == "transform" && args.size() != 5) ||
 	    (cmd == "ownpass" && (args.size() < 4 || args.size() > 5)) ||
 	    (cmd == "revocations" && args.size() != 5) ||
 	    (cmd == "guicrl" && args.size() != 4) ||
 	    (cmd == "retire" && args.size() != 5) ||
-	    !QStringList({ "template", "ownpass", "revocations", "guicrl",
+	    !QStringList({ "template", "transform", "ownpass", "revocations", "guicrl",
 			"retire" })
 			.contains(cmd))
 		return usage(err);
@@ -89,7 +95,13 @@ int main(int argc, char *argv[])
 		ServiceContext ctx = ServiceContext::localUser(
 					ServiceContext::cli);
 
-		if (cmd == "ownpass") {
+		if (cmd == "transform") {
+			pki_x509 cert;
+			cert.fload(args[4]);
+			TemplateSpec t = TemplateSpec::fromObject(&cert);
+			t.name = args[3];
+			Database.model<db_temp>()->newTemplate(ctx, t);
+		} else if (cmd == "ownpass") {
 			pki_evp *key = nullptr;
 			for (pki_evp *k : Store.getAll<pki_evp>())
 				if (k->getIntName() == args[3])

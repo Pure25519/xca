@@ -693,6 +693,24 @@ void IssuanceChecks::certificate(const IssuanceSpec &spec,
 				tr("template '%1'").arg(spec.templateName)) :
 			tr("profile '%1'").arg(spec.profile));
 	}
+	/* cA=TRUE only when the specification says so: an extension of the
+	 * advanced section, of a template or of a request alone makes no CA
+	 * (BTD-369) */
+	if (spec.extensions.basicCA != ExtensionSpec::bc_ca) {
+		int found = 0;
+		BASIC_CONSTRAINTS *bc = (BASIC_CONSTRAINTS *)X509_get_ext_d2i(x,
+				NID_basic_constraints, &found, nullptr);
+		/* found -1: none; -2: two, refused below */
+		bool ca = bc ? bc->ca : found >= 0;
+		BASIC_CONSTRAINTS_free(bc);
+		ign_openssl_error();
+		if (ca)
+			throw serviceError("invalid_extension",
+				tr("The extensions would make a CA certificate, but "
+				"the certificate is not to be a CA; choose "
+				"'Certificate Authority' as basic constraints, not "
+				"an advanced extension"));
+	}
 	QSet<QString> seen;
 	for (int i = 0; i < X509_get_ext_count(x); i++) {
 		const ASN1_OBJECT *obj =

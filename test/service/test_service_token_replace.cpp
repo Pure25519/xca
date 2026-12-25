@@ -10,6 +10,9 @@
  *
  * No token is needed (BTD-126 is open): the token key is a pki_scard with
  * the public key of the software key, as store_token() leaves it.
+ *
+ * A token key with another public key never replaces the software key
+ * (BTD-334), whatever wrote it to the token.
  */
 
 #include <QSqlError>
@@ -50,6 +53,12 @@ class tokenCopy : public pki_scard
 		card_manufacturer = "BTD-217";
 		card_model = "test";
 		slot_label = "BTD-217 slot";
+		/* as store_token() leaves it */
+		key_proven = true;
+	}
+	void unprove()
+	{
+		key_proven = false;
 	}
 };
 
@@ -118,6 +127,8 @@ class test_service_token_replace : public ServiceTestCase
 	void cleanup();
 	void failedStoreKeepsSoftwareKey();
 	void replacementMovesLinks();
+	void anotherKeyNeverReplaces();
+	void unprovenKeyNeverReplaces();
 };
 
 void test_service_token_replace::cleanup()
@@ -190,6 +201,68 @@ void test_service_token_replace::replacementMovesLinks()
 			actions << e.action + ":" + e.result;
 	QVERIFY2(actions.contains("object.delete:success"),
 		CCHAR(actions.join(" ")));
+}
+
+/* A card key with the public key of another key: refused with a typed
+ * error before anything changes, and audited as failure (BTD-334) */
+void test_service_token_replace::anotherKeyNeverReplaces()
+{
+	keyWithLinks();
+	pki_key *other = Database.model<db_key>()->newKey(ctx,
+			keyjob("EC:prime256v1"), "BTD-334 other");
+	QVERIFY(other);
+	QString id = key->getSqlItemId().toString();
+	QString before = links(cert, req);
+	int entries = AuditLog::entries().size();
+
+	tokenCopy *card = new tokenCopy("BTD-217 key", other);
+	QString code;
+	try {
+		Database.model<db_key>()->replaceWithToken(ctx, key, card);
+	} catch (serviceError &err) {
+		code = err.code;
+	}
+	QCOMPARE(code, QString("token_key_mismatch"));
+	QVERIFY(!card->getSqlItemId().isValid());
+	delete card;
+
+	QCOMPARE(value(QString("SELECT del FROM items WHERE id=%1").arg(id))
+			.toInt(), 0);
+	QCOMPARE(value(QString("SELECT comment FROM items WHERE id=%1")
+			.arg(id)).toString(), QString("software key comment"));
+	QCOMPARE(links(cert, req), before);
+	QCOMPARE(value("SELECT COUNT(*) FROM tokens").toInt(), 0);
+	QCOMPARE(Store.lookupPki<pki_key>(key->getSqlItemId()), key);
+	QVERIFY(cert->getRefKey() == key);
+
+	QList<AuditEntry> added = AuditLog::entries().mid(entries);
+	QCOMPARE(added.size(), 1);
+	QCOMPARE(added[0].action, QString("object.delete"));
+	QCOMPARE(added[0].result, QString("failure"));
+	QCOMPARE(added[0].errorCode, QString("token_key_mismatch"));
+	QCOMPARE(added[0].objectId, id);
+}
+
+/* A card key the token has not signed with: the same public key is no
+ * proof that the private key is there (BTD-334) */
+void test_service_token_replace::unprovenKeyNeverReplaces()
+{
+	keyWithLinks();
+	QString id = key->getSqlItemId().toString();
+
+	tokenCopy *card = new tokenCopy("BTD-217 key", key);
+	card->unprove();
+	QString code;
+	try {
+		Database.model<db_key>()->replaceWithToken(ctx, key, card);
+	} catch (serviceError &err) {
+		code = err.code;
+	}
+	QCOMPARE(code, QString("token_key_unproven"));
+	delete card;
+	QCOMPARE(value(QString("SELECT del FROM items WHERE id=%1").arg(id))
+			.toInt(), 0);
+	QCOMPARE(value("SELECT COUNT(*) FROM tokens").toInt(), 0);
 }
 
 XCA_SERVICE_TEST_MAIN(test_service_token_replace)

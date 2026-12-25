@@ -22,15 +22,18 @@
 #include "lib/audit.h"
 #include "lib/database_model.h"
 #include "lib/exception.h"
+#include "lib/issuer_state.h"
 #include "lib/oid.h"
 #include "lib/pass_info.h"
 #include "lib/pki_export.h"
+#include "lib/pki_x509.h"
 #include "lib/settings.h"
 #include "lib/sql.h"
 #include "lib/XcaProgress.h"
 #include "lib/XcaWarningCore.h"
 
 #include "config.h"
+#include "tls.h"
 #include "worker.h"
 
 namespace xcaserver {
@@ -119,25 +122,31 @@ QMap<QString, qint64> bootstrapCas()
 	return cas;
 }
 
-namespace {
-
-/* The item ids of the CA certificates of the bootstrap CA ids */
 QList<qint64> caItems(const QStringList &ids)
 {
 	QMap<QString, qint64> cas = bootstrapCas();
 	QList<qint64> items;
-	for (const QString &id : ids)
-		if (cas.contains(id) && !items.contains(cas[id]))
-			items << cas[id];
+	for (const QString &id : ids) {
+		pki_x509 *ca = dynamic_cast<pki_x509 *>(
+				Store.find(quint64(cas.value(id))));
+		for (const QVariant &v : IssuerState::ids(ca))
+			if (!items.contains(v.toLongLong()))
+				items << v.toLongLong();
+	}
 	return items;
-}
-
 }
 
 void installHooks()
 {
 	xcaWarning::setGui(new ServerWarning());
 	XcaProgress::setGui(new SilentProgress());
+}
+
+/* The earliest nextUpdate of the client CRLs in use (BTD-313) */
+static QString crlNextUpdate()
+{
+	std::shared_ptr<const ClientCrls> crls = clientCrls();
+	return crls ? crls->nextUpdate : QString();
 }
 
 QJsonObject openSession(const Config &config, const QString &httpLibrary)
@@ -170,12 +179,15 @@ QJsonObject openSession(const Config &config, const QString &httpLibrary)
 			"write its audit entries").arg(config.databasePath));
 	}
 	try {
+		for (const QString &r : IssuerState::heal(serverContext()))
+			qWarning() << "Revocation restored or released:" << r;
 		AuditLog::append(serverContext(), AuditLog::actionServerStart,
 			"database", QString(), AuditParams()
 				.set("listen_address", config.listenAddress)
 				.set("listen_port", config.listenPort)
 				.set("http_library", httpLibrary)
-				.set("pid", QCoreApplication::applicationPid()));
+				.set("pid", QCoreApplication::applicationPid())
+				.set("crl_next_update", crlNextUpdate()));
 	} catch (...) {
 		Database.close();
 		throw;
@@ -266,7 +278,7 @@ QJsonObject appendEntry(const QString &actor, const QString &action,
 		throw serviceError("no_database",
 			QObject::tr("No database is open"));
 	ServiceContext ctx = actor.isEmpty() ? serverContext() :
-			ServiceContext(ServiceContext::rest, actor);
+			ServiceContext::remoteUser(ServiceContext::rest, actor);
 	try {
 		AuditEntry e = AuditLog::append(ctx, action, objectType,
 				objectId, AuditParams::fromMap(params), result,
@@ -333,10 +345,9 @@ QJsonObject caScopeJob(const QJsonValue &reference, bool issuerOf)
 		item = q.value(0).toLongLong();
 	}
 	QJsonArray ids;
-	QMap<QString, qint64> cas = bootstrapCas();
-	for (auto it = cas.begin(); it != cas.end(); ++it)
-		if (it.value() == item)
-			ids << it.key();
+	for (const QString &id : bootstrapCas().keys())
+		if (caItems({ id }).contains(item))
+			ids << id;
 	return QJsonObject{ { "item", item }, { "bootstrap_ids", ids } };
 }
 

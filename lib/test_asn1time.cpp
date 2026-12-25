@@ -20,6 +20,7 @@ class test_asn1time: public QObject
 private slots:
     void construct_op();
     void output();
+    void reassigned();
 };
 
 void test_asn1time::construct_op()
@@ -35,6 +36,18 @@ void test_asn1time::construct_op()
 	QCOMPARE(c , a);
 	a1time d(a.get_utc());
 	QCOMPARE(d , a.toUTC());
+}
+
+/* the ASN1_TIME an a1time handed out must not survive an assignment */
+void test_asn1time::reassigned()
+{
+	a1time t("20260101000000Z");
+	QVERIFY(t.get());
+	t = a1time("20270101000000Z");
+	/* with the dangling pointer this used and freed it again */
+	a1time u(t.get());
+	QCOMPARE(u, t);
+	t = a1time("20280101000000Z");
 }
 
 void test_asn1time::output()

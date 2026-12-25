@@ -18,7 +18,7 @@ void DeniedLimit::end(const QString &peer, const Window &w, bool total,
 }
 
 bool DeniedLimit::admit(const QString &peer, Clock::time_point now,
-		const QString &nowUtc, QList<Summary> *ended)
+		const QString &nowUtc, QList<Summary> *ended, bool room)
 {
 	/* the total window first: its minute may have ended */
 	if (allOpen && now - all.start >= window) {
@@ -53,7 +53,7 @@ bool DeniedLimit::admit(const QString &peer, Clock::time_point now,
 		return false;
 	}
 	it->second.count++;
-	if (all.count >= totalPerMinute) {
+	if (!room || all.count >= totalPerMinute) {
 		all.suppressed++;
 		return false;
 	}

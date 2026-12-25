@@ -212,6 +212,11 @@ static QJsonArray extensions(const STACK_OF(X509_EXTENSION) *sk)
 	return list;
 }
 
+QJsonArray JsonReport::extensionList(const STACK_OF(X509_EXTENSION) *sk)
+{
+	return extensions(sk);
+}
+
 static QJsonValue algorithm(const X509_ALGOR *alg)
 {
 	const ASN1_OBJECT *obj = nullptr;
@@ -522,6 +527,18 @@ static QJsonObject list(const char *kind, const QJsonArray &items)
 	return o;
 }
 
+QJsonObject JsonReport::queryList(const QJsonArray &queries)
+{
+	return list("queries", queries);
+}
+
+QJsonObject JsonReport::savedQuery(const QJsonObject &query)
+{
+	QJsonObject o = query;
+	o["schema"] = SCHEMA("saved-query");
+	return o;
+}
+
 QJsonObject JsonReport::itemList(const QList<pki_base *> &items)
 {
 	QJsonArray a;
@@ -570,22 +587,24 @@ static QJsonObject indexEntry(pki_x509 *cert)
 	return o;
 }
 
-static QJsonArray indexEntries(const QList<pki_x509 *> &certs)
+static QJsonArray indexEntries(const QList<pki_x509 *> &certs,
+		const QSet<qint64> *only)
 {
 	QJsonArray a;
 	for (pki_x509 *cert : certs)
-		if (cert)
+		if (cert && (!only || only->contains(
+				cert->getSqlItemId().toLongLong())))
 			a.append(indexEntry(cert));
 	return a;
 }
 
-QJsonObject JsonReport::index()
+QJsonObject JsonReport::index(const QSet<qint64> *only)
 {
 	return list("index", indexEntries(Store.sqlSELECTpki<pki_x509>(
-				"SELECT item FROM certs")));
+				"SELECT item FROM certs"), only));
 }
 
-QJsonObject JsonReport::hierarchy()
+QJsonObject JsonReport::hierarchy(const QSet<qint64> *only)
 {
 	QJsonArray a;
 	QList<pki_x509 *> issuers = Store.sqlSELECTpki<pki_x509>(
@@ -594,10 +613,14 @@ QJsonObject JsonReport::hierarchy()
 		QJsonObject node, issuer;
 		issuer["id"] = ca->getSqlItemId().toLongLong();
 		issuer["name"] = ca->getIntName();
-		node["issuer"] = issuer;
+		node["issuer"] = !only || only->contains(
+			ca->getSqlItemId().toLongLong()) ? issuer : QJsonValue();
 		node["entries"] = indexEntries(Store.sqlSELECTpki<pki_x509>(
 			"SELECT item FROM certs WHERE issuer=?",
-			QList<QVariant>() << QVariant(ca->getSqlItemId())));
+			QList<QVariant>() << QVariant(ca->getSqlItemId())), only);
+		/* a CA none of whose certificates is listed is left out */
+		if (only && node["entries"].toArray().isEmpty())
+			continue;
 		a.append(node);
 	}
 	return list("hierarchy", a);

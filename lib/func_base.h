@@ -95,6 +95,18 @@ QString appendXcaComment(QString current, QString msg);
 QString get_ossl_verify_error(int err);
 QString toHexBlock(const QByteArray &ba);
 
+/* A value written into OpenSSL configuration text (NCONF), escaped so
+ * that it stays that value: no new line, section, comment, quote or
+ * variable (BTD-369). False for a character no escape can express. */
+bool confEscape(const QString &value, QString *escaped);
+
+/* The bytes of configuration text for NCONF_load_bio(), the only thing a
+ * caller may load: CRLF is made LF, and serviceError("invalid_extension")
+ * refuses a variable ($ENV::NAME and all others), .include, .pragma,
+ * control characters and, with latin1, a character Latin-1 does not have
+ * (BTD-369). Without latin1 the local 8 bit encoding is used. */
+QByteArray confBytes(const QString &text, bool latin1);
+
 /* from version.cpp */
 const char *version_str(bool html);
 

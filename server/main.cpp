@@ -7,7 +7,9 @@
  *   xca-server --version
  *
  * Start: the configuration is checked, the API keys of the roles and the
- * password of an encrypted TLS key are read (BTD-155), the lock
+ * password of an encrypted TLS key are read (BTD-155), the CRLs of the
+ * client CAs are loaded and checked (BTD-313: one per client CA, signed
+ * by it, not expired; else invalid_config /tls/client_crl), the lock
  * <database>.lock is taken (database_in_use if another process holds it),
  * the TLS server is set up (tls.h: TLS 1.2 at least, the client CAs; mTLS:
  * no handshake without a client certificate of those CAs unless API keys
@@ -17,19 +19,27 @@
  * rate-limited auth.denied entries are written, the worker writes
  * server.stop and closes the database, the lock is released, exit 0.
  *
+ * SIGHUP is the reload of POST /v1/reload without a client: the way back in
+ * after a client CRL has expired, when the clients of its CA get no handshake
+ * any more (BTD-313). The expiry and the result of the SIGHUP go to stderr. One that
+ * comes while the server starts is done after the start.
+ *
  * Exit codes: 0 ok, 1 an error at run time, 2 a refused configuration or
  * command line and database_in_use. Errors are one JSON error object on
  * stderr (the form of bxc-pki), e.g. {"code":"invalid_config",
  * "detail":"/limits/queue_max: required member is missing",...}.
  */
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <csignal>
+#include <ctime>
 #include <memory>
 #include <thread>
 
 #include <QCoreApplication>
+#include <QJsonObject>
 #include <QStringList>
 
 #include <openssl/crypto.h>
@@ -50,6 +60,7 @@
 
 #include "auth.h"
 #include "config.h"
+#include "connections.h"
 #include "health.h"
 #include "metrics.h"
 #include "session.h"
@@ -68,10 +79,16 @@ const int exitFailure = 1;
 const int exitConfig = 2;
 
 std::atomic<int> stopSignal{ 0 };
+std::atomic<bool> reloadSignal{ false };
 
 extern "C" void onStopSignal(int sig)
 {
 	stopSignal = sig;
+}
+
+extern "C" void onReloadSignal(int)
+{
+	reloadSignal = true;
 }
 
 int fail(const QString &code, const QString &detail, int rc = exitFailure)
@@ -102,15 +119,53 @@ QString usage()
 			"[--check-config] | --version");
 }
 
+/* The reload of SIGHUP, on the watcher thread, which also handles the stop
+ * signals: it waits a few seconds at most, the job itself is not cut short */
+void reloadOnSignal(DbWorker &worker, const Config &config,
+		std::shared_ptr<const ClientCas> cas, RoleHolder &roles)
+{
+	JobResult r = reloadConfiguration(worker, config, cas, roles, QString(),
+			nullptr, std::min<qint64>(config.limits.jobTimeoutS, 5));
+	if (r.state == JobResult::done && !r.body.contains("invalid_config"))
+		JsonReport::write(stderr, QJsonObject{
+			{ "event", "config_reload" }, { "trigger", "SIGHUP" },
+			{ "crl_next_update", r.body["crl_next_update"] } });
+	else if (r.state == JobResult::done)
+		fail("invalid_config", QObject::tr("SIGHUP: nothing changed: %1")
+			.arg(r.body["detail"].toString()));
+	else if (r.state == JobResult::timedOut)
+		fail("job_timeout", QObject::tr("SIGHUP: the reload is still "
+			"waiting for the database worker; config.reload in the "
+			"audit log has its result"));
+	else
+		fail(r.code.isEmpty() ? QString("reload_failed") : r.code,
+			QObject::tr("SIGHUP: nothing changed: %1").arg(
+			r.state == JobResult::queueFull ? QObject::tr(
+			"the job queue of the database is full") : r.detail));
+}
+
 int serve(const Config &config, const OperationTable &operations)
 {
 	std::shared_ptr<const RoleTable> roles;
+	std::shared_ptr<const ClientCas> clientCas;
 	Passwd keyPassword;
+	/* first: its default would end the process, and a CRL put in place
+	 * during the start would not be loaded */
+	std::signal(SIGHUP, onReloadSignal);
 	try {
 		config.checkFiles();
 		/* the API keys: each one read, at least 32 bytes, kept as
 		 * HMAC only */
 		roles = RoleTable::build(config);
+		QString error;
+		clientCas = loadClientCas(config.tlsClientCa, &error);
+		if (!clientCas)
+			throw ConfigError("/tls/client_ca", error);
+		std::shared_ptr<const ClientCrls> crls = loadClientCrls(
+			config.tlsClientCrl, *clientCas, nullptr, &error);
+		if (!crls)
+			throw ConfigError("/tls/client_crl", error);
+		setClientCrls(crls);
 		if (!config.tlsKeyPassword.isEmpty()) {
 			try {
 				keyPassword = PwDialogHeadless::readSource(
@@ -130,16 +185,19 @@ int serve(const Config &config, const OperationTable &operations)
 	try {
 		lock.reset(new DatabaseLock(config.databasePath,
 				DatabaseLock::Exclusive));
+	} catch (serviceError &e) {
+		/* database_in_use or database_lock_unavailable */
+		return fail(e.code, e.getString(), exitConfig);
 	} catch (errorEx &e) {
-		return fail("database_in_use", e.getString(), exitConfig);
+		return fail("database_lock_unavailable", e.getString(),
+			exitConfig);
 	}
 
 	QString tlsPointer, tlsMessage;
-	httplib::SSLServer srv(httplib::tls::ContextSetupCallback(
-			[&](httplib::tls::ctx_t ctx) {
-		return setupTls(static_cast<SSL_CTX *>(ctx), config,
-				keyPassword, &tlsPointer, &tlsMessage);
-	}));
+	TlsServer srv(config.limits, [&](SSL_CTX *ctx) {
+		return setupTls(ctx, config, *clientCas, keyPassword,
+				&tlsPointer, &tlsMessage);
+	});
 	keyPassword.cleanse();
 	if (!srv.is_valid())
 		return configError(tlsPointer.isEmpty() ? ConfigError("/tls",
@@ -150,8 +208,8 @@ int serve(const Config &config, const OperationTable &operations)
 	RoleHolder roleHolder(roles);
 	AuthAudit audit(worker, config);
 	Metrics metrics(config.metrics);
-	installRoutes(srv, worker, config, operations, roleHolder, audit,
-			metrics);
+	installRoutes(srv, worker, config, operations, clientCas, roleHolder,
+			audit, metrics);
 	if (!srv.bind_to_port(config.listenAddress.toStdString(),
 				config.listenPort))
 		return fail("listen_failed", QObject::tr("Cannot listen on "
@@ -190,15 +248,17 @@ int serve(const Config &config, const OperationTable &operations)
 		e.objectType = "connection";
 		e.params["peer_address"] = r.peer;
 		e.params["tls_alert"] = r.alert;
-		e.params["reason"] = r.verifyError.isEmpty() ? r.alert :
-					r.verifyError;
+		/* revoked, crl_missing, ... (BTD-313), else the OpenSSL
+		 * text of the verification error or the alert */
+		e.params["reason"] = !r.reason.isEmpty() ? r.reason :
+			r.verifyError.isEmpty() ? r.alert : r.verifyError;
 		if (!r.verifyError.isEmpty())
 			e.params["verify_error"] = r.verifyError;
 		if (!r.subject.isEmpty()) {
 			e.params["subject"] = r.subject;
 			e.params["issuer"] = r.issuer;
 		}
-		audit.denied(e);
+		audit.denied(e, false);
 	});
 
 	readiness.setStarted();
@@ -210,8 +270,12 @@ int serve(const Config &config, const OperationTable &operations)
 
 	std::atomic<bool> listening{ true };
 	/* stop() is not async-signal-safe: a thread watches the flag; it
-	 * also ends the minutes of the auth.denied rate limit */
-	std::thread watcher([&srv, &listening, &audit, &health]() {
+	 * also ends the minutes of the auth.denied rate limit, runs the
+	 * reload of SIGHUP and names each CRL
+	 * that has expired, once and after every reload that keeps it so */
+	std::thread watcher([&]() {
+		std::shared_ptr<const ClientCrls> crls;
+		time_t checked = 0;
 		auto tick = std::chrono::steady_clock::now();
 		while (listening && !stopSignal) {
 			std::this_thread::sleep_for(
@@ -220,7 +284,30 @@ int serve(const Config &config, const OperationTable &operations)
 			if (now - tick >= std::chrono::seconds(1)) {
 				tick = now;
 				audit.tick();
+				if (crls != clientCrls()) {
+					crls = clientCrls();
+					checked = 0;
+				}
+				time_t t = std::time(nullptr);
+				for (const auto &i : crls->issuers) {
+					if (i.expires <= checked ||
+					    i.expires > t)
+						continue;
+					fail("client_crl_expired", QObject::tr(
+						"the CRL of '%1' in "
+						"tls.client_crl expired at %2: "
+						"the client certificates of "
+						"this CA are refused until a "
+						"new one is loaded (put it in "
+						"place, then send this process "
+						"SIGHUP)").arg(i.name,
+						i.nextUpdate));
+				}
+				checked = t;
 			}
+			if (reloadSignal.exchange(false))
+				reloadOnSignal(worker, config, clientCas,
+						roleHolder);
 		}
 		srv.stop();
 		if (health)
@@ -234,6 +321,8 @@ int serve(const Config &config, const OperationTable &operations)
 	setRefusalHook(nullptr);
 	std::signal(SIGTERM, SIG_DFL);
 	std::signal(SIGINT, SIG_DFL);
+	/* too late for a reload, and no reason to end without server.stop */
+	std::signal(SIGHUP, SIG_IGN);
 	/* the entries the rate limit held back, before server.stop */
 	audit.flush();
 
@@ -285,6 +374,10 @@ int run(const QStringList &args)
 	} catch (ConfigError &e) {
 		return configError(e);
 	}
+	/* also for --check-config: the start would fail */
+	if (!reserveDescriptors(config.limits, &error))
+		return configError(ConfigError("/limits/accept_queue_max",
+					error));
 	if (check)
 		return exitOk;
 	return serve(config, operations);

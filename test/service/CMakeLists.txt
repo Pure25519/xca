@@ -138,7 +138,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND READELF_PROGRAM)
 	"$<LINK_LIBRARY:WHOLE_ARCHIVE,xcacore>")
   add_dependencies(tests xcacore_linkcheck)
   set(core_files "")
-  foreach(bin xcacore_linkcheck test_x509rev test_takey test_x509v3ext
+  foreach(bin xcacore_linkcheck test_x509rev test_takey test_x509v3ext test_dn_text
 		bxc-pki cli_fixture ${CORE_BINARIES})
     list(APPEND core_files "$<TARGET_FILE:${bin}>")
   endforeach()
