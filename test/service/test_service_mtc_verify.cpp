@@ -449,6 +449,33 @@ QByteArray pem(const char *label, const QByteArray &der)
 		der.toBase64() + "\n-----END " + label + "-----\n";
 }
 
+/* The parts of a certificate that no mutation may change: the
+ * TBSCertificate, the outer signatureAlgorithm, the unused bits, the
+ * MTCProof without its signatures and the cosignature of the CA. Free
+ * are only the cosignatures of other cosigners, which section 7.2 step 12
+ * says to ignore. Empty if "der" has no such parts. */
+QByteArray bound(const QByteArray &der, const QByteArray &caId)
+{
+	QByteArray cert, tbs, tbsTlv, alg, algTlv, sig, out;
+	if (!mtc::der::single(der, 0x30, cert))
+		return QByteArray();
+	mtc::der::Reader r(cert);
+	MtcProof proof;
+	if (!r.element(0x30, tbs, &tbsTlv) ||
+	    !r.element(0x30, alg, &algTlv) || !r.element(0x03, sig) ||
+	    !r.atEnd() || !decodeMtcProof(sig.mid(1), proof))
+		return QByteArray();
+	QList<Cosignature> own;
+	for (const Cosignature &c : proof.signatures) {
+		if (c.cosignerId == caId)
+			own << c;
+	}
+	proof.signatures = own;
+	if (!encodeMtcProof(proof, out))
+		return QByteArray();
+	return tbsTlv + algTlv + sig.left(1) + out;
+}
+
 struct Row
 {
 	const char *file;
@@ -600,7 +627,8 @@ class test_service_mtc_verify : public QObject
 		{ "unsignedPlaceholderIssuer", [](Pki &p) {
 			p.ca.issuer = seq(element(0x31, seq(
 				oid("2b06010505071901") +
-				element(0x05, QByteArray())))); } },
+				/* RFC 9925 3.2: an empty UTF8String */
+				element(0x0c, QByteArray())))); } },
 		{ "signedByOtherCa", [](Pki &p) {
 			p.ca.issuer = commonName("Other CA");
 			p.ca.inner = p.ca.outer = hex(p256.sigAlg);
@@ -1167,6 +1195,15 @@ class test_service_mtc_verify : public QObject
 				int(CosignerResult::unknown));
 		QCOMPARE(int(r.cosigners->at(1).status),
 				int(CosignerResult::valid));
+
+		/* several valid encodings of one TBSCertificate: the result
+		 * and the leaf hash are the same, the bytes are not */
+		Pki plain;
+		const VerifyResult one = verifyCertificate(load(plain.ca),
+						plain.ee.der(), now);
+		QVERIFY(one.valid && r.valid);
+		QCOMPARE(r.leafHash, one.leafHash);
+		QVERIFY(p.ee.der() != plain.ee.der());
 	}
 
 	void signatureInvalid()
@@ -1259,7 +1296,7 @@ class test_service_mtc_verify : public QObject
 		{ "malformedNotBefore", [](Pki &p) {
 			p.ee.validity = period(utc("2601010000Z"),
 					utc("261231235959Z")); },
-			"not_der: certificate" },
+			"not_der: OpenSSL refuses the certificate" },
 		{ "malformedNotAfter", [](Pki &p) {
 			p.ee.validity = period(utc("260101000000Z"),
 					utc("261331235959Z")); },
@@ -1269,6 +1306,58 @@ class test_service_mtc_verify : public QObject
 
 	/* ---- robustness (ASan and UBSan) ---------------------------- */
 
+	/* Every byte of a certificate is bound but the cosignatures of
+	 * cosigners other than the CA */
+	void everyByteIsBoundOrFree()
+	{
+		CaConfig ca;
+		QVERIFY(loadCa(corpus("ca_cert.pem"), ca));
+		const int64_t t = at(2025, 1, 1);
+		const QByteArray der = corpus("cert_10_0.pem");
+		QVERIFY(verifyCertificate(ca, der, t).valid);
+
+		QByteArray cert, tbs, alg, sig;
+		QVERIFY(mtc::der::single(der, 0x30, cert));
+		mtc::der::Reader r(cert);
+		QVERIFY(r.element(0x30, tbs) && r.element(0x30, alg) &&
+			r.element(0x03, sig));
+		MtcProof proof;
+		QVERIFY(decodeMtcProof(sig.mid(1), proof));
+		QVector<int> freeId(der.size()), freeSignature(der.size());
+		int others = 0;
+		for (const Cosignature &c : proof.signatures) {
+			if (c.cosignerId == ca.caId)
+				continue;
+			const int pos = der.indexOf(c.signature);
+			QVERIFY(pos > 0);
+			for (int i = 0; i < c.signature.size(); i++)
+				freeSignature[pos + i] = 1;
+			/* opaque<1..2^8-1> ID, opaque<0..2^16-1> signature */
+			const int id = pos - 2 - c.cosignerId.size();
+			QCOMPARE(der.mid(id, c.cosignerId.size()),
+					c.cosignerId);
+			for (int i = 0; i < c.cosignerId.size(); i++)
+				freeId[id + i] = 1;
+			others++;
+		}
+		QVERIFY(others > 0);
+
+		for (int i = 0; i < der.size(); i++) {
+			for (int bit : { 0x01, 0x80 }) {
+				QByteArray m = der;
+				m[i] = char(m.at(i) ^ bit);
+				const bool valid =
+					verifyCertificate(ca, m, t).valid;
+				const QByteArray where = "byte " +
+					QByteArray::number(i);
+				if (freeSignature[i])
+					QVERIFY2(valid, where);
+				else if (!freeId[i])
+					QVERIFY2(!valid, where);
+			}
+		}
+	}
+
 	void mutatedCertificates()
 	{
 		CaConfig ca;
@@ -1276,11 +1365,18 @@ class test_service_mtc_verify : public QObject
 		const int64_t t = at(2025, 1, 1);
 		const QByteArray valid = corpus("cert_10_0.pem");
 		QVERIFY(verifyCertificate(ca, valid, t).valid);
+		const QByteArray kept = bound(valid, ca.caId);
+		QVERIFY(!kept.isEmpty());
+		int otherEncodings = 0;
 		mutate(valid, 337, [&](const QByteArray &m) {
-			if (m != valid)
-				QVERIFY2(!verifyCertificate(ca, m, t).valid,
-						m.toHex().constData());
+			if (m == valid || !verifyCertificate(ca, m, t).valid)
+				return;
+			QVERIFY2(bound(m, ca.caId) == kept,
+					m.toHex().constData());
+			otherEncodings++;
 		});
+		/* the free fields are reached */
+		QVERIFY(otherEncodings > 0);
 	}
 
 	void mutatedCaCertificates()

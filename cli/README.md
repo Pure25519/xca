@@ -586,6 +586,16 @@ SHA-384, Ed25519. The log number and the issuer are checked before the serial ra
 Not checked, listed in `not_checked`: revocation, trusted subtrees, external cosigners, the
 signature of the CA certificate, names, key usage of the end entity.
 
+A valid certificate has more than one valid encoding (draft-09, "Certificate Malleability"), so
+**its fingerprint does not identify it**; use the TBSCertificate or `leaf_hash`. No check covers:
+
+- the cosignatures of cosigners other than the CA, ID and signature: they can be changed, added
+  or removed (section 7.2 step 12, unrecognised cosigners are ignored);
+- with an ECDSA CA key, the CA signature (r, s) has the second form (r, n - s).
+
+Of the CA certificate, which is trusted as named, only what `--ca` requires and the result rests
+on is read: its signature, serial number, issuer and unread non-critical extensions can change.
+
 ## Tests
 
 `ctest -L cli` (build container, `deploy/build/linux/dev.py test -L cli` in bxc-pki): the
