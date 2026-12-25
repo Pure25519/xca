@@ -650,7 +650,9 @@ void test_service_damaged_extensions::damagedGeneration()
 		a1int serial;
 		serial.setHex(hex);
 		r.setSerial(serial);
-		r.setDate(a1time());
+		/* whole seconds, as db_x509 stores them */
+		r.setDate(a1time(QDateTime::fromSecsSinceEpoch(
+			QDateTime::currentSecsSinceEpoch())));
 		return r;
 	};
 	pki_x509 *damaged = importCa(cert(raw(nid, damagedValues()["null"]),
@@ -699,7 +701,8 @@ void test_service_damaged_extensions::damagedGeneration()
 	QVERIFY(damaged);
 	QCOMPARE(idsOf(damaged).size(), 2);
 	QCOMPARE(serials(damaged), (QStringList { "0A01", "0A02" }));
-	QVERIFY(AuditLog::verify().ok());
+	AuditVerifyResult audit = AuditLog::verify();
+	QVERIFY2(audit.ok(), audit.toJson().constData());
 }
 
 void test_service_damaged_extensions::newCertificateDecodes_data()

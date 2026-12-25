@@ -87,7 +87,9 @@ namespace IssuanceChecks
 
 	/* The issuer of a CRL (BTD-188), before the CRL number and any
 	 * write: no insecure hash (signature_hash_not_allowed), version 3
-	 * and cA (issuer_v1, issuer_not_ca), cRLSign when it has key usage
+	 * and cA (issuer_v1, issuer_not_ca), no damaged extension
+	 * (issuer_damaged) or end (invalid_validity, BTD-345), as for every
+	 * CA of the chain in issuers(), cRLSign when it has key usage
 	 * (issuer_no_crlsign; without key usage warning
 	 * issuer_without_key_usage, RFC 5280 6.1.4 (n) as for keyCertSign),
 	 * valid now (issuer_expired, issuer_not_yet_valid), signkey its key

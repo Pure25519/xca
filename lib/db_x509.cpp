@@ -1306,7 +1306,8 @@ int db_x509::exportFlags(pki_base *pki) const
 		disable_flags |= F_CA;
 
 	pki_key *key = crt->getPubKey();
-	if (key && key->getKeyType() != EVP_PKEY_RSA && key->getJWKcrv().isEmpty())
+	if (!key || (key->getKeyType() != EVP_PKEY_RSA &&
+		     key->getJWKcrv().isEmpty()))
 		disable_flags |= F_JWK;
 	delete key;
 

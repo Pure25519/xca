@@ -186,7 +186,7 @@ QSqlError pki_x509::deleteSqlData()
 	/* another generation of the issuer keeps the CRLs (BTD-342) */
 	QVariant next;
 	foreach(pki_x509 *g, IssuerState::generations(this)) {
-		if (g != this) {
+		if (g != this && g->isCA()) {
 			next = g->getSqlItemId();
 			break;
 		}
@@ -749,6 +749,17 @@ bool pki_x509::isCA() const
 	return X509_check_ca(cert) == 1;
 }
 
+bool pki_x509::countsAsCA() const
+{
+	if (isCA())
+		return true;
+	if (!(X509_get_extension_flags(cert) & EXFLAG_INVALID))
+		return false;
+	bool ca = false;
+	return caAndPathLen(&ca, nullptr, nullptr) ? ca :
+		X509_get_ext_by_NID(cert, NID_basic_constraints, -1) >= 0;
+}
+
 bool pki_x509::canSign() const
 {
 	pki_key *privkey = getRefKey();
@@ -864,6 +875,10 @@ void pki_x509::fillJWK(QJsonObject &json, const pki_export *xport) const
 	QByteArray der = i2d();
 	pki_key *key = getPubKey();
 
+	if (!key)
+		throw serviceError("format_not_applicable",
+			tr("The public key of '%1' cannot be read, there is no JSON Web Key of it")
+			.arg(getIntName()));
 	key->fillJWK(json, xport);
 	json["kid"] = getIntName();
 	json["x5t"] = BioByteArray(Digest(der, EVP_sha1())).base64UrlEncode();
@@ -1395,7 +1410,8 @@ QList<X509_PURPOSE *> pki_x509::purposes() const
 		Q_CHECK_PTR(purp);
 		int r = X509_check_purpose(cert, id, 0);
 		qDebug() << "Purpose" << i << X509_PURPOSE_get0_name(purp) << isCA() << r;
-		if (r)
+		/* -1: an extension does not decode, fit for nothing */
+		if (r > 0)
 			purposes << purp;
 	}
 	return purposes;

@@ -71,8 +71,12 @@ void CertDetail::setX509super(pki_x509super *x)
 		tmpPubKey = myPubKey = x->getPubKey();
 		privKey->setText(tr("Show public key"));
 		privKey->setRed();
-		myPubKey->setIntName(x->getIntName());
-		myPubKey->setComment(tr("This key is not in the database."));
+		/* none if the algorithm of the key is unknown (BTD-345) */
+		if (myPubKey) {
+			myPubKey->setIntName(x->getIntName());
+			myPubKey->setComment(
+				tr("This key is not in the database."));
+		}
 	}
 
 	if (!myPubKey) {
