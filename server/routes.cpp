@@ -117,6 +117,7 @@ class Context
 	DbWorker &worker;
 	const Config &config;
 	const OperationTable &operations;
+	std::shared_ptr<const ClientCas> cas;
 	RoleHolder &roles;
 	AuthAudit &audit;
 	qint64 timeout;
@@ -129,7 +130,6 @@ class Current
   public:
 	const httplib::Request *req{};
 	const Operation *op{};
-	Identity identity{};
 	QMap<QString, QString> params{};
 };
 thread_local Current current;
@@ -170,16 +170,42 @@ void deny(Context &ctx, const httplib::Request &req, httplib::Response &res,
 	problem(res, status, code, detail);
 }
 
+/* 401, for a certificate that no longer passes with the end of the
+ * connection: a new handshake would be refused */
+void denyUnauthenticated(Context &ctx, const httplib::Request &req,
+		httplib::Response &res, const Identity &id,
+		const Operation *op, const QString &reason)
+{
+	deny(ctx, req, res, 401, "unauthenticated", QObject::tr(
+		"No valid client certificate or API key (header X-API-Key)"),
+		id, op, reason);
+	if (id.kind == Identity::cert)
+		res.set_header("Connection", "close");
+}
+
 /* The identity of the request, or false with the reason */
 bool authenticate(Context &ctx, const httplib::Request &req, Identity *id,
 		QString *reason)
 {
-	const SSL *ssl = sslOf(req);
-	X509 *cert = ssl ? SSL_get0_peer_certificate(ssl) : nullptr;
-	/* a certificate that did not verify ends the handshake; this is
-	 * the second lock of the same door */
-	if (cert && SSL_get_verify_result(ssl) != X509_V_OK)
-		cert = nullptr;
+	/* the handshake may be long ago: the certificate has to pass now, with
+	 * the CRLs in use, also beside an API key (BTD-313) */
+	std::shared_ptr<const PeerCertificate> peer =
+					peerCertificate(sslOf(req));
+	Identity certificate;
+	if (peer) {
+		certificate.kind = Identity::cert;
+		certificate.actor = "cert:" + certSha256(peer->cert);
+		certificate.subject = rfc4514(X509_get_subject_name(peer->cert));
+		certificate.issuer = rfc4514(X509_get_issuer_name(peer->cert));
+		int code = verifyPeer(*peer, clientCrls().get());
+		if (code != X509_V_OK) {
+			*id = certificate;
+			*reason = revocationReason(code);
+			if (reason->isEmpty())
+				*reason = X509_verify_cert_error_string(code);
+			return false;
+		}
+	}
 	std::shared_ptr<const RoleTable> table = ctx.roles.get();
 	size_t keys = req.get_header_value_count("X-API-Key");
 	if (ctx.config.apiKeys && keys > 0) {
@@ -203,13 +229,10 @@ bool authenticate(Context &ctx, const httplib::Request &req, Identity *id,
 		id->grants = grants;
 		return true;
 	}
-	if (cert) {
-		QString sha256 = certSha256(cert);
-		id->kind = Identity::cert;
-		id->actor = "cert:" + sha256;
-		id->subject = rfc4514(X509_get_subject_name(cert));
-		id->issuer = rfc4514(X509_get_issuer_name(cert));
-		id->grants = table->certGrants(id->subject, id->issuer, sha256);
+	if (peer) {
+		*id = certificate;
+		id->grants = table->certGrants(id->subject, id->issuer,
+						certSha256(peer->cert));
 		return true;
 	}
 	*reason = "no_credentials";
@@ -244,63 +267,13 @@ bool caReference(const Operation &op, const httplib::Request &req,
 	return false;
 }
 
-/* POST /v1/reload: re-reads the roles and the CRLs of the client CAs
- * (BTD-313) of the configuration file on the DB worker and writes
- * config.reload with the result; the client CAs themselves need a
- * restart */
-void reload(Context &ctx, const Identity &id, httplib::Response &res)
+/* POST /v1/reload */
+void reload(Context &ctx, const Identity &id, const httplib::Request &req,
+		httplib::Response &res)
 {
-	QString file = ctx.config.file;
-	bool apiKeys = ctx.config.apiKeys;
-	QString clientCa = ctx.config.tlsClientCa;
-	RoleHolder *holder = &ctx.roles;
-	QString actor = id.actor;
-	JobResult r = ctx.worker.call([file, apiKeys, clientCa, holder,
-					actor]() {
-		try {
-			Config c = Config::load(file);
-			if (c.apiKeys != apiKeys)
-				throw ConfigError("/auth/api_keys", QObject::tr(
-					"a change of API keys needs a restart"));
-			if (c.tlsClientCa != clientCa)
-				throw ConfigError("/tls/client_ca", QObject::tr(
-					"a change of the client CAs needs a "
-					"restart"));
-			std::shared_ptr<const RoleTable> t =
-				RoleTable::build(c);
-			QString crlError;
-			std::shared_ptr<const ClientCrls> crls =
-				loadClientCrls(c.tlsClientCrl, clientCa,
-						&crlError);
-			if (!crls)
-				throw ConfigError("/tls/client_crl", crlError);
-			QJsonArray changed = t->changes(*holder->get());
-			QStringList text;
-			for (const QJsonValue &v : changed)
-				text << v["id"].toString() + ":" +
-					v["change"].toString();
-			appendEntry(actor, AuditLog::actionConfigReload,
-				"configuration", file, QVariantMap{
-					{ "changed", text.join(',') },
-					{ "count", qint64(changed.size()) },
-					{ "crl_next_update", crls->nextUpdate } },
-				"success", QString());
-			/* applied after its entry, on the worker: a caller
-			 * that timed out still gets what the log says */
-			holder->set(t);
-			setClientCrls(crls);
-			return QJsonObject{ { "changed", changed },
-				{ "crl_next_update", crls->nextUpdate } };
-		} catch (ConfigError &e) {
-			appendEntry(actor, AuditLog::actionConfigReload,
-				"configuration", file, QVariantMap{
-					{ "reason", e.detail() } },
-				"failure", "invalid_config");
-			return QJsonObject{ { "invalid_config", true },
-				{ "field", e.pointer },
-				{ "detail", e.detail() } };
-		}
-	}, ctx.timeout);
+	JobResult r = reloadConfiguration(ctx.worker, ctx.config, ctx.cas,
+			ctx.roles, id.actor, peerCertificate(sslOf(req)),
+			ctx.timeout);
 	if (r.state == JobResult::done && r.body.contains("invalid_config")) {
 		problem(res, 422, "invalid_config",
 			r.body["detail"].toString(), QJsonObject{
@@ -322,9 +295,16 @@ void handle(Context &ctx, const Operation &op, const httplib::Request &req,
 			"'%1'").arg(QString::fromStdString(req.path)));
 		return;
 	}
-	Identity id = current.identity;
 	QMap<QString, QString> params = current.params;
 	current = Current();
+	/* the body has been awaited since the pre-routing handler: a reload
+	 * meanwhile counts */
+	Identity id;
+	QString reason;
+	if (!authenticate(ctx, req, &id, &reason)) {
+		denyUnauthenticated(ctx, req, res, id, &op, reason);
+		return;
+	}
 
 	/* the handlers that filter what they show by the CA scope; every
 	 * other read is refused for an identity limited to some CAs */
@@ -393,7 +373,7 @@ void handle(Context &ctx, const Operation &op, const httplib::Request &req,
 		return;
 	}
 	if (op.id == "reloadConfiguration") {
-		reload(ctx, id, res);
+		reload(ctx, id, req, res);
 		return;
 	}
 	/* BTD-155: the operations exist with their access rules, their
@@ -413,9 +393,78 @@ std::string certActor(const httplib::Request &req)
 	return ("cert:" + certSha256(cert)).toStdString();
 }
 
+JobResult reloadConfiguration(DbWorker &worker, const Config &config,
+		std::shared_ptr<const ClientCas> cas, RoleHolder &roles,
+		const QString &actor,
+		std::shared_ptr<const PeerCertificate> caller, qint64 timeout)
+{
+	QString file = config.file;
+	bool apiKeys = config.apiKeys;
+	QString clientCa = config.tlsClientCa;
+	RoleHolder *holder = &roles;
+	return worker.call([file, apiKeys, clientCa, cas, holder, actor,
+					caller]() {
+		try {
+			Config c = Config::load(file);
+			if (c.apiKeys != apiKeys)
+				throw ConfigError("/auth/api_keys", QObject::tr(
+					"a change of API keys needs a restart"));
+			QString error;
+			std::shared_ptr<const ClientCas> now =
+				loadClientCas(c.tlsClientCa, &error);
+			if (!now)
+				throw ConfigError("/tls/client_ca", error);
+			if (c.tlsClientCa != clientCa || !now->sameAs(*cas))
+				throw ConfigError("/tls/client_ca", QObject::tr(
+					"a change of the client CAs needs a "
+					"restart"));
+			std::shared_ptr<const RoleTable> t =
+				RoleTable::build(c);
+			std::shared_ptr<const ClientCrls> crls =
+				loadClientCrls(c.tlsClientCrl, *cas, &error);
+			if (!crls)
+				throw ConfigError("/tls/client_crl", error);
+			int code = caller ? verifyPeer(*caller, crls.get()) :
+					X509_V_OK;
+			if (code != X509_V_ERR_CERT_REVOKED &&
+			    !revocationReason(code).isEmpty())
+				throw ConfigError("/tls/client_crl", QObject::tr(
+					"with these CRLs the certificate of the "
+					"caller would be refused: %1").arg(
+					X509_verify_cert_error_string(code)));
+			QJsonArray changed = t->changes(*holder->get());
+			QStringList text;
+			for (const QJsonValue &v : changed)
+				text << v["id"].toString() + ":" +
+					v["change"].toString();
+			appendEntry(actor, AuditLog::actionConfigReload,
+				"configuration", file, QVariantMap{
+					{ "changed", text.join(',') },
+					{ "count", qint64(changed.size()) },
+					{ "crl_next_update", crls->nextUpdate } },
+				"success", QString());
+			/* applied after its entry, on the worker: a caller
+			 * that timed out still gets what the log says */
+			holder->set(t);
+			setClientCrls(crls);
+			return QJsonObject{ { "changed", changed },
+				{ "crl_next_update", crls->nextUpdate } };
+		} catch (ConfigError &e) {
+			appendEntry(actor, AuditLog::actionConfigReload,
+				"configuration", file, QVariantMap{
+					{ "reason", e.detail() } },
+				"failure", "invalid_config");
+			return QJsonObject{ { "invalid_config", true },
+				{ "field", e.pointer },
+				{ "detail", e.detail() } };
+		}
+	}, timeout);
+}
+
 void installRoutes(httplib::Server &srv, DbWorker &worker,
 		const Config &config, const OperationTable &operations,
-		RoleHolder &roles, AuthAudit &audit)
+		std::shared_ptr<const ClientCas> cas, RoleHolder &roles,
+		AuthAudit &audit)
 {
 	const Limits limits = config.limits;
 	/* condition 5 of the architecture: every limit explicit */
@@ -425,7 +474,7 @@ void installRoutes(httplib::Server &srv, DbWorker &worker,
 	srv.set_keep_alive_max_count(size_t(limits.keepAliveMaxCount));
 
 	auto ctx = std::make_shared<Context>(Context{ worker, config,
-		operations, roles, audit, limits.jobTimeoutS });
+		operations, cas, roles, audit, limits.jobTimeoutS });
 
 	srv.set_pre_routing_handler([ctx, limits](const httplib::Request &req,
 					httplib::Response &res) {
@@ -458,9 +507,7 @@ void installRoutes(httplib::Server &srv, DbWorker &worker,
 		Identity id;
 		QString reason;
 		if (!authenticate(*ctx, req, &id, &reason)) {
-			deny(*ctx, req, res, 401, "unauthenticated",
-				QObject::tr("No valid client certificate or "
-				"API key (header X-API-Key)"), id, op, reason);
+			denyUnauthenticated(*ctx, req, res, id, op, reason);
 			return httplib::Server::HandlerResponse::Handled;
 		}
 		if (allow.isEmpty()) {
@@ -488,7 +535,6 @@ void installRoutes(httplib::Server &srv, DbWorker &worker,
 		}
 		current.req = &req;
 		current.op = op;
-		current.identity = id;
 		current.params = params;
 		return httplib::Server::HandlerResponse::Unhandled;
 	});

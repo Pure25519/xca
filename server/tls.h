@@ -12,15 +12,19 @@
  * address, the alert, the verification error and the DNs of a refused
  * certificate, for the audit entry auth.denied.
  *
- * Revocation (BTD-313): the leaf certificate of a client is checked against
- * the CRLs of tls.client_crl, one per client CA. The CRLs in use are an
- * immutable snapshot (ClientCrls) that a reload replaces as a whole; each
- * handshake verifies with the snapshot it took, so a reload never changes
- * the SSL_CTX or its store while handshakes run. Fail closed: a revoked
- * certificate, a client CA without CRL and a CRL past its nextUpdate (or
- * before its thisUpdate, or with a bad signature) all refuse the
- * handshake; the refusal carries a short reason (revoked, crl_missing,
- * crl_expired, crl_not_yet_valid, crl_invalid) for auth.denied.
+ * Revocation (BTD-313): every certificate of a client's chain, so also an
+ * intermediate CA, is checked against the CRLs of tls.client_crl, one per
+ * client CA. The CRLs in use are an immutable snapshot (ClientCrls) that a
+ * reload replaces as a whole; each check uses the snapshot it took, so a
+ * reload never changes the SSL_CTX or its store while handshakes run. Fail
+ * closed: a revoked certificate, a CA without CRL (also one that only the
+ * client sends) and a CRL past its nextUpdate (or before its thisUpdate, or
+ * with a bad signature) all refuse the handshake; the refusal carries a
+ * short reason (revoked, crl_missing, crl_expired, crl_not_yet_valid,
+ * crl_invalid) for auth.denied.
+ * A handshake is not the only check: an open connection has its certificate
+ * checked again for each request (verifyPeer()), and there is no session
+ * resumption, which would bring a client in without any check.
  *
  * Per connection, the identities that have an auth.login entry are kept
  * with the SSL object (loggedIn()).
@@ -29,9 +33,11 @@
 #ifndef __XCA_SERVER_TLS_H
 #define __XCA_SERVER_TLS_H
 
+#include <ctime>
 #include <functional>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
@@ -56,6 +62,26 @@ class HandshakeRefusal
 	QString issuer{};
 };
 
+/* The CA certificates of tls.client_ca. Read once at the start: the store
+ * of the TLS context, the checks of the CRLs and the comparison at a reload
+ * all use these, never the file again */
+class ClientCas
+{
+  public:
+	ClientCas() = default;
+	ClientCas(const ClientCas &) = delete;
+	ClientCas &operator=(const ClientCas &) = delete;
+	~ClientCas();
+	/* the same certificates, in any order */
+	bool sameAs(const ClientCas &other) const;
+	std::vector<X509 *> certs{};
+};
+
+/* nullptr with the message for a file without a CA certificate or with
+ * PEM data that cannot be read (the pointer is /tls/client_ca) */
+std::shared_ptr<const ClientCas> loadClientCas(const QString &file,
+		QString *message);
+
 /* The CRLs of the client CAs, as loaded and checked from one file */
 class ClientCrls
 {
@@ -67,24 +93,50 @@ class ClientCrls
 	STACK_OF(X509_CRL) *crls{};
 	/* the earliest nextUpdate, ISO 8601 UTC (crl_next_update) */
 	QString nextUpdate{};
+	time_t expires{};
 };
 
-/* Reads the CRL file crlFile for the client CAs of caFile: every CRL
- * parses, is signed by a CA of caFile, is within thisUpdate and
- * nextUpdate now, and every CA has exactly one. nullptr with the message
- * otherwise (the pointer is /tls/client_crl). */
+/* Reads the CRL file crlFile for the client CAs: every CRL parses, is
+ * signed by one of the CAs, is within thisUpdate and nextUpdate now, and
+ * every CA has exactly one. What counts is the issuer, its name and key: a
+ * CRL covers every certificate of a renewed CA with the same key.
+ * A CRL that would load and then refuse every client is an error too: a
+ * delta CRL, one limited to some certificates or reasons, an unknown
+ * critical extension, a CA whose key usage does not allow it, or one that
+ * OpenSSL refuses for the certificates of the CAs themselves. nullptr with
+ * the message otherwise (the pointer is /tls/client_crl). */
 std::shared_ptr<const ClientCrls> loadClientCrls(const QString &crlFile,
-		const QString &caFile, QString *message);
+		const ClientCas &cas, QString *message);
 /* The snapshot the handshakes use; set before the server listens and by
  * a reload */
 void setClientCrls(std::shared_ptr<const ClientCrls> crls);
 std::shared_ptr<const ClientCrls> clientCrls();
 
+/* The certificate of a client with the chain it sent and the store it was
+ * verified with; independent of the connection */
+class PeerCertificate
+{
+  public:
+	PeerCertificate() = default;
+	PeerCertificate(const PeerCertificate &) = delete;
+	PeerCertificate &operator=(const PeerCertificate &) = delete;
+	~PeerCertificate();
+	X509 *cert{};
+	STACK_OF(X509) *chain{};
+	X509_STORE *store{};
+};
+/* nullptr without a client certificate */
+std::shared_ptr<const PeerCertificate> peerCertificate(const SSL *ssl);
+/* Checks the certificate now, with crls: X509_V_OK or the error */
+int verifyPeer(const PeerCertificate &peer, const ClientCrls *crls);
+/* The short reason of a revocation error (see above), else empty */
+QString revocationReason(int code);
+
 /* Sets up ctx for config (keyPassword: the secret of tls.key_password or
- * empty); false with the JSON pointer and the message of the member at
- * fault. Before any connection. */
-bool setupTls(SSL_CTX *ctx, const Config &config, const Passwd &keyPassword,
-		QString *pointer, QString *message);
+ * empty) and the client CAs; false with the JSON pointer and the message of
+ * the member at fault. Before any connection. */
+bool setupTls(SSL_CTX *ctx, const Config &config, const ClientCas &cas,
+		const Passwd &keyPassword, QString *pointer, QString *message);
 /* The function called for a refused handshake, on the connection's
  * thread; set before the server listens, cleared after it stopped */
 void setRefusalHook(std::function<void(const HandshakeRefusal &)> hook);
