@@ -22,15 +22,15 @@
 
 const QList<arg_option> arguments::opts = {
 	arg_option("audit-adopt", NULL, no_argument, true, true,
-		"Sign an audit log that has no audit key yet and more unsigned entries than the checkpoint interval allows, e.g. written without the database password. Records the number of adopted entries in the log; check the log first. Needs --password."),
+		"Sign an audit log that has more unsigned entries than the checkpoint interval allows, e.g. written without the database password or with deleted checkpoints. Records the number of adopted entries in the log; check the log first. Needs --password."),
 	arg_option("audit-checkpoint-interval", "n|current", required_argument, true, true,
 		"Set the audit checkpoint interval to <n> (1 to 1000; needs --password; written as a settings.update audit entry), or show it with 'current'. Prints one JSON line with the old and the new value, or the value."),
 	arg_option("audit-export", "file", file_argument, true, true,
 		"Write the audit log as JSON Lines to <file>, '-' for standard output."),
 	arg_option("audit-key", "key-id-list", required_argument, false, true,
 		"Trust anchor for --audit-verify: comma separated audit key ids (audit_keys of an earlier report or export). The check fails with reason untrusted_key unless the first audit key of the log is one of them."),
-	arg_option("audit-min-checkpoint", "seq", required_argument, false, true,
-		"Trust anchor for --audit-verify: the newest checkpoint sequence number an earlier report saw. The check fails with reason checkpoint_truncated if the log has no checkpoint up to <seq>."),
+	arg_option("audit-min-checkpoint", "seq[:hash]", required_argument, false, true,
+		"Trust anchor for --audit-verify: the newest checkpoint an earlier report saw, last_checkpoint_seq and last_checkpoint_hash. The check fails with reason checkpoint_truncated if the last checkpoint of the log is older than <seq>, and with checkpoint_replaced if the checkpoint <seq> has another hash. Without <hash> a log that was cut off and has grown again passes; the report says so in pin_warning."),
 	arg_option("audit-rotate-key", NULL, no_argument, true, true,
 		"Create a new audit key and hand over to it with a checkpoint signed by the old key, which is retired. Needs --password."),
 	arg_option("audit-verify", NULL, no_argument, true, true,

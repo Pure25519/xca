@@ -674,15 +674,18 @@ void test_service_crl_issuer::bulkAuditEntries()
 	certs()->setRevocations(ctx, ca, list);
 	AuditVerifyResult v = AuditLog::verify();
 	/* without the key the tail stays unsigned, as with single
-	 * appends, and verify() says so; signed later, the stretch
-	 * between two checkpoints is no finding */
+	 * appends, and verify() says so; signed later only on request
+	 * (BTD-351) */
 	if (before == 2) {
 		QCOMPARE(v.reason, QString("checkpoint_missing"));
 		KeyContext::session()->password = password;
-		AuditLog::checkpoint(ctx);
+		AuditLog::adoptUnanchored(ctx);
 		v = AuditLog::verify();
 	}
 	QVERIFY2(v.ok(), CCHAR(v.reason));
+	/* the stretch of a batch signed by its own checkpoint is no gap */
+	QCOMPARE(v.gaps.size(), before == 2 ? 1 : 0);
+	QCOMPARE(v.adoptedEntries > 0, before == 2);
 	QCOMPARE(AuditLog::lastParams(AuditLog::actionRevoke)
 			.value("restored_from").toString(), QString("sibling"));
 	if (before != 2)

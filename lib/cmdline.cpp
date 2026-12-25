@@ -400,14 +400,10 @@ int read_cmdline(int argc, char *argv[], bool console_only,
 			if (cmd_opts.has("audit-key"))
 				pins.keys = cmd_opts["audit-key"].split(',',
 						Qt::SkipEmptyParts);
-			if (cmd_opts.has("audit-min-checkpoint")) {
-				bool ok;
-				pins.minCheckpoint =
-					cmd_opts["audit-min-checkpoint"].toLongLong(&ok);
-				if (!ok || pins.minCheckpoint <= 0)
-					throw errorEx(QObject::tr("Invalid checkpoint sequence number '%1'")
-						.arg(cmd_opts["audit-min-checkpoint"]));
-			}
+			if (cmd_opts.has("audit-min-checkpoint") &&
+			    !pins.setCheckpoint(cmd_opts["audit-min-checkpoint"]))
+				throw errorEx(QObject::tr("Invalid checkpoint '%1', expected <seq> or <seq>:<hash>")
+					.arg(cmd_opts["audit-min-checkpoint"]));
 			AuditVerifyResult r = AuditLog::verify(pins);
 			console_write(stdout, r.toJson() + '\n');
 			if (!r.ok())

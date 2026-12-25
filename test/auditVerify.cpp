@@ -98,6 +98,23 @@ void test_main::auditVerifyIntactAndBroken()
 		pin->setText(QString(64, '0'));
 		press(dlg, "btn_verify");
 		QCOMPARE(value(dlg, "reason"), QString("untrusted_key"));
+
+		/* number and hash of the checkpoint (BTD-351) */
+		r = AuditLog::verify();
+		QString seq = QString::number(r.lastCheckpointSeq);
+		QString hash = QString::fromLatin1(r.lastCheckpointHash);
+		QCOMPARE(value(dlg, "lastCheckpointHash"), hash);
+		QCOMPARE(value(dlg, "checkpointGaps"), QString("none"));
+		QLineEdit *cp = dlg->findChild<QLineEdit *>(
+					"dlg_auditVerify_minCheckpoint");
+		QVERIFY(cp);
+		pin->clear();
+		cp->setText(seq + ":" + hash);
+		press(dlg, "btn_verify");
+		QCOMPARE(value(dlg, "ok"), QString("OK"));
+		cp->setText(seq + ":" + QString(64, '0'));
+		press(dlg, "btn_verify");
+		QCOMPARE(value(dlg, "reason"), QString("checkpoint_replaced"));
 		press(dlg, "btn_close");
 	} catch (errorEx &err) {
 		QVERIFY2(false, CCHAR(err.getString()));
