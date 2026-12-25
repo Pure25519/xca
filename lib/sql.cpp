@@ -163,6 +163,10 @@ bool DbTransaction::finish(bool commit, const char *file, int line)
 	mutex--;
 	items.clear();
 
+	/* nothing can have changed in a read-only database */
+	if (sqlErrorCode(db.driverName(), stampError.nativeErrorCode()) ==
+			"read_only_database")
+		stampError = QSqlError();
 	/* the stamp tells other processes about the change: without it the
 	 * transaction fails like a failed COMMIT (BTD-350) */
 	bool ret = !stampError.isValid() &&
