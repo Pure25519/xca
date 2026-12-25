@@ -52,6 +52,8 @@ bool TestSeams::openFailsAfterModels()
 	return fail;
 }
 
+std::function<void()> TestSeams::duringMigration;
+
 static unsigned long ecParamsFailure;
 
 void TestSeams::failNextEcParamsRead(unsigned long rv)

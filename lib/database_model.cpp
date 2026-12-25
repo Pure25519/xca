@@ -192,6 +192,10 @@ QSqlError database_model::initSqlDB()
 				.arg(bxcSchemaVersion()));
 		}
 		backupBeforeMigration();
+#ifdef BXC_PKI_TEST_SEAMS
+		if (TestSeams::duringMigration)
+			TestSeams::duringMigration();
+#endif
 	}
 
 	for (;;) {
