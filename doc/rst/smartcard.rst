@@ -15,12 +15,14 @@ if you accepted it on this computer, because its code runs with your rights:
 
 - When you open a database that names a new library, XCA shows its full path and
   asks. The answer *No* is the default and is not remembered. Adding a library in
-  the Options dialog accepts it, too.
+  the Options dialog accepts it, too, also if you leave the dialog with *Cancel*.
+  After three times *No* XCA skips the other new libraries of this database.
 - The command line does not ask. It skips the library with the warning
   ``token_library_not_accepted``. ``bxc-pki token-library-accept <absolute path>``
   accepts it.
 - Only absolute paths are loaded, never a library of the current directory
-  (warning ``token_library_refused``).
+  (warning ``token_library_refused``). The portable Windows application stores the
+  paths below its own directory without that directory.
 
 So whoever uses a token accepts its library once per computer, and once more when
 the path leads to another file, e.g. because a link points to a new version. The

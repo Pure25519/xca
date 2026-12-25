@@ -94,7 +94,8 @@ accepted it on this computer; the content of a database never decides that.
   nothing and prints no result document. The options dialog and the question of XCA write the same
   list: `pkcs11-libraries.json` in the data directory of the user (Linux:
   `~/.local/share/de.hohnstaedt.xca/`), readable by the owner only. To withdraw a library, remove its
-  path there. On Linux and macOS, a list that somebody else can write is ignored. The portable
+  path there. A damaged list, and on Linux and macOS one that somebody else can write,
+  accepts nothing and is not overwritten (`write_failed`): correct or remove it. The portable
   Windows application keeps the list in its own `settings` directory, so there it belongs to the
   medium and not to the computer.
 - What is accepted and loaded is the canonical path: a link is followed first, so a link that leads

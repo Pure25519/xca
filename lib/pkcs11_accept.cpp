@@ -56,7 +56,7 @@ QString AcceptedLibraries::canonical(const QString &name)
 		return QDir::cleanPath(path);
 #endif
 	path = QFileInfo(path).canonicalFilePath();
-	if (path.isEmpty())
+	if (path.isEmpty() || !QFileInfo(path).isFile())
 		throw serviceError("token_library_missing", QObject::tr(
 			"The PKCS#11 library '%1' does not exist")
 			.arg(printable(name)));
@@ -65,11 +65,13 @@ QString AcceptedLibraries::canonical(const QString &name)
 
 /* An unreadable list accepts nothing. The same for one that another user
  * owns or may write. */
-QStringList AcceptedLibraries::read()
+QStringList AcceptedLibraries::read(bool *usable)
 {
 	QStringList libs;
 	QFile f(fileName());
 
+	if (usable)
+		*usable = !f.exists();
 	if (f.fileName().isEmpty() || !f.open(QIODevice::ReadOnly))
 		return libs;
 #if !defined(Q_OS_WIN32)
@@ -84,6 +86,8 @@ QStringList AcceptedLibraries::read()
 	QJsonObject o = QJsonDocument::fromJson(f.readAll()).object();
 	if (o["version"].toInt() != 1)
 		return libs;
+	if (usable)
+		*usable = true;
 	for (const QJsonValue &v : o["libraries"].toArray()) {
 		if (v.isString())
 			libs << v.toString();
@@ -98,7 +102,8 @@ bool AcceptedLibraries::contains(const QString &path)
 
 void AcceptedLibraries::add(const QString &path)
 {
-	QStringList libs = read();
+	bool usable;
+	QStringList libs = read(&usable);
 	QString file = fileName();
 
 	if (path.isEmpty() || libs.contains(path))
@@ -107,13 +112,11 @@ void AcceptedLibraries::add(const QString &path)
 		throw serviceError("write_failed", QObject::tr(
 			"There is no settings directory to store the accepted "
 			"PKCS#11 library in"));
-#if !defined(Q_OS_WIN32)
-	/* e.g. sudo with the home directory of the user */
-	QFileInfo old(file);
-	if (old.exists() && old.ownerId() != geteuid())
+	if (!usable)
 		throw serviceError("write_failed", QObject::tr(
-			"The file '%1' belongs to another user").arg(file));
-#endif
+			"The list of accepted PKCS#11 libraries '%1' is damaged, "
+			"or another user owns it or can write it. Correct or "
+			"remove it").arg(file));
 	libs << path;
 	QDir().mkpath(QFileInfo(file).path());
 #if defined(Q_OS_WIN32)
@@ -137,7 +140,7 @@ QString AcceptedLibraries::printable(const QString &path)
 		if (c.isPrint() && (!c.isSpace() || c == ' '))
 			s += c;
 		else
-			s += QString("\\u%1").arg(c.unicode(), 4, 16,
+			s += QString("\\u%1").arg((uint)c.unicode(), 4, 16,
 						QChar('0'));
 	}
 	return s;

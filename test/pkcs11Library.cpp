@@ -22,6 +22,9 @@
 #include "lib/pkcs11_accept.h"
 #include "lib/settings.h"
 #include "widgets/MainWindow.h"
+#include "ui_Options.h"
+#include "ui_SearchPkcs11.h"
+#include "widgets/Options.h"
 #include "widgets/XcaWarning.h"
 
 #include "main.h"
@@ -171,11 +174,10 @@ void test_main::acceptedLibraryLoaded()
 	xcaWarning::setGui(new xcaWarningGui());
 	pkcs11::libraries.load("0:" + copy);
 	pkcs11::libraries.load("1:" + copy);
-	QModelIndex row = pkcs11::libraries.index(0);
-	QCOMPARE(driver.texts.size(), 2);
+	int asked = driver.texts.size();
 	/* ticking it is a wish of the user: asked, No leaves it unticked */
 	pkcs11::libraries.load("0:" + copy);
-	row = pkcs11::libraries.index(0);
+	QModelIndex row = pkcs11::libraries.index(0);
 	bool ticked = pkcs11::libraries.setData(row, Qt::Checked,
 						Qt::CheckStateRole);
 	QString no = pkcs11::libraries.getPkcs11Provider();
@@ -185,6 +187,7 @@ void test_main::acceptedLibraryLoaded()
 						Qt::CheckStateRole);
 	bool loadedYes = marker.loaded();
 	xcaWarning::setGui(new xcaWarningCore());
+	QCOMPARE(asked, 2);
 	QVERIFY(!ticked && !loadedNo);
 	QCOMPARE(no, "0:" + copy);
 	QVERIFY(tickedYes && loadedYes);
@@ -206,11 +209,27 @@ void test_main::optionsAcceptLibrary()
 	QVERIFY(!marker.loaded());
 	QCOMPARE(pkcs11::libraries.rowCount(), 1);
 
-	pkcs11_lib *l = pkcs11::libraries.add_lib(PKCS11_MARKER);
-	QVERIFY(l && l->filename() == PKCS11_MARKER);
+	Options *dlg = new Options(mainwin);
+	QTimer::singleShot(0, dlg, [dlg]() {
+		QMetaObject::invokeMethod(dlg, "addLib",
+				Q_ARG(QString, PKCS11_MARKER));
+		/* refused with an error, the dialog goes on */
+		QMetaObject::invokeMethod(dlg, "addLib",
+				Q_ARG(QString, "local.so"));
+		dlg->accept();
+	});
+	xcaWarning::setGui(new xcaWarningGui());
+	int r = dlg->exec();
+	xcaWarning::setGui(new xcaWarningCore());
+	delete dlg;
+	pkcs11::libraries.load(Settings["pkcs11path"]);
+	QCOMPARE(r, (int)QDialog::Accepted);
+	/* the question of the open and the refusal of local.so */
+	QCOMPARE(driver.texts.size(), 2);
+	QVERIFY(driver.texts.last().contains("local.so"));
 	QVERIFY(marker.loaded());
 	QCOMPARE(pkcs11::libraries.rowCount(), 1);
-	QCOMPARE(driver.texts.size(), 1);
+	QCOMPARE(driver.texts.size(), 2);
 
 	QString code;
 	try {
@@ -223,7 +242,7 @@ void test_main::optionsAcceptLibrary()
 
 	QVERIFY(reopenWith(pwdialog, "1:" PKCS11_MARKER));
 	QVERIFY(marker.loaded());
-	QCOMPARE(driver.texts.size(), 1);
+	QCOMPARE(driver.texts.size(), 2);
 	QFile::remove(AcceptedLibraries::fileName());
 }
 

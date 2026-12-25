@@ -20,7 +20,9 @@
 
 class AcceptedLibraries
 {
-	static QStringList read();
+	/* usable: false if there is a list, but it is damaged or another
+	 * user can write it: it accepts nothing and is not overwritten */
+	static QStringList read(bool *usable = nullptr);
 
   public:
 	AcceptedLibraries() = delete;

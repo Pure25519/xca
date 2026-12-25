@@ -10,6 +10,7 @@
 #include <memory>
 
 #include <QDateTime>
+#include <QDir>
 #include <QJsonArray>
 
 #include <openssl/evp.h>
@@ -771,10 +772,14 @@ static void cmdQueryShow(CommandContext &ctx)
  * database and no result document */
 static void cmdTokenLibraryAccept(CommandContext &ctx)
 {
-	QString path;
+	QString path, name = ctx.opts.args().value(0);
 
 	try {
-		path = AcceptedLibraries::canonical(ctx.opts.args().value(0));
+		/* portable: a relative name would mean the program directory */
+		if (QDir::isRelativePath(name))
+			throw serviceError("token_library_refused", QObject::tr(
+				"The path of the library must be absolute"));
+		path = AcceptedLibraries::canonical(name);
 	} catch (serviceError &err) {
 		throw usageError(err.code, err.getString());
 	}
