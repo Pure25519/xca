@@ -53,16 +53,15 @@ class test_service_damaged_extensions : public ServiceTestCase
 	static QByteArray cert(X509_EXTENSION *ext, const char *cn = "damaged",
 			bool ca = false);
 	static QByteArray request(X509_EXTENSION *ext, X509_ATTRIBUTE *att);
-	/* imports pem; a stored object is read afterwards, also from the
-	 * reopened database */
-	void importAndRead(const QByteArray &pem);
+	/* imports each PEM on its own; the stored objects are read
+	 * afterwards, also from the reopened database. All values of one
+	 * extension share a database: opening one is what takes time */
+	void importAndRead(const QMap<QString, QByteArray> &pems);
 	template <class Db, class Pki> void readAll();
 
   private slots:
-	void certificate_data();
-	void certificate();
-	void csr_data();
-	void csr();
+	void extension_data();
+	void extension();
 	void crl_data();
 	void crl();
 	void csrAttribute_data();
@@ -188,32 +187,37 @@ template <class Db, class Pki> void test_service_damaged_extensions::readAll()
 		readObject(p, db->getAllHeaders());
 }
 
-void test_service_damaged_extensions::importAndRead(const QByteArray &pem)
+void test_service_damaged_extensions::importAndRead(
+				const QMap<QString, QByteArray> &pems)
 {
-	ImportSpec spec;
-	spec.data = pem;
-	spec.dataName = "damaged.pem";
-	QString error;
-	try {
-		if (Database.importItems(ctx, spec).created.isEmpty())
-			error = "nothing imported";
-	} catch (errorEx &err) {
-		error = err.getString();
-		QVERIFY(!error.isEmpty());
-	}
-	if (!error.isEmpty()) {
+	int stored = 0;
+	for (auto i = pems.begin(); i != pems.end(); ++i) {
+		qInfo() << "import" << i.key();
+		ImportSpec spec;
+		spec.data = i.value();
+		spec.dataName = "damaged.pem";
+		bool refused = false;
+		try {
+			refused = Database.importItems(ctx, spec).created
+							.isEmpty();
+		} catch (errorEx &err) {
+			refused = true;
+			QVERIFY2(!err.getString().isEmpty(), CCHAR(i.key()));
+		}
+		if (!refused)
+			stored++;
 		/* refused: the message names the file, nothing is stored */
 		for (const QString &m : ServiceViolations::take())
-			QVERIFY2(m.contains("damaged.pem"), CCHAR(m));
-		QCOMPARE(Store.getAll<pki_base>().size(), 0);
-		return;
+			QVERIFY2(refused && m.contains("damaged.pem"),
+				CCHAR(i.key() + ": " + m));
+		QCOMPARE(Store.getAll<pki_base>().size(), stored);
 	}
 	try {
 		readAll<db_x509, pki_x509>();
 		readAll<db_x509req, pki_x509req>();
 		readAll<db_crl, pki_crl>();
 		reopenDatabase();
-		QCOMPARE(Store.getAll<pki_base>().size(), 1);
+		QCOMPARE(Store.getAll<pki_base>().size(), stored);
 		readAll<db_x509, pki_x509>();
 		readAll<db_x509req, pki_x509req>();
 		readAll<db_crl, pki_crl>();
@@ -255,67 +259,45 @@ static const QList<int> &decodedNids()
 	return n;
 }
 
-static void extensionRows()
+
+void test_service_damaged_extensions::extension_data()
 {
 	QTest::addColumn<int>("nid");
-	QTest::addColumn<QByteArray>("value");
 	for (int nid : decodedNids()) {
-		for (auto i = damagedValues().begin();
-				i != damagedValues().end(); ++i)
-			QTest::addRow("%s %s", OBJ_nid2sn(nid),
-				CCHAR(i.key())) << nid << i.value();
+		QTest::addRow("%s", OBJ_nid2sn(nid)) << nid;
 	}
 }
 
-void test_service_damaged_extensions::certificate_data()
-{
-	extensionRows();
-}
-
-void test_service_damaged_extensions::certificate()
+void test_service_damaged_extensions::extension()
 {
 	QFETCH(int, nid);
-	QFETCH(QByteArray, value);
-	importAndRead(cert(raw(nid, value)));
+	QMap<QString, QByteArray> pems;
+	const QMap<QString, QByteArray> &v = damagedValues();
+	for (auto i = v.begin(); i != v.end(); ++i) {
+		pems["certificate, " + i.key()] = cert(raw(nid, i.value()));
+		pems["request, " + i.key()] = request(raw(nid, i.value()),
+							nullptr);
+	}
+	importAndRead(pems);
 }
 
-void test_service_damaged_extensions::csr_data()
-{
-	extensionRows();
-}
 
-void test_service_damaged_extensions::csr()
-{
-	QFETCH(int, nid);
-	QFETCH(QByteArray, value);
-	importAndRead(request(raw(nid, value), nullptr));
-}
 
 void test_service_damaged_extensions::crl_data()
 {
 	QTest::addColumn<int>("nid");
 	QTest::addColumn<bool>("entry");
-	QTest::addColumn<QByteArray>("value");
-	for (auto i = damagedValues().begin(); i != damagedValues().end(); ++i) {
-		for (int nid : { NID_crl_number, NID_delta_crl,
-				NID_authority_key_identifier,
-				NID_issuing_distribution_point })
-			QTest::addRow("%s %s", OBJ_nid2sn(nid), CCHAR(i.key()))
-				<< nid << false << i.value();
-		for (int nid : { NID_crl_reason, NID_invalidity_date,
-				NID_certificate_issuer })
-			QTest::addRow("entry %s %s", OBJ_nid2sn(nid),
-				CCHAR(i.key())) << nid << true << i.value();
-	}
+	for (int nid : { NID_crl_number, NID_delta_crl,
+			NID_authority_key_identifier,
+			NID_issuing_distribution_point })
+		QTest::addRow("%s", OBJ_nid2sn(nid)) << nid << false;
+	for (int nid : { NID_crl_reason, NID_invalidity_date,
+			NID_certificate_issuer })
+		QTest::addRow("entry %s", OBJ_nid2sn(nid)) << nid << true;
 }
 
-void test_service_damaged_extensions::crl()
+static QByteArray crlPem(X509_EXTENSION *ext, bool entry)
 {
-	QFETCH(int, nid);
-	QFETCH(bool, entry);
-	QFETCH(QByteArray, value);
-
-	X509_EXTENSION *ext = raw(nid, value);
 	X509_CRL *c = X509_CRL_new();
 	X509_NAME *n = testName("damaged CRL");
 	ASN1_TIME *t = X509_gmtime_adj(nullptr, 0);
@@ -342,25 +324,26 @@ void test_service_damaged_extensions::crl()
 	X509_EXTENSION_free(ext);
 	ASN1_INTEGER_free(serial);
 	ASN1_TIME_free(t);
-	importAndRead(pem.byteArray());
+	return pem.byteArray();
+}
+
+void test_service_damaged_extensions::crl()
+{
+	QFETCH(int, nid);
+	QFETCH(bool, entry);
+	QMap<QString, QByteArray> pems;
+	const QMap<QString, QByteArray> &v = damagedValues();
+	for (auto i = v.begin(); i != v.end(); ++i)
+		pems[i.key()] = crlPem(raw(nid, i.value()), entry);
+	importAndRead(pems);
 }
 
 void test_service_damaged_extensions::csrAttribute_data()
 {
 	QTest::addColumn<int>("nid");
-	QTest::addColumn<int>("type");
 	for (int nid : { NID_pkcs9_challengePassword,
-			NID_pkcs9_unstructuredName, NID_pkcs9_contentType }) {
-		QTest::addRow("%s NULL", OBJ_nid2sn(nid)) << nid << V_ASN1_NULL;
-		QTest::addRow("%s BOOLEAN", OBJ_nid2sn(nid))
-			<< nid << V_ASN1_BOOLEAN;
-		QTest::addRow("%s OBJECT", OBJ_nid2sn(nid))
-			<< nid << V_ASN1_OBJECT;
-		QTest::addRow("%s INTEGER", OBJ_nid2sn(nid))
-			<< nid << V_ASN1_INTEGER;
-		QTest::addRow("%s SEQUENCE", OBJ_nid2sn(nid))
-			<< nid << V_ASN1_SEQUENCE;
-	}
+			NID_pkcs9_unstructuredName, NID_pkcs9_contentType })
+		QTest::addRow("%s", OBJ_nid2sn(nid)) << nid;
 }
 
 /* an ASN1_TYPE of type; the caller frees it */
@@ -382,47 +365,41 @@ static ASN1_TYPE *anyValue(int type)
 void test_service_damaged_extensions::csrAttribute()
 {
 	QFETCH(int, nid);
-	QFETCH(int, type);
+	QMap<QString, QByteArray> pems;
 
-	/* the value goes in as DER: set1_data() takes strings only */
-	ASN1_TYPE *v = anyValue(type);
-	QVERIFY(v);
-	QByteArray value = i2d_bytearray(I2D_VOID(i2d_ASN1_TYPE), v);
-	ASN1_TYPE_free(v);
-	ASN1_OBJECT *o = OBJ_nid2obj(nid);
-	QByteArray oid = i2d_bytearray(I2D_VOID(i2d_ASN1_OBJECT), o);
-	QByteArray set = QByteArray(1, 0x31) + char(value.size()) + value;
-	QByteArray der = QByteArray(1, 0x30) + char(oid.size() + set.size()) +
-			oid + set;
-	const unsigned char *p = (const unsigned char *)der.constData();
-	X509_ATTRIBUTE *att = d2i_X509_ATTRIBUTE(nullptr, &p, der.size());
-	QVERIFY(att);
+	for (int type : { V_ASN1_NULL, V_ASN1_BOOLEAN, V_ASN1_OBJECT,
+			V_ASN1_INTEGER, V_ASN1_SEQUENCE }) {
+		/* the value goes in as DER: set1_data() takes strings only */
+		ASN1_TYPE *v = anyValue(type);
+		QVERIFY(v);
+		QByteArray value = i2d_bytearray(I2D_VOID(i2d_ASN1_TYPE), v);
+		ASN1_TYPE_free(v);
+		ASN1_OBJECT *o = OBJ_nid2obj(nid);
+		QByteArray oid = i2d_bytearray(I2D_VOID(i2d_ASN1_OBJECT), o);
+		QByteArray set = QByteArray(1, 0x31) + char(value.size()) + value;
+		QByteArray der = QByteArray(1, 0x30) + char(oid.size() + set.size()) +
+				oid + set;
+		const unsigned char *p = (const unsigned char *)der.constData();
+		X509_ATTRIBUTE *att = d2i_X509_ATTRIBUTE(nullptr, &p, der.size());
+		QVERIFY(att);
 
-	QByteArray pem = request(nullptr, att);
-	importAndRead(pem);
-	pki_x509req req;
-	req.fromPEMbyteArray(pem, "attribute.pem");
-	/* the value as in the JSON report: '#' and its DER */
-	QCOMPARE(req.getAttribute(nid),
-		"#" + QString::fromLatin1(value.toHex()).toUpper());
+		QByteArray pem = request(nullptr, att);
+		pems[ASN1_tag2str(type)] = pem;
+		pki_x509req req;
+		req.fromPEMbyteArray(pem, "attribute.pem");
+		/* the value as in the JSON report: '#' and its DER */
+		QCOMPARE(req.getAttribute(nid),
+			"#" + QString::fromLatin1(value.toHex()).toUpper());
+	}
+	importAndRead(pems);
 }
 
 void test_service_damaged_extensions::otherName_data()
 {
 	QTest::addColumn<int>("nid");
-	QTest::addColumn<int>("type");
 	for (int nid : { NID_subject_alt_name, NID_issuer_alt_name,
-			NID_name_constraints }) {
-		QTest::addRow("%s NULL", OBJ_nid2sn(nid)) << nid << V_ASN1_NULL;
-		QTest::addRow("%s BOOLEAN", OBJ_nid2sn(nid))
-			<< nid << V_ASN1_BOOLEAN;
-		QTest::addRow("%s OBJECT", OBJ_nid2sn(nid))
-			<< nid << V_ASN1_OBJECT;
-		QTest::addRow("%s SEQUENCE", OBJ_nid2sn(nid))
-			<< nid << V_ASN1_SEQUENCE;
-		QTest::addRow("%s UTF8String", OBJ_nid2sn(nid))
-			<< nid << V_ASN1_UTF8STRING;
-	}
+			NID_name_constraints })
+		QTest::addRow("%s", OBJ_nid2sn(nid)) << nid;
 }
 
 /* GCONFINJECT-3: also valid certificates have an otherName that is no
@@ -430,47 +407,51 @@ void test_service_damaged_extensions::otherName_data()
 void test_service_damaged_extensions::otherName()
 {
 	QFETCH(int, nid);
-	QFETCH(int, type);
+	QMap<QString, QByteArray> pems;
 
-	GENERAL_NAME *g = GENERAL_NAME_new();
-	GENERAL_NAME_set0_othername(g, OBJ_txt2obj("1.2.3.4", 1),
-			anyValue(type));
-	X509_EXTENSION *ext;
-	if (nid == NID_name_constraints) {
-		NAME_CONSTRAINTS *nc = NAME_CONSTRAINTS_new();
-		GENERAL_SUBTREE *st = GENERAL_SUBTREE_new();
-		GENERAL_NAME_free(st->base);
-		st->base = g;
-		nc->permittedSubtrees = sk_GENERAL_SUBTREE_new_null();
-		sk_GENERAL_SUBTREE_push(nc->permittedSubtrees, st);
-		ext = X509V3_EXT_i2d(nid, 0, nc);
-		NAME_CONSTRAINTS_free(nc);
-	} else {
-		GENERAL_NAMES *names = sk_GENERAL_NAME_new_null();
-		sk_GENERAL_NAME_push(names, g);
-		ext = X509V3_EXT_i2d(nid, 0, names);
-		GENERAL_NAMES_free(names);
+	for (int type : { V_ASN1_NULL, V_ASN1_BOOLEAN, V_ASN1_OBJECT,
+			V_ASN1_SEQUENCE, V_ASN1_UTF8STRING }) {
+		GENERAL_NAME *g = GENERAL_NAME_new();
+		GENERAL_NAME_set0_othername(g, OBJ_txt2obj("1.2.3.4", 1),
+				anyValue(type));
+		X509_EXTENSION *ext;
+		if (nid == NID_name_constraints) {
+			NAME_CONSTRAINTS *nc = NAME_CONSTRAINTS_new();
+			GENERAL_SUBTREE *st = GENERAL_SUBTREE_new();
+			GENERAL_NAME_free(st->base);
+			st->base = g;
+			nc->permittedSubtrees = sk_GENERAL_SUBTREE_new_null();
+			sk_GENERAL_SUBTREE_push(nc->permittedSubtrees, st);
+			ext = X509V3_EXT_i2d(nid, 0, nc);
+			NAME_CONSTRAINTS_free(nc);
+		} else {
+			GENERAL_NAMES *names = sk_GENERAL_NAME_new_null();
+			sk_GENERAL_NAME_push(names, g);
+			ext = X509V3_EXT_i2d(nid, 0, names);
+			GENERAL_NAMES_free(names);
+		}
+		QVERIFY(ext);
+		const ASN1_OCTET_STRING *s = X509_EXTENSION_get_data(ext);
+		QByteArray want((const char *)ASN1_STRING_get0_data(s),
+				ASN1_STRING_get_length(s));
+		QByteArray pem = cert(ext);
+		pems[ASN1_tag2str(type)] = pem;
+
+		pki_x509 crt;
+		crt.fromPEMbyteArray(pem, "othername.pem");
+		extList notPorted;
+		TemplateSpec t = TemplateSpec::fromObject(&crt, &notPorted);
+		QCOMPARE(notPorted.size(), 0);
+		QString text = t.extensions.advanced + t.extensions.subjectAltName +
+				t.extensions.issuerAltName;
+		if (type == V_ASN1_UTF8STRING && nid != NID_name_constraints)
+			QVERIFY2(text.contains("otherName:"), CCHAR(text));
+		else if (type != V_ASN1_UTF8STRING && type != V_ASN1_SEQUENCE)
+			QVERIFY2(text.remove(':').contains(
+				QString::fromLatin1(want.toHex()), Qt::CaseInsensitive),
+				CCHAR(text));
 	}
-	QVERIFY(ext);
-	const ASN1_OCTET_STRING *s = X509_EXTENSION_get_data(ext);
-	QByteArray want((const char *)ASN1_STRING_get0_data(s),
-			ASN1_STRING_get_length(s));
-	QByteArray pem = cert(ext);
-	importAndRead(pem);
-
-	pki_x509 crt;
-	crt.fromPEMbyteArray(pem, "othername.pem");
-	extList notPorted;
-	TemplateSpec t = TemplateSpec::fromObject(&crt, &notPorted);
-	QCOMPARE(notPorted.size(), 0);
-	QString text = t.extensions.advanced + t.extensions.subjectAltName +
-			t.extensions.issuerAltName;
-	if (type == V_ASN1_UTF8STRING && nid != NID_name_constraints)
-		QVERIFY2(text.contains("otherName:"), CCHAR(text));
-	else if (type != V_ASN1_UTF8STRING && type != V_ASN1_SEQUENCE)
-		QVERIFY2(text.remove(':').contains(
-			QString::fromLatin1(want.toHex()), Qt::CaseInsensitive),
-			CCHAR(text));
+	importAndRead(pems);
 }
 
 /* A basicConstraints that does not decode makes no CA */
@@ -607,7 +588,7 @@ void test_service_damaged_extensions::longOid()
 	QJsonArray exts = JsonReport::certificate(&crt)["extensions"].toArray();
 	QCOMPARE(exts.size(), 1);
 	QCOMPARE(exts[0].toObject()["oid"].toString(), want);
-	importAndRead(pem);
+	importAndRead({ { "long OID", pem } });
 }
 
 XCA_SERVICE_TEST_MAIN(test_service_damaged_extensions)
