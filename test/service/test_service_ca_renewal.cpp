@@ -773,13 +773,17 @@ void test_service_ca_renewal::movedAssignmentsAreAudited()
  * the issuer keep holding (review D1, BTD-345) */
 void test_service_ca_renewal::damagedGenerationDoesNotBypass()
 {
-	pki_x509 *ca = issue(caSpec("Guarded Root"));
+	pki_x509 *root = issue(caSpec("Guarded Root"));
+	QVERIFY(root);
+	/* a sub CA: a self-named certificate that is no root is skipped
+	 * anyway */
+	pki_x509 *ca = issue(caSpec("Guarded Sub", root));
 	QVERIFY(ca);
 	policy(ca, labOnly);
 	pki_x509 *leaf = issue(leafSpec("guarded leaf", ca, "a.lab.example"));
 	QVERIFY(leaf);
 	/* newer than ca, no key usage, a subjectAltName of NULL */
-	pki_x509 *damaged = reissued(ca, ca, [](X509 *x) {
+	pki_x509 *damaged = reissued(ca, root, [](X509 *x) {
 		X509_EXTENSION_free(X509_delete_ext(x,
 			X509_get_ext_by_NID(x, NID_key_usage, -1)));
 		ASN1_OCTET_STRING *value = ASN1_OCTET_STRING_new();
@@ -806,7 +810,7 @@ void test_service_ca_renewal::damagedGenerationDoesNotBypass()
 	QCOMPARE(renewed->getSigner(), ca);
 
 	/* a healthy generation takes over before the damaged one */
-	pki_x509 *next = reissued(ca, ca);
+	pki_x509 *next = reissued(ca, root);
 	QVERIFY(next);
 	QCOMPARE(IssuerState::heir(ca), next->getSqlItemId());
 	certs()->deleteItems(ctx, { ca, next });
