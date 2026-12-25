@@ -78,6 +78,29 @@ QList<QVariant> IssuerState::ids(const pki_x509 *ca)
 	return list;
 }
 
+QVariant IssuerState::heir(const pki_x509 *ca, bool *signs)
+{
+	QVariant first;
+	XSqlQuery q;
+	if (signs)
+		*signs = false;
+	SQL_PREPARE(q, "SELECT ca FROM certs WHERE item=?");
+	foreach(const QVariant &id, ids(ca)) {
+		if (id.toULongLong() == ca->getSqlItemId().toULongLong())
+			continue;
+		q.bindValue(0, id);
+		q.exec();
+		if (q.next() && q.value(0).toInt()) {
+			if (signs)
+				*signs = true;
+			return id;
+		}
+		if (!first.isValid())
+			first = id;
+	}
+	return first;
+}
+
 QList<pki_x509 *> IssuerState::generations(const pki_x509 *ca)
 {
 	QList<pki_x509 *> list;

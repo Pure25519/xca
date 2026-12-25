@@ -39,6 +39,27 @@ CertExtend::CertExtend(QWidget *parent, pki_x509 *s)
 	notAfter->setEndDate(true);
 }
 
+void CertExtend::setSignKey(pki_key *key)
+{
+	hashAlgo->setupHashes(key->possibleHashNids());
+	hashAlgo->setDefaultHash();
+	/* a configured default the key does not offer leaves the first
+	 * entry of the box: never preselect SHA-1 or MD5. A token that
+	 * offers nothing else keeps it shown and the service refuses it
+	 * (signature_hash_not_allowed) */
+	if (hashAlgo->current().isInsecure())
+		hashAlgo->setCurrent(digest::getBuiltinDefault());
+}
+
+digest CertExtend::hashFor(const pki_key *key) const
+{
+	if (key && key->digestLess())
+		return digest(QString());
+	digest d = hashAlgo->current();
+	/* empty after a key without a digest */
+	return d.MD() ? d : digest::getDefault();
+}
+
 void CertExtend::on_applyTime_clicked()
 {
 	notAfter->setDiff(notBefore, validNumber->text().toInt(),
@@ -145,13 +166,14 @@ void CertTreeView::renewal(QModelIndexList indexes)
 
 	try {
 		oldcert = db_base::fromIndex<pki_x509>(idx);
-		if (!oldcert || !(signer = oldcert->getSigner()) ||
+		if (!oldcert || !(signer = RenewalSpec::issuerOf(oldcert)) ||
 				!(signkey = signer->getRefKey()) ||
 				signkey->isPubKey())
 			return;
 		bool renew_myself = signer == oldcert;
 		dlg = new CertExtend(NULL, renew_myself ? NULL : signer);
 		dlg->revoke->setEnabled(!renew_myself);
+		dlg->setSignKey(signkey);
 		if (!dlg->exec()) {
 			delete dlg;
 			return;
@@ -175,7 +197,8 @@ void CertTreeView::renewal(QModelIndexList indexes)
 				spec.notAfter.setUndefined();
 			else
 				spec.notAfter = dlg->notAfter->getDate();
-			spec.hashAlgo = oldcert->getDigest();
+			pki_x509 *s = RenewalSpec::issuerOf(oldcert);
+			spec.hashAlgo = dlg->hashFor(s ? s->getRefKey() : nullptr);
 			spec.keepSerial = dlg->keepSerial->isChecked();
 			specs << spec;
 		}

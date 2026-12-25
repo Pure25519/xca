@@ -176,23 +176,48 @@ QSqlError pki_x509::deleteSqlData()
 		if (e.isValid())
 			return e;
 	}
-	/* the profiles and policies assigned to it as a CA (BTD-167) */
+	/* another generation of the issuer keeps the assignments (BTD-344)
+	 * and, if it may sign one, the CRLs (BTD-342) */
+	bool signs = false;
+	QVariant next = IssuerState::heir(this, &signs);
+	/* the profiles and policies assigned to it as a CA (BTD-167): they
+	 * are the issuer's, so they move as long as a generation is left */
+	if (next.isValid()) {
+		SQL_PREPARE(q, "SELECT a.kind, a.name FROM assignments a "
+			"WHERE a.owner_type='ca' AND a.owner=? AND NOT EXISTS "
+			"(SELECT 1 FROM assignments b WHERE "
+			"b.owner_type='ca' AND b.owner=? AND "
+			"b.kind=a.kind AND b.name=a.name)");
+		q.bindValue(0, sqlItemId.toString());
+		q.bindValue(1, next.toString());
+		q.exec();
+		e = q.lastError();
+		if (e.isValid())
+			return e;
+		QList<QPair<QString, QString> > moved;
+		while (q.next())
+			moved << qMakePair(q.value(0).toString(),
+					q.value(1).toString());
+		SQL_PREPARE(q, "INSERT INTO assignments (owner_type, owner, "
+			"kind, name) VALUES ('ca', ?, ?, ?)");
+		for (const auto &m : moved) {
+			q.bindValue(0, next.toString());
+			q.bindValue(1, m.first);
+			q.bindValue(2, m.second);
+			q.exec();
+			e = q.lastError();
+			if (e.isValid())
+				return e;
+		}
+	}
 	SQL_PREPARE(q, "DELETE FROM assignments WHERE owner_type='ca' AND owner=?");
 	q.bindValue(0, sqlItemId.toString());
 	q.exec();
 	e = q.lastError();
 	if (e.isValid())
 		return e;
-	/* another generation of the issuer keeps the CRLs (BTD-342) */
-	QVariant next;
-	foreach(pki_x509 *g, IssuerState::generations(this)) {
-		if (g != this && g->isCA()) {
-			next = g->getSqlItemId();
-			break;
-		}
-	}
 	SQL_PREPARE(q, "UPDATE crls SET issuer=? WHERE issuer=?");
-	q.bindValue(0, next);
+	q.bindValue(0, signs ? next : QVariant());
 	q.bindValue(1, sqlItemId);
 	q.exec();
 	e = q.lastError();
