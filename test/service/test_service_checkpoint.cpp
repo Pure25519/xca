@@ -34,6 +34,7 @@
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
 
+#include "lib/test_seams.h"
 #include "lib/BioByteArray.h"
 #include "lib/PwDialogCore.h"
 #include "lib/audit.h"
@@ -133,6 +134,7 @@ class test_service_checkpoint : public ServiceTestCase
 	void exportWithoutPassword();
 	void exportCountMatchesVerify();
 	void logReadInParts();
+	void writeDuringVerify();
 	void exportWithWrongPassword();
 	void noPasswordKeepsEntry();
 	void checkpointFailureAfterWrite();
@@ -1610,6 +1612,39 @@ void test_service_checkpoint::logReadInParts()
 		sql(QString("UPDATE audit_log SET actor='%1' WHERE seq=%2")
 			.arg(actor).arg(seq));
 	}
+}
+
+void test_service_checkpoint::writeDuringVerify()
+{
+	/* Another process revokes a certificate and rotates the audit key
+	 * between the read of the log and that of the two tables: no
+	 * unaudited revocation and no missing checkpoint (BTD-156) */
+	appendSample(3);
+	AuditLog::checkpoint(ctx);
+	int before = AuditLog::entries().size();
+	int runs = 0;
+	TestSeams::duringAuditVerify = [&]() {
+		if (runs++)
+			return;
+		forgeEntry(AuditLog::actionRevocationBaseline, "1", {
+			{ "ca_id", 1 }, { "serial", "0345" },
+			{ "revocation_date", "2026-01-01T00:00:00Z" },
+			{ "reason_bit", 0 } });
+		sql("INSERT INTO revocations (caId, serial, date, reasonBit) "
+			"VALUES (1, '0345', '20260101000000Z', 0)");
+		AuditLog::rotateKey(ctx);
+	};
+	AuditVerifyResult r;
+	QString code = errorCode([&]() { r = AuditLog::verify(); });
+	TestSeams::duringAuditVerify = nullptr;
+	QCOMPARE(code, QString());
+	/* the tables were read again */
+	QCOMPARE(runs, 2);
+	QVERIFY2(r.ok(), r.toJson().constData());
+	QCOMPARE(r.unauditedRevocations, qint64(0));
+	QCOMPARE(int(r.auditKeys.size()), 2);
+	QVERIFY(r.entries > before);
+	QCOMPARE(r.entries, qint64(AuditLog::entries().size()));
 }
 
 void test_service_checkpoint::exportWithWrongPassword()

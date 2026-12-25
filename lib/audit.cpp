@@ -4,6 +4,7 @@
  */
 
 #include "audit.h"
+#include "test_seams.h"
 #include "audit_key.h"
 #include "database_model.h"
 #include "asn1time.h"
@@ -1611,6 +1612,10 @@ AuditVerifyResult AuditLog::verify(const AuditVerifyPins &pins)
 		XSqlQuery q;
 		keys.clear();
 		revocations.clear();
+#ifdef BXC_PKI_TEST_SEAMS
+		if (TestSeams::duringAuditVerify)
+			TestSeams::duringAuditVerify();
+#endif
 		SQL_PREPARE(q, "SELECT key_id FROM audit_keys");
 		q.exec();
 		throwOnError(q);
