@@ -30,9 +30,7 @@ cd "$WORK" || exit 1
 P="$WORK/pki"
 DB="$WORK/server.xdb"
 export XCA_SERVER_DB_PASSWORD="Server-Db-Pw-304"
-# a range of its own: the server sets SO_REUSEPORT (cpp-httplib), so two
-# tests on one port would share its connections instead of failing
-PORT=$((40100 + $$ % 9000))
+PORT=$((26000 + $$ % 990))
 
 die() { echo "FAIL: $*" >&2; exit 1; }
 o() { "$OPENSSL" "$@" > /dev/null 2>&1 || die "openssl $1 failed"; }

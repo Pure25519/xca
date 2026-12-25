@@ -39,7 +39,7 @@ DB="$WORK/server.xdb"
 LOCK="$DB.lock"
 export XCA_SERVER_DB_PASSWORD="Server-Db-Pw-302"
 export XCA_DB_HOLD_PASSWORD="env:XCA_SERVER_DB_PASSWORD"
-PORT=$((20000 + ($$ + 7) % 20000))
+PORT=$((24000 + $$ % 990))
 PID=""
 HOLD=""
 fails=0
@@ -49,11 +49,13 @@ fail() { log "FAIL: $*"; fails=$((fails + 1)); }
 ok() { log "ok $*"; }
 cleanup() {
     [ -n "$PID" ] && kill -KILL "$PID" 2>/dev/null
-    for h in $HOLD; do kill -KILL "$h" 2>/dev/null; done
+    for h in $HOLD ${h:-}; do kill -KILL "$h" 2>/dev/null; done
 }
+# on every exit path, also when ctest ends the script
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
 die() {
     log "FAIL: $*"
-    cleanup
     exit 1
 }
 
@@ -247,7 +249,9 @@ stop_server
 
 # 8. and 9. other uids (BTD-315), as root with setpriv only
 if [ "$(id -u)" = 0 ] && [ -n "${SETPRIV:-}" ] && [ -x "$SETPRIV" ]; then
-    as1000() { "$SETPRIV" --reuid=1000 --regid=1000 --clear-groups "$@"; }
+    # not a shell function: $! of a background call has to be the program
+    # itself, else a kill leaves it running
+    as1000="$SETPRIV --reuid=1000 --regid=1000 --clear-groups"
     chmod -R a+rwX "$WORK"
     # 8. the lock file was made by root (a GUI run as root); the server
     #    as uid 1000 can lock it all the same
@@ -255,7 +259,7 @@ if [ "$(id -u)" = 0 ] && [ -n "${SETPRIV:-}" ] && [ -x "$SETPRIV" ]; then
     hold uid0 || die "db_hold as root: $(cat "$WORK/hold-uid0.err")"
     release_holds
     ls -l "$LOCK" > "$WORK/lock-owner.txt"
-    as1000 "$SERVER" --config "$WORK/xca-server.json" \
+    $as1000 "$SERVER" --config "$WORK/xca-server.json" \
         > "$WORK/server-uid1000.out" 2> "$WORK/server-uid1000.err" &
     PID=$!
     up=0
@@ -284,7 +288,7 @@ if [ "$(id -u)" = 0 ] && [ -n "${SETPRIV:-}" ] && [ -x "$SETPRIV" ]; then
     cp "$DB" "$WORK/ro/ro.xdb"
     chmod 666 "$WORK/ro/ro.xdb"
     chmod 755 "$WORK/ro"
-    as1000 "$DB_HOLD" "$WORK/ro/ro.xdb" > "$WORK/hold-ro.out" 2> "$WORK/hold-ro.err" &
+    $as1000 "$DB_HOLD" "$WORK/ro/ro.xdb" > "$WORK/hold-ro.out" 2> "$WORK/hold-ro.err" &
     h=$!
     for _ in $(seq 1 30); do
         grep -q '^open$' "$WORK/hold-ro.out" 2> /dev/null && break
@@ -312,6 +316,5 @@ else
     fail "xca-server after the holders exited: $(cat "$WORK/server-final.err")"
 fi
 
-cleanup
 [ "$fails" -eq 0 ] || { log "FAIL: $fails check(s)"; exit 1; }
 log "ok: database lock"
