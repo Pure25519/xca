@@ -1167,8 +1167,8 @@ pki_x509 *db_x509::issue(const IssuanceSpec &spec, AuditParams &params,
 	/* a faulty stored policy ends it here: the audit entry names it */
 	if (!policyNames.isEmpty())
 		params.set("policies", policyNames.join(","));
-	for (const Policy &p : ProfileStore::policiesFor(spec.signer,
-				spec.profileVersion ? spec.profile : QString())) {
+	for (const QString &name : policyNames) {
+		Policy p = ProfileStore::policy(name);
 		bool known = false;
 		for (const Policy &q : named.policies)
 			known |= q.id == p.id;

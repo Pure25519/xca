@@ -11,7 +11,6 @@
 #include <QJsonDocument>
 #include <QMap>
 #include <QRegularExpression>
-#include <QStringDecoder>
 #include <QSet>
 
 #include <openssl/err.h>
@@ -317,12 +316,11 @@ struct Name {
 	NameForm normal{};
 };
 
-/* UTF-8 as it is: QString::fromUtf8() drops a leading U+FEFF */
+/* UTF-8 as it is: QString::fromUtf8() drops a leading U+FEFF, so it gets a
+ * character in front */
 QString decode(const char *utf8, int len)
 {
-	return QStringDecoder(QStringDecoder::Utf8,
-		QStringDecoder::Flag::ConvertInitialBom).decode(
-		QByteArrayView(utf8, len));
+	return QString::fromUtf8("x" + QByteArray(utf8, len)).mid(1);
 }
 
 QString ia5(const ASN1_IA5STRING *s)
@@ -418,8 +416,7 @@ bool same(const QString &a, const QString &b, bool deny)
 bool patternMatch(const QString &pattern, const QString &value, bool deny)
 {
 	return fullMatch(pattern, value, deny, false) ||
-		(deny && (fullMatch(pattern, value, deny, true) ||
-			  fullMatch(pattern, compatible(value), deny, true)));
+		(deny && fullMatch(pattern, compatible(value), deny, true));
 }
 
 /* The rule values of hosts are normal forms (Policy::fromJson()) */
@@ -482,11 +479,6 @@ bool uriMatch(const QJsonObject &r, const NameForm &uri, bool deny)
 {
 	QString type = r["type"].toString();
 	QString value = r["value"].toString();
-	/* sip:evil.com, mailto:, file:////evil.com: a host this form does not
-	 * show. Only a URN has none */
-	if (deny && type.startsWith("host") && uri.host.isEmpty() &&
-	    !uri.text.startsWith("urn:"))
-		return true;
 	if (type == "host")
 		return uri.host == value;
 	if (type == "host-subtree")
@@ -543,12 +535,22 @@ bool matches(const QString &form, const QJsonValue &rule, const Name &n,
 }
 
 /* The normal form the rules of this form compare (lib/name_form.h) */
-NameForm normalForm(const QString &form, const Name &n)
+NameForm normalForm(const QString &form, const Name &n,
+		const QJsonObject &rules)
 {
 	if (form == "dns")
 		return NameForm::ofHost(n.value, true);
-	if (form == "uri")
-		return NameForm::ofUri(n.value);
+	if (form == "uri") {
+		NameForm f = NameForm::ofUri(n.value);
+		if (!f.ok() || !f.host.isEmpty() || f.text.startsWith("urn:"))
+			return f;
+		/* sip:evil.com, mailto:, file:////evil.com: it may name a host
+		 * that this form does not show; only a URN has none */
+		for (const QJsonValue &r : rules["deny"].toArray())
+			if (r.toObject()["type"].toString().startsWith("host"))
+				f.why = tr("it shows no host a deny rule for hosts could be compared with");
+		return f;
+	}
 	if (form == "email")
 		return NameForm::ofEmail(n.value);
 	return form == "dn" ? NameForm::ofDn(n.value) : NameForm();
@@ -673,7 +675,7 @@ void Policy::check(const IssuanceSpec &spec, const pki_x509 *cert,
 		 * rule could be compared with it (BTD-347) */
 		if (rules.isEmpty())
 			continue;
-		n.normal = normalForm(form, n);
+		n.normal = normalForm(form, n, rules);
 		if (!n.normal.ok())
 			throw serviceError("policy_name_not_allowed",
 				tr("Policy '%1' cannot compare the %2 '%3': %4")

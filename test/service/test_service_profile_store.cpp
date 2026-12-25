@@ -226,6 +226,13 @@ void test_service_profile_store::faultyStoredPolicy()
 
 	QCOMPARE(ProfileStore::show("policy", "ot-lab-names").document, bad);
 	QCOMPARE(ProfileStore::list("policy").size(), 1);
+	/* retired it applies to nothing, as any retired policy */
+	ProfileStore::retire(ctx, "policy", "ot-lab-names");
+	QCOMPARE(code(issue), QString());
+	e = AuditLog::entries();
+	QCOMPARE(e.last().result, QString("success"));
+	QVERIFY(!e.last().params.contains("policies"));
+	QVERIFY(!e.last().params.contains("policy_result"));
 	ProfileStore::unassign(ctx, c, "policy", "ot-lab-names");
 	QCOMPARE(ProfileStore::update(ctx, "policy", good).version, 2);
 	ProfileStore::assign(ctx, c, "policy", "ot-lab-names");
@@ -420,7 +427,7 @@ void test_service_profile_store::assignmentChecksSignature()
 
 /* A retired profile or policy is refused when it is assigned, to a CA or
  * to a profile: it would never take effect, issue() refuses a retired
- * profile and policiesFor() leaves a retired policy out (BTD-232) */
+ * profile and policyNamesFor() leaves a retired policy out (BTD-232) */
 void test_service_profile_store::retiredIsNotAssigned()
 {
 	ProfileStore::importFile(ctx, "profile",

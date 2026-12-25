@@ -12,7 +12,7 @@
  * uri:   the characters of RFC 3986; scheme, host and URN namespace in lower
  *        case, percent-encoding in upper case, no default port, "/" for an
  *        empty path. Refused: user part, percent-encoded letters, digits,
- *        control characters, slash, colon or backslash, dot segments, an address or port in
+ *        control characters, backslash, slash, colon, ? or #, dot segments, an address or port in
  *        an unusual spelling
  * email: an unquoted local part and the host as above
  * dn:    a value without control, format or other invisible characters, in

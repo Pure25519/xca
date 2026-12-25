@@ -225,7 +225,8 @@ void test_service_policy_document::normalForms_data()
 			"https://[::1", "https://[::1]x/", "https://[fe80::1%25a]/",
 			"https://b.org/a/../c", "https://b.org/%2e%2e/c",
 			"https://b.org/%41", "https://b.org/..%2fx",
-			"urn:bxc%3Aa:b", "https://b.org/%0a", "https://b.org/%5c",
+			"urn:bxc%3Aa:b", "urn:bxc:a%23f", "urn:bxc:a%3Fb",
+			"https://b.org/%0a", "https://b.org/%5c",
 			"https://b.org/%4", "https://b.org/a\n", "https://b.org/#a#b",
 			"https://*.evil.com/", "urn:a b", "urn:a\"b" })
 		row("uri", bad, "");

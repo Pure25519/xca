@@ -182,7 +182,7 @@ NameForm NameForm::ofUri(const QString &uri, bool prefix)
 	for (int i = rest.indexOf('%'); i >= 0; i = rest.indexOf('%', i + 3)) {
 		int c = rest.mid(i + 1, 2).toInt(nullptr, 16);
 		if (c < 0x20 || c == 0x7f || c == '\\' ||
-		    c == '/' || c == ':' || (c < 0x7f &&
+		    c == '/' || c == ':' || c == '?' || c == '#' || (c < 0x7f &&
 		    full("[A-Za-z0-9._~-]", QString(QChar(c)))))
 			return refused(tr("it has the percent-encoded character %1")
 					.arg(rest.mid(i, 3)));
@@ -282,6 +282,10 @@ NameForm NameForm::ofDn(const QString &value)
 		case QChar::Separator_Line:
 		case QChar::Separator_Paragraph:
 			bad = true;
+			break;
+		/* no-break space and the like */
+		case QChar::Separator_Space:
+			bad = c != ' ';
 			break;
 		default:
 			break;

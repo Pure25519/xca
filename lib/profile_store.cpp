@@ -376,7 +376,7 @@ static void setAssigned(const ServiceContext &ctx, const QString &ownerType,
 		params.set("profile", owner);
 	auditedTransaction(ctx, action, kind, name, params, [&]() {
 		/* a retired document never takes effect: issue() refuses a
-		 * retired profile, policiesFor() leaves a retired policy out
+		 * retired profile, policyNamesFor() leaves a retired policy out
 		 * (BTD-232); unassign stays possible */
 		if (ProfileStore::show(kind, name).retired && on)
 			throw serviceError("document_retired",
@@ -515,23 +515,14 @@ QStringList ProfileStore::policyNamesFor(const pki_x509 *ca,
 	QStringList names;
 	if (!ca)
 		return names;
-	names = assigned(ca, "policy");
+	QStringList all = assigned(ca, "policy");
 	if (!profile.isEmpty())
-		names += assignedTo("profile", profile, "policy");
-	names.removeDuplicates();
-	names.removeIf([](const QString &name) {
-		return show("policy", name).retired;
-	});
+		all += assignedTo("profile", profile, "policy");
+	all.removeDuplicates();
+	for (const QString &name : all)
+		if (!show("policy", name).retired)
+			names << name;
 	return names;
-}
-
-QList<Policy> ProfileStore::policiesFor(const pki_x509 *ca,
-		const QString &profile)
-{
-	QList<Policy> policies;
-	for (const QString &name : policyNamesFor(ca, profile))
-		policies << policy(name);
-	return policies;
 }
 
 pki_x509 *ProfileStore::issue(const ServiceContext &ctx, pki_x509 *ca,
@@ -550,7 +541,7 @@ pki_x509 *ProfileStore::issue(const ServiceContext &ctx, pki_x509 *ca,
 			throw serviceError("profile_not_assigned",
 				tr("The profile '%1' is retired").arg(profile));
 		spec = Profile::fromJson(d.document).apply(request, key, reg, ca);
-		/* the policies follow in db_x509::newCert() (policiesFor()) */
+		/* the policies follow in db_x509::newCert() (policyNamesFor()) */
 		spec.profileVersion = d.version;
 	} catch (serviceError &err) {
 		AuditParams params;

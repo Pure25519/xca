@@ -690,7 +690,7 @@ void test_service_names::spellings_data()
 	const char *sub = R"({"type":"host-subtree","value":"evil.com"})";
 	for (const char *hidden : { "sip:evil.com", "mailto:a@evil.com",
 			"file:////evil.com/x", "view-source:https://evil.com/" })
-		row("uri", sub, QString("URI:") + hidden, denied, no);
+		row("uri", sub, QString("URI:") + hidden, no, no);
 	row("uri", sub, "URI:urn:evil:com", "", no);
 	const char *all = R"({"type":"prefix","value":"https://"})";
 	row("uri", all, "URI:HTTPS://a.org/", denied, "");
@@ -712,6 +712,7 @@ void test_service_names::spellings_data()
 	const char *re = R"({"type":"pattern","pattern":"evil.*"})";
 	row("dn", re, "CN:evil corp", denied, "");
 	row("dn", re, "CN:Evil corp", denied, no);
+	row("dn", re, QString::fromUtf8("CN:\uff45vil corp"), denied, no);
 	row("dn", R"({"type":"pattern","pattern":"[^A-Z]+"})", "CN:evil", denied, "");
 }
 
@@ -788,6 +789,19 @@ void test_service_names::uncheckableNames()
 		QString("policy_name_denied"));
 	QCOMPARE(code(cn("allow", "(a+)+[bc]|.*"), withCn(slow)),
 		QString("policy_name_not_allowed"));
+
+	/* a DN value that does not decode: BMPString of three octets */
+	X509 *bmp = X509_new();
+	X509_NAME *n = X509_NAME_new();
+	X509_NAME_ENTRY *odd = X509_NAME_ENTRY_new();
+	X509_NAME_ENTRY_set_object(odd, OBJ_nid2obj(NID_commonName));
+	X509_NAME_ENTRY_set_data(odd, V_ASN1_BMPSTRING,
+			(const unsigned char *)"\0a\0", 3);
+	X509_NAME_add_entry(n, odd, -1, 0);
+	X509_NAME_ENTRY_free(odd);
+	X509_set_subject_name(bmp, n);
+	X509_NAME_free(n);
+	QCOMPARE(code(cn("deny", "evil"), bmp), QString("policy_name_not_allowed"));
 
 	/* a subjectAltName that does not decode */
 	X509 *x = withCn("plc1");
