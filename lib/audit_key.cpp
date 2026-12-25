@@ -148,7 +148,7 @@ AuditKey::Generated AuditKey::generate(const Passwd &pass)
 		/* the hash before the check: a later change is found by
 		 * store() */
 		key.passHash = pki_evp::sessionHash();
-		if (!pki_evp::validateDatabasePassword(pass))
+		if (!pki_evp::validateDatabasePassword(Passwd(pass)))
 			pki_evp::throwPasswordChanged();
 		BioByteArray pem;
 		if (!PEM_write_bio_PUBKEY(pem, pkey))
