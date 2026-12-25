@@ -22,6 +22,8 @@
  * with a bad signature) all refuse the handshake; the refusal carries a
  * short reason (revoked, crl_missing, crl_expired, crl_not_yet_valid,
  * crl_invalid) for auth.denied.
+ * A self-signed client certificate is refused even if it is in
+ * tls.client_ca, because OpenSSL checks no CRL for it.
  * A handshake is not the only check: an open connection has its certificate
  * checked again for each request (verifyPeer()), and there is no session
  * resumption, which would bring a client in without any check.
@@ -102,7 +104,8 @@ class ClientCrls
  * CRL covers every certificate of a renewed CA with the same key.
  * A CRL that would load and then refuse every client is an error too: a
  * delta CRL, one limited to some certificates or reasons, an unknown
- * critical extension, a CA whose key usage does not allow it, or one that
+ * critical extension, a CA whose key usage does not allow it, an authority
+ * key identifier that does not fit the CA certificates, or one that
  * OpenSSL refuses for the certificates of the CAs themselves. nullptr with
  * the message otherwise (the pointer is /tls/client_crl). */
 std::shared_ptr<const ClientCrls> loadClientCrls(const QString &crlFile,

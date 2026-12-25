@@ -263,9 +263,9 @@ int serve(const Config &config, const OperationTable &operations)
 					expired = crls;
 					fail("client_crl_expired", QObject::tr(
 						"a CRL of tls.client_crl expired "
-						"at %1: every client certificate "
-						"is refused until a new one is "
-						"loaded (put it in place, then "
+						"at %1: the client certificates "
+						"of its CA are refused until a "
+						"new one is loaded (put it in place, then "
 						"send this process SIGHUP)")
 						.arg(crls->nextUpdate));
 				}

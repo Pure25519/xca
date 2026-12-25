@@ -72,11 +72,29 @@ bool verifyWith(X509_STORE_CTX *x, const ClientCrls *crls)
 	return ok > 0;
 }
 
+/* The verification of a client certificate. OpenSSL checks no CRL for a
+ * self-signed certificate, so one that is itself in tls.client_ca could
+ * never be revoked: refused */
+bool verifyClient(X509_STORE_CTX *x, const ClientCrls *crls)
+{
+	if (!verifyWith(x, crls))
+		return false;
+	X509 *leaf = X509_STORE_CTX_get0_cert(x);
+	if (leaf && !(X509_get_extension_flags(leaf) & EXFLAG_SS))
+		return true;
+	X509_STORE_CTX_set_error(x, X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT);
+	/* the callback keeps the reason for auth.denied */
+	X509_STORE_CTX_verify_cb cb = X509_STORE_CTX_get_verify_cb(x);
+	if (cb)
+		cb(0, x);
+	return false;
+}
+
 /* The verification of a handshake; the snapshot stays alive until it is
  * done */
 int verifyHandshake(X509_STORE_CTX *x, void *)
 {
-	return verifyWith(x, clientCrls().get()) ? 1 : 0;
+	return verifyClient(x, clientCrls().get()) ? 1 : 0;
 }
 
 QString isoTime(const ASN1_TIME *t)
@@ -138,6 +156,15 @@ QString unusable(const X509_CRL *crl, bool *distPoint)
 				"critical extension");
 	}
 	return QString();
+}
+
+/* The form RFC 5280 demands, UTC with seconds: OpenSSL refuses any other
+ * one in a verification, but compares it here */
+bool strictTime(const ASN1_TIME *t)
+{
+	size_t len = ASN1_STRING_get_length(t);
+	return len == (ASN1_STRING_type(t) == V_ASN1_UTCTIME ? 13 : 15) &&
+		ASN1_STRING_get0_data(t)[len - 1] == 'Z';
 }
 
 /* Keeps the first CRL error of a verification and goes on: a revoked
@@ -382,8 +409,12 @@ std::shared_ptr<const ClientCas> loadClientCas(const QString &file,
 		return nullptr;
 	}
 	ERR_clear_error();
-	while (X509 *c = PEM_read_bio_X509_AUX(bio, nullptr, nullptr, nullptr))
+	while (X509 *c = PEM_read_bio_X509_AUX(bio, nullptr, nullptr, nullptr)) {
+		/* reads the extensions now: X509_check_akid() does not, and
+		 * without them it finds no difference */
+		X509_check_purpose(c, -1, 0);
 		cas->certs.push_back(c);
+	}
 	BIO_free(bio);
 	if (!endOfPem() || cas->certs.empty()) {
 		*message = QObject::tr("the client CAs '%1' cannot be loaded")
@@ -427,18 +458,31 @@ std::shared_ptr<const ClientCrls> loadClientCrls(const QString &crlFile,
 		/* the issuer is a name and a key: all certificates of a CA
 		 * renewed with the same key */
 		bool known = false, news = false, maySign = true;
+		/* OpenSSL finds the CRL of a certificate by the name and the
+		 * authority key identifier, not by the signature: both have
+		 * to say the same for every client CA of this name */
+		bool named = true, others = false;
+		auto *akid = static_cast<AUTHORITY_KEYID *>(
+			X509_CRL_get_ext_d2i(crl, NID_authority_key_identifier,
+					nullptr, nullptr));
 		for (size_t i = 0; i < cas.certs.size(); i++) {
 			X509 *ca = cas.certs[i];
 			if (X509_NAME_cmp(X509_CRL_get_issuer(crl),
-					X509_get_subject_name(ca)) ||
-			    X509_CRL_verify(crl, X509_get0_pubkey(ca)) != 1)
+					X509_get_subject_name(ca)))
 				continue;
+			bool match = X509_check_akid(ca, akid) == X509_V_OK;
+			if (X509_CRL_verify(crl, X509_get0_pubkey(ca)) != 1) {
+				others = others || match;
+				continue;
+			}
 			known = true;
+			named = named && match;
 			news = news || !covered[i];
 			covered[i] = true;
 			maySign = maySign &&
 				(X509_get_key_usage(ca) & KU_CRL_SIGN);
 		}
+		AUTHORITY_KEYID_free(akid);
 		if (!known)
 			return refuse(QObject::tr("the CRL of '%1' is not "
 				"signed by a CA of tls.client_ca").arg(issuer));
@@ -448,11 +492,25 @@ std::shared_ptr<const ClientCrls> loadClientCrls(const QString &crlFile,
 		if (!maySign)
 			return refuse(QObject::tr("the client CA '%1' may not "
 				"sign CRLs (key usage)").arg(issuer));
+		if (!named)
+			return refuse(QObject::tr("the authority key identifier "
+				"of the CRL of '%1' does not name every client "
+				"CA certificate with this name and key")
+				.arg(issuer));
+		if (others)
+			return refuse(QObject::tr("the CRLs of the keys of '%1' "
+				"need the authority key identifier, and the CA "
+				"certificates their subject key identifier")
+				.arg(issuer));
 		const ASN1_TIME *last = X509_CRL_get0_lastUpdate(crl);
 		const ASN1_TIME *next = X509_CRL_get0_nextUpdate(crl);
 		if (!next)
 			return refuse(QObject::tr("the CRL of '%1' has no "
 				"nextUpdate").arg(issuer));
+		if (!strictTime(next) || (last && !strictTime(last)))
+			return refuse(QObject::tr("the CRL of '%1' has a time "
+				"that is not in the form of RFC 5280")
+				.arg(issuer));
 		/* ASN1_TIME_cmp_time_t: -1 before, 0 equal, 1 after, -2 error */
 		if (ASN1_TIME_cmp_time_t(next, now) != 1)
 			return refuse(QObject::tr("the CRL of '%1' expired at "
@@ -468,22 +526,6 @@ std::shared_ptr<const ClientCrls> loadClientCrls(const QString &crlFile,
 				.arg(issuer, why));
 		if (distPoint)
 			distPoints << issuer;
-		/* OpenSSL chooses between CRLs of one name by the key
-		 * identifier, not by the signature */
-		for (int i = 0; i + 1 < sk_X509_CRL_num(set->crls); i++) {
-			const X509_CRL *other = sk_X509_CRL_value(set->crls, i);
-			if (X509_NAME_cmp(X509_CRL_get_issuer(crl),
-					X509_CRL_get_issuer(other)))
-				continue;
-			for (const X509_CRL *c : { other,
-					static_cast<const X509_CRL *>(crl) })
-				if (X509_CRL_get_ext_by_NID(c,
-					NID_authority_key_identifier, -1) < 0)
-					return refuse(QObject::tr("the CRLs of "
-						"the two keys of '%1' need the "
-						"authority key identifier")
-						.arg(issuer));
-		}
 		if (!earliest || ASN1_TIME_compare(next, earliest) < 0)
 			earliest = next;
 	}
@@ -545,7 +587,7 @@ int verifyPeer(const PeerCertificate &peer, const ClientCrls *crls)
 	if (x && peer.store && X509_STORE_CTX_init(x, peer.store, peer.cert,
 						peer.chain) == 1 &&
 	    X509_STORE_CTX_set_default(x, "ssl_client") == 1) {
-		bool ok = verifyWith(x, crls);
+		bool ok = verifyClient(x, crls);
 		code = X509_STORE_CTX_get_error(x);
 		if (!ok && code == X509_V_OK)
 			code = X509_V_ERR_UNSPECIFIED;
