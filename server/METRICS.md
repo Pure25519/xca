@@ -69,6 +69,7 @@ The counters are read from the audit log. The log is append-only, so the counter
 - The result is cached for `metrics.audit_cache_s` seconds (required).
 
 The latency, queue and job values belong to the process and start at zero.
+A request that waits for the share of its client (`server/connections.h`) is not in the queue length, and its 503 after `job_timeout_s` is in no metric.
 
 ### Configuration
 
