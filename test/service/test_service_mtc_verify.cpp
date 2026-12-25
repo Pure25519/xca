@@ -196,6 +196,8 @@ struct CaSpec
 	QByteArray validity{ period(utc("250101000000Z"),
 					utc("270101000000Z")) };
 	bool mtcCritical{ true };
+	/* [1] issuerUniqueID, a whole element */
+	QByteArray issuerUniqueId{};
 	/* further extensions; "std" adds the usual three before them */
 	QList<Ext> exts{};
 	bool std{ true };
@@ -214,7 +216,7 @@ struct CaSpec
 		QByteArray tbs = seq(element(0xa0, derInteger(2)) +
 			derInteger(1) + inner +
 			(issuer.isEmpty() ? s : issuer) + validity + s + spki +
-			extensions((std ? standard() : QList<Ext>()) + exts));
+			issuerUniqueId + extensions((std ? standard() : QList<Ext>()) + exts));
 		return seq(tbs + outer + signature);
 	}
 };
@@ -711,6 +713,9 @@ class test_service_mtc_verify : public QObject
 		{ "unsignedWithSignature", [](Pki &p) {
 			p.ca.signature = bits(QByteArray(1, 'x')); },
 			"an unsigned certificate has an empty signature" },
+		{ "unsignedWithIssuerUniqueId", [](Pki &p) {
+			p.ca.issuerUniqueId = hex("810200aa"); },
+			"an unsigned certificate has no issuerUniqueID" },
 		{ "unsignedWithParameters", [](Pki &p) {
 			p.ca.inner = p.ca.outer = seq(oid(oidUnsigned) +
 					element(0x05, QByteArray())); },
