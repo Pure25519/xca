@@ -53,9 +53,11 @@ done
     --cn "Library Test CA" --validity P1Y > "$WORK/init.json" 2> "$WORK/init.err" ||
     die "bxc-pki init failed: $(cat "$WORK/init.err")"
 . "$SERVER_TEST_DIR/config/lib.sh"
+# the CRL of the client CA, required by tls/client_crl (BTD-313)
+xs_crl "$P" ca "$P/ca-crl.pem" || die "the CRL of the test CA failed"
 xs_config listen/port "$PORT" database/path "$(xs_str "$DB")" \
     tls/cert "$(xs_str "$P/server.pem")" tls/key "$(xs_str "$P/server.key")" \
-    tls/client_ca "$(xs_str "$P/ca.pem")" \
+    tls/client_ca "$(xs_str "$P/ca.pem")" tls/client_crl "$(xs_str "$P/ca-crl.pem")" \
     roles "[ $(xs_role reader '"client_certs": [ { "subject": "CN=client", "issuer": "CN=xca-server library test CA" } ]') ]" \
     > "$WORK/xca-server.json" || die "no configuration"
 
