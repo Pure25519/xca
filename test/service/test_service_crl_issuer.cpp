@@ -708,7 +708,7 @@ void test_service_crl_issuer::failureLeavesNothing()
 		list << r;
 	}
 	/* the batch of audit entries, past the checkpoint interval */
-	sql("CREATE TRIGGER fail_mid BEFORE INSERT ON audit_log "
+	sql("CREATE TEMP TRIGGER fail_mid BEFORE INSERT ON audit_log "
 		"WHEN NEW.params LIKE '%047E%' "
 		"BEGIN SELECT RAISE(ABORT, 'mid'); END", {});
 	bool failed = false;

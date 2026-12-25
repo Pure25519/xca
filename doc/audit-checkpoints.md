@@ -33,7 +33,8 @@ whose public key is an audit key with the error code `audit_key` (for a key copi
 database and imported). The guard sits where XCA signs, so every caller is covered:
 `pki_x509::sign()` (issuance and the renewal dialog), `pki_x509req::createReq()` and
 `pki_crl::sign()`. A rotation announces the new key and signs a checkpoint with the old key that
-names it in `next_key_id`; the old key's private part is then deleted. A changed database password
+names it in `next_key_id`; the new key signs a checkpoint directly after it, and the old key's private
+part is deleted (one more `audit.checkpoint` since BTD-351). A changed database password
 re-encrypts the audit key (`MainWindow::changeDbPass`).
 
 Without the database password (`xca --no-gui` without `--password`, or the unlock dialog
@@ -49,10 +50,11 @@ the caller keeps its own error code, and the next entry tries again (BTD-143).
 What a checkpoint signs is the last hash that the scan before it computed itself, and the scan began
 at the first entry or at a checkpoint that the current key signed (BTD-351). Everything between is
 bound by SHA-256, whatever an index of a changed database file answers. The scan starts at the last
-checkpoint if the current key signed it; otherwise, e.g. for the first checkpoint after a rotation,
+checkpoint if the current key signed it; otherwise, e.g. after a rotation by a version before BTD-351,
 it checks the whole log with the rules of `--audit-verify`. So damage before the last checkpoint
-does not stop the next checkpoints, but the first one after a rotation: run `--audit-verify` before
-a rotation. Entries that do not chain, a checkpoint or announcement that is not valid, and answers
+does not stop the next checkpoints. A rotation always checks the whole log first and is refused with
+the damaged entry named: the old key is gone after it, and with old damage nothing would be signed
+any more. Entries that do not chain, a checkpoint or announcement that is not valid, and answers
 of the database that contradict each other are refused with `audit_chain_broken`. In the last case
 the message names the way out: rebuild the indexes (SQLite: `REINDEX`) and run `--audit-verify`; if
 that does not help, restore a backup. A refusal skips only the checkpoint, the entries are written.
@@ -81,14 +83,13 @@ on request, after it was checked:
 xca --no-gui --database pki.xdb --password file:db.pass --audit-adopt --audit-verify
 ```
 
-In a log that has its key, the process that wrote the entries itself, one after the other, is not
-bound by the limit: a bulk writer (`AuditBatch`, e.g. a CRL imported with many revocations), a
+In a log that has its key, the entries a process wrote itself do not count towards the limit: a bulk writer (`AuditBatch`, e.g. a CRL imported with many revocations), a
 checkpoint that failed with a database error, or entries written before the password was there. The
 process keeps the hashes of its own entries; since each covers everything before it, one that is
 still in its place proves that nothing before it changed. The checkpoint then carries their number
-as `own_entries`, and what was unsigned before them still has to be within the limit. A single entry
-of another process at the moment a checkpoint is due is covered by this too. More entries of a
-process without the password, e.g. a series of `xca --no-gui` calls, need `--audit-adopt`.
+as `own_entries`. The entries of others, before, between and after them, still have to be within the
+limit, e.g. those of `xca --no-gui` calls without the password beside an open GUI; more of them, or a
+process that wrote none itself, need `--audit-adopt`.
 
 An `audit.key_create` and the checkpoint after it are written together. One without the other proves
 a deletion, however short the log is. And only the key the chain leads to signs: if the current key
@@ -123,11 +124,15 @@ itself when the log has a key. The checkpoint covers both, so the mark cannot be
 After the insert, and before its transaction can end, the writer reads the entry back and compares
 every column. If the row is missing or differs, e.g. because a trigger in the database file drops it
 with `RAISE(IGNORE)`, the operation fails with `audit_entry_not_stored` and is rolled back. On
-SQLite the same error refuses a schema that can remove a stored entry with a later write: a trigger
-on another table that names `audit_log`, a view called `audit_log`, or a second table on its first
-page. XCA creates none of them; other changes of the file format itself are outside this check. On a
-database server only the row is compared; who may create triggers there is a matter of its
-permissions.
+SQLite the same error refuses a schema that can add entries or remove a stored one with a later write:
+a trigger that names `audit_log`, on whatever table, a view called `audit_log`, or a second table on
+its first page. XCA creates none of them. While such an object exists nothing can be written, not even
+the failure entry; `DROP TRIGGER` or a backup of the database is the way out.
+
+The check of the schema asks the same file: whoever prepared the file can also hide a trigger from this
+query, and other changes of the file format are outside of it. It is a hurdle and no proof; the pin
+with a hash of `--audit-min-checkpoint` finds what was replaced below that checkpoint. On a database
+server only the row is compared; who may create triggers there is a matter of its permissions.
 
 ## The size of an entry of xca-server (BTD-351)
 
@@ -158,7 +163,7 @@ xca --no-gui --database pki.xdb --password file:db.pass --audit-rotate-key
 |---|---|
 | `--audit-checkpoint-interval current` | prints `{"setting":"audit_checkpoint_interval","value":N}`; needs no password |
 | `--audit-checkpoint-interval <n>` | sets the interval (`AuditLog::setCheckpointInterval()`), 1 to 1000 (the clamp of BTD-110); prints `{"new_value":…,"old_value":…,"setting":"audit_checkpoint_interval"}` and writes one `settings.update` entry with both values in clear text. Outside the range or not a number: `invalid_value`, exit 1; without a verified password: `missing_password`, exit 1; nothing is written then |
-| `--audit-rotate-key` | `AuditLog::rotateKey()`: announces a new key and signs a checkpoint with the old one that names it in `next_key_id`; the old key is retired. Without the password `audit_key_unavailable`, exit 1. `--audit-verify` afterwards lists both keys in `audit_keys` |
+| `--audit-rotate-key` | `AuditLog::rotateKey()`: checks the whole log, announces a new key, signs a checkpoint with the old one that names it in `next_key_id`, and one with the new key; the old key is retired. A log with an entry or checkpoint that is not valid is refused with `audit_chain_broken`, exit 1, and the old key stays. Without the password `audit_key_unavailable`, exit 1. `--audit-verify` afterwards lists both keys in `audit_keys` |
 
 The interval decides when the next automatic checkpoint is written. Both options run before
 `--audit-verify` and `--audit-export` of the same command. REST endpoints for both are a
@@ -281,8 +286,8 @@ first three):
   the genuine one by a rotation, then the program goes on signing that log. `--audit-key` with the id
   of the genuine first key finds it.
 - Cutting off the newest entries including their checkpoints verifies, unless that removes a key
-  announcement and leaves its row in `audit_keys`, and the program signs on from there. `--audit-min-checkpoint` with the hash of a later
-  checkpoint finds it.
+  announcement and leaves its row in `audit_keys`, and the program signs on from there.
+  `--audit-min-checkpoint` with the hash of a later checkpoint finds it.
 - Deleting the whole log, or its checkpoints together with the `audit_keys` rows, verifies when the
   rest is at most interval + 1 entries long (by the unsigned setting, so up to 101); a revocation
   baseline at its start does not count.

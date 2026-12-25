@@ -654,53 +654,59 @@ static const char insertStatement[] =
 
 static void checkStored(const AuditEntry &e);
 
-/* The entries this process wrote itself, one after the other, since the
- * last checkpoint (BTD-351): the hash of each covers everything before it,
- * so an entry of the run still at its place proves that nothing before it
- * was changed or removed since. Their number is signed when a checkpoint
- * comes late: after a batch, a failed checkpoint or a time without the
- * password. */
+/* The entries this process wrote itself since the last checkpoint (BTD-351):
+ * the hash of each covers everything before it, so one that is still at its
+ * place was not changed since, and neither was anything before it. A
+ * checkpoint that comes late, after a batch, a failed checkpoint or a time
+ * without the password, counts them: only the entries of others have to stay
+ * within the limit. */
 namespace {
-class OwnRun
+class OwnEntries
 {
 	static const int size = 32;	// SHA-256
-	qint64 start{};
-	QByteArray hashes{};
+	QMap<qint64, QByteArray> runs{};	// first seq -> the hashes
 
-	bool holds(qint64 seq, const QByteArray &hash) const
-	{
-		return seq >= start && seq < start + hashes.size() / size &&
-			hashes.mid((seq - start) * size, size) ==
-				QByteArray::fromHex(hash);
-	}
   public:
 	void add(const AuditEntry &e)
 	{
-		if (!hashes.isEmpty() && holds(e.seq - 1, e.prevHash)) {
-			/* what followed was rolled back */
-			hashes.truncate((e.seq - start) * size);
-		} else {
-			start = e.seq;
-			hashes.clear();
+		/* what had this number or a later one was rolled back */
+		dropFrom(e.seq);
+		if (!runs.isEmpty() && runs.lastKey() +
+				runs.last().size() / size == e.seq)
+			runs.last() += QByteArray::fromHex(e.hash);
+		else
+			runs[e.seq] = QByteArray::fromHex(e.hash);
+	}
+	void dropFrom(qint64 seq)
+	{
+		while (!runs.isEmpty() && runs.lastKey() >= seq)
+			runs.remove(runs.lastKey());
+		if (!runs.isEmpty())
+			runs.last().truncate((seq - runs.lastKey()) * size);
+	}
+	/* Before a committed checkpoint they are not needed any more */
+	void dropBefore(qint64 seq)
+	{
+		while (!runs.isEmpty() && runs.firstKey() < seq) {
+			qint64 first = runs.firstKey();
+			QByteArray rest = runs.take(first)
+					.mid((seq - first) * size);
+			if (!rest.isEmpty())
+				runs[seq] = rest;
 		}
-		hashes += QByteArray::fromHex(e.hash);
 	}
-	/* Before a committed checkpoint the run is not needed any more */
-	void signedBy(const AuditEntry &checkpoint)
+	bool contains(const AuditEntry &e) const
 	{
-		if (!holds(checkpoint.seq, checkpoint.hash))
-			return;
-		hashes.remove(0, (checkpoint.seq - start) * size);
-		start = checkpoint.seq;
-	}
-	/* how many up to head, the newest entry of the log */
-	qint64 count(const AuditEntry &head) const
-	{
-		return holds(head.seq, head.hash) ? head.seq - start + 1 : 0;
+		auto i = runs.upperBound(e.seq);
+		if (i == runs.constBegin())
+			return false;
+		--i;
+		return i->mid((e.seq - i.key()) * size, size) ==
+				QByteArray::fromHex(e.hash);
 	}
 };
 }
-static OwnRun ownRun;
+static OwnEntries ownEntries;
 
 /* q: insertStatement, prepared */
 static void execEntry(XSqlQuery &q, const AuditEntry &e)
@@ -720,9 +726,11 @@ static void execEntry(XSqlQuery &q, const AuditEntry &e)
 	q.exec();
 	throwOnError(q);
 	checkStored(e);
-	ownRun.add(e);
+	ownEntries.add(e);
 	if (e.action == AuditLog::actionCheckpoint)
-		DbTransaction::afterCommit([e]() { ownRun.signedBy(e); });
+		DbTransaction::afterCommit([e]() {
+			ownEntries.dropBefore(e.seq);
+		});
 }
 
 static serviceError notStored(const AuditEntry &e, const QString &why)
@@ -756,19 +764,19 @@ static void checkStored(const AuditEntry &e)
 }
 
 /* What removes a stored entry later leaves no gap: the next entry takes its
- * number. A trigger on audit_log itself cannot do that unnoticed, since the
- * entry that fires it follows the removed one. A trigger may also reach the
- * rows through another table on the same page. No version of XCA creates
- * such objects. By their text, not their type: SQLite takes a type in any
- * case, and refuses a wrong one. */
+ * number. A trigger on audit_log can add entries, up to the interval before
+ * every checkpoint. One on another table may also reach the rows through a
+ * second table on the same page. No version of XCA creates such objects. By
+ * their text, not their type: SQLite takes a type in any case, and refuses a
+ * wrong one. The answer comes from the same file, so a prepared one can hide
+ * an object from this query: a hurdle, no proof. */
 static void checkSchema(const AuditEntry &e)
 {
 	if (QSqlDatabase::database().driverName() != "QSQLITE")
 		return;
 	XSqlQuery q;
 	SQL_PREPARE(q, "SELECT lower(type), name FROM sqlite_master WHERE "
-		"(sql LIKE 'CREATE%TRIGGER%' AND sql LIKE '%audit_log%' AND "
-			"lower(tbl_name)<>'audit_log') OR "
+		"(sql LIKE 'CREATE%TRIGGER%' AND sql LIKE '%audit_log%') OR "
 		"(sql LIKE 'CREATE%VIEW%' AND lower(name)='audit_log') OR "
 		"(lower(name)<>'audit_log' AND CAST(rootpage AS INTEGER)>0 "
 			"AND CAST(rootpage AS INTEGER)=(SELECT "
@@ -778,7 +786,7 @@ static void checkSchema(const AuditEntry &e)
 	throwOnError(q);
 	if (q.next())
 		throw notStored(e, QObject::tr("the %1 '%2' of the database can "
-			"remove entries").arg(q.value(0).toString(),
+			"add or remove entries").arg(q.value(0).toString(),
 				q.value(1).toString()));
 }
 
@@ -1572,6 +1580,7 @@ class UnsignedTail
 	qint64 announced{};	// seq of the newest announcement after it
 	qint64 baseline{};	// end of the revocation baseline
 	QString signer{};	// the key the chain leads to, empty for none
+	qint64 own{};		// from last on, written by this process
 };
 }
 
@@ -1590,9 +1599,10 @@ static serviceError damagedIndex()
  * the queries answered: in a changed file an index may name a wrong last
  * checkpoint, or hide entries from one query and not from another.
  * key: the current audit key, empty for none. Without a checkpoint of it at
- * the place the index names, e.g. after a rotation, the whole log is checked
- * as verify() does it. */
-static UnsignedTail scanUnsigned(const QString &key)
+ * the place the index names, e.g. in a log rotated by a version before
+ * BTD-351, the whole log is checked as verify() does it, and with whole
+ * always. */
+static UnsignedTail scanUnsigned(const QString &key, bool whole)
 {
 	UnsignedTail t;
 	/* another process may append meanwhile: up to here */
@@ -1615,6 +1625,7 @@ static UnsignedTail scanUnsigned(const QString &key)
 				"Audit entry %1 does not chain, no checkpoint "
 				"is signed; run --audit-verify").arg(seq));
 		t.end = e;
+		t.own += ownEntries.contains(e);
 	};
 	auto invalid = [](const AuditEntry &e, const QString &reason) {
 		return serviceError("audit_chain_broken", QObject::tr(
@@ -1622,7 +1633,7 @@ static UnsignedTail scanUnsigned(const QString &key)
 			"signed; run --audit-verify").arg(e.seq).arg(reason));
 	};
 
-	if (last > 0 && !pem.isEmpty()) {
+	if (!whole && last > 0 && !pem.isEmpty()) {
 		ChainCheck chain(last, QByteArray());
 		eachEntry(last, 0, [&](const AuditEntry &e, bool canonical) {
 			if (e.seq > head.seq)
@@ -1632,6 +1643,7 @@ static UnsignedTail scanUnsigned(const QString &key)
 				    !signedBy(e, key, pem))
 					return false;
 				t.end = e;
+				t.own = ownEntries.contains(e);
 				t.last = e.seq;
 				t.interval = signedInterval(e.params);
 				t.signer = key;
@@ -1659,6 +1671,8 @@ static UnsignedTail scanUnsigned(const QString &key)
 			checkpoints.add(e);
 			if (!checkpoints.reason.isEmpty())
 				throw invalid(e, checkpoints.reason);
+			if (checkpoints.lastValid == e.seq)
+				t.own = ownEntries.contains(e);
 			return true;
 		});
 		if (checkpoints.lastValid != last)
@@ -1686,7 +1700,9 @@ static AuditEntry writeCheckpoint(const ServiceContext &ctx, bool rotate,
 	/* the password first: without it the export reads only */
 	Passwd pass = AuditKey::password(ask);
 	QString key = AuditKey::current();
-	const UnsignedTail unsignedTail = scanUnsigned(key);
+	/* A rotation gives the old key away: with damage anywhere in the log
+	 * nothing would ever be signed again, so it is refused before */
+	const UnsignedTail unsignedTail = scanUnsigned(key, rotate);
 	AuditEntry prev = unsignedTail.end;
 	/* Once the chain announced a key or audit_keys holds one, a missing
 	 * current key is an error, not a first use (BTD-110) */
@@ -1712,7 +1728,7 @@ static AuditEntry writeCheckpoint(const ServiceContext &ctx, bool rotate,
 	bool orphan = unsignedTail.announced;
 	/* What this process wrote itself is no gap; a first key is stricter,
 	 * AuditBatch announces it in time */
-	qint64 own = key.isEmpty() ? 0 : qMin(ownRun.count(prev), tail);
+	qint64 own = key.isEmpty() ? 0 : qMin(unsignedTail.own, tail);
 	bool late = tailTooLong(tail, unsignedTail.interval);
 	bool adopts = orphan || (late && tailTooLong(tail - own,
 						unsignedTail.interval));
@@ -1744,6 +1760,13 @@ static AuditEntry writeCheckpoint(const ServiceContext &ctx, bool rotate,
 				extra) :
 		makeCheckpoint(ctx, prev, key, nullptr,
 				rotate ? fresh.id : QString(), pass, extra);
+	/* The new key signs at once: the next checkpoint starts from here and
+	 * not from the first entry of the log */
+	bool handover = rotate && !first;
+	AuditEntry second;
+	if (handover)
+		second = makeCheckpoint(ctx, e, fresh.id, &fresh, QString(),
+				pass, AuditParams());
 
 	if (writing)
 		*writing = true;
@@ -1754,8 +1777,10 @@ static AuditEntry writeCheckpoint(const ServiceContext &ctx, bool rotate,
 		writeEntry(announcement);
 	}
 	writeEntry(e);
-	if (rotate && !first)
+	if (handover) {
+		writeEntry(second);
 		AuditKey::retire(key);
+	}
 	if (!TransCommit())
 		throwSqlError(DbTransaction::lastFailure(),
 			QObject::tr("The audit checkpoint was not committed"));

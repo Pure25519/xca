@@ -78,14 +78,15 @@
  * append() writes no checkpoint (the next append() tries again) and the
  * export exports without a new checkpoint; a log written that way for
  * more than interval + 1 entries fails verify() with checkpoint_missing.
- * The process that wrote the entries, one after the other, still signs them
- * once it has the password (own_entries in the checkpoint), if the log has
- * a key; any other needs adoptUnanchored().
+ * The process that wrote the entries still signs them once it has the
+ * password (own_entries in the checkpoint), if the log has a key and not
+ * more than interval + 1 entries of others are between them; any other needs
+ * adoptUnanchored().
  *
  * The writer reads every entry back before its transaction ends and, on
- * SQLite, refuses a schema that can remove entries later: a trigger on
- * another table that names audit_log, a view in its place, or a second
- * table on its page (BTD-351).
+ * SQLite, refuses a schema that can add or remove entries: a trigger that
+ * names audit_log, a view in its place, or a second table on its page
+ * (BTD-351).
  *
  * Caller contract (service functions of BTD-31..35):
  *  - Every service function receives a ServiceContext and appends exactly
@@ -509,8 +510,11 @@ class AuditLog
 	 * or the answers of the database do not fit together; nothing is
 	 * signed), empty_audit_log. */
 	static AuditEntry checkpoint(const ServiceContext &ctx);
-	/* Creates a new audit key, announces it and signs a checkpoint with
-	 * the old key that names the new one; the old key is retired */
+	/* Creates a new audit key, announces it, signs a checkpoint with the
+	 * old key that names the new one, and one with the new key directly
+	 * after it; the old key is retired. Checks the whole log first and
+	 * fails with audit_chain_broken if anything in it is not valid
+	 * (BTD-351). Returns the checkpoint of the old key. */
 	static AuditEntry rotateKey(const ServiceContext &ctx);
 	/* checkpoint() for a log whose unsigned tail is longer than the
 	 * interval allows, which checkpoint() refuses with

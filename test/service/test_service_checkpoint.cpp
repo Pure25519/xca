@@ -182,6 +182,10 @@ class test_service_checkpoint : public ServiceTestCase
 	void lateCheckpoint_data();
 	void lateCheckpoint();
 	void ownEntriesHideNoGap();
+	void entriesOfOthersBetween_data();
+	void entriesOfOthersBetween();
+	void rotationOfDamagedLog_data();
+	void rotationOfDamagedLog();
 	void adoptionBeforeRotation();
 	void orphanAnnouncement_data();
 	void orphanAnnouncement();
@@ -467,7 +471,7 @@ void test_service_checkpoint::checkpointFailureAfterWrite()
 	 * transaction, append() swallowed it and newKey() returned the
 	 * key: success with neither the key nor its entry in the database
 	 * (BTD-111). Now the caller sees it and nothing is stored. */
-	sql(QString("CREATE TRIGGER fault BEFORE INSERT ON audit_log "
+	sql(QString("CREATE TEMP TRIGGER fault BEFORE INSERT ON audit_log "
 		"WHEN NEW.action='%1' BEGIN "
 		"SELECT RAISE(ABORT, 'BTD-144 checkpoint row'); END")
 		.arg(AuditLog::actionCheckpoint));
@@ -497,7 +501,7 @@ void test_service_checkpoint::checkpointRowFailsWithKey()
 	appendSample(3);
 	QCOMPARE(byAction(AuditLog::actionCheckpoint).size(), 1);
 	int before = AuditLog::entries().size();
-	sql(QString("CREATE TRIGGER fault BEFORE INSERT ON audit_log "
+	sql(QString("CREATE TEMP TRIGGER fault BEFORE INSERT ON audit_log "
 		"WHEN NEW.action='%1' BEGIN "
 		"SELECT RAISE(ABORT, 'BTD-144 checkpoint row'); END")
 		.arg(AuditLog::actionCheckpoint));
@@ -2464,7 +2468,7 @@ void test_service_checkpoint::lateCheckpoint()
 	QCOMPARE(byAction(AuditLog::actionCheckpoint).size(), 1);
 	appendSample(1);
 	if (cause == "error") {
-		sql(QString("CREATE TRIGGER fault BEFORE INSERT ON audit_log "
+		sql(QString("CREATE TEMP TRIGGER fault BEFORE INSERT ON audit_log "
 			"WHEN NEW.action='%1' BEGIN "
 			"SELECT RAISE(ABORT, 'BTD-351'); END")
 			.arg(AuditLog::actionCheckpoint));
@@ -2503,6 +2507,85 @@ void test_service_checkpoint::ownEntriesHideNoGap()
 	QCOMPARE(byAction(AuditLog::actionCheckpoint).size(), 1);
 	QCOMPARE(errorCode([&]() { AuditLog::checkpoint(ctx); }),
 		QString("audit_checkpoint_missing"));
+}
+
+void test_service_checkpoint::entriesOfOthersBetween_data()
+{
+	QTest::addColumn<int>("others");
+	QTest::addColumn<bool>("rotated");
+	QTest::newRow("within the limit") << 5 << false;
+	QTest::newRow("within the limit, after a rotation") << 5 << true;
+	QTest::newRow("one more than the limit") << 6 << false;
+}
+
+/* A process with the password beside calls without it (BTD-351): each own
+ * entry at its place counts, not only those after the last foreign one, and
+ * the entries of the others have to stay within the limit. The signed
+ * checkpoint before them counts as one of the interval + 1. */
+void test_service_checkpoint::entriesOfOthersBetween()
+{
+	QFETCH(int, others);
+	QFETCH(bool, rotated);
+
+	Settings["audit_checkpoint_interval"] = 5;
+	appendSample(5);
+	if (rotated)
+		AuditLog::rotateKey(ctx);
+	int cps = byAction(AuditLog::actionCheckpoint).size();
+	/* no checkpoint on the way: the password comes later */
+	KeyContext::session()->password.cleanse();
+	for (int i = 0; i < others; i++) {
+		appendSample(2);
+		forgeEntry("key.generate", "1", QVariantMap());
+	}
+	KeyContext::session()->password = dbPassword;
+	bool late = others > 5;
+	QCOMPARE(errorCode([&]() { AuditLog::checkpoint(ctx); }),
+		QString(late ? "audit_checkpoint_missing" : ""));
+	QCOMPARE(byAction(AuditLog::actionCheckpoint).size(),
+			cps + (late ? 0 : 1));
+	AuditVerifyResult r = AuditLog::verify();
+	QCOMPARE(r.ok(), !late);
+	QVERIFY2(r.gaps.isEmpty(), r.toJson().constData());
+	if (!late)
+		QCOMPARE(byAction(AuditLog::actionCheckpoint).last()
+			.params.value("own_entries").toInt(), 2 * others + 1);
+}
+
+void test_service_checkpoint::rotationOfDamagedLog_data()
+{
+	QTest::addColumn<bool>("checkpoint");
+	QTest::newRow("an entry") << false;
+	QTest::newRow("the signature of a checkpoint") << true;
+}
+
+/* Old damage before a valid checkpoint: checkpoints go on, but a rotation
+ * would retire the only key that can sign this log (BTD-351) */
+void test_service_checkpoint::rotationOfDamagedLog()
+{
+	QFETCH(bool, checkpoint);
+
+	Settings["audit_checkpoint_interval"] = 5;
+	appendSample(5);
+	AuditEntry cp = byAction(AuditLog::actionCheckpoint).last();
+	appendSample(15);
+	if (checkpoint) {
+		QVariantMap p = cp.params;
+		p["signature"] = QString::fromLatin1(QByteArray(64, 'x')
+					.toBase64());
+		setParams(cp.seq, p);
+	} else {
+		sql("UPDATE audit_log SET actor='os:mallory' WHERE seq=3");
+	}
+	QString key = AuditKey::current();
+	qint64 before = AuditLog::entries().size();
+	QCOMPARE(errorCode([&]() { AuditLog::rotateKey(ctx); }),
+		QString("audit_chain_broken"));
+	QVERIFY2(errorText.contains("--audit-verify"), CCHAR(errorText));
+	QCOMPARE(qint64(AuditLog::entries().size()), before);
+	QCOMPARE(AuditKey::current(), key);
+	QCOMPARE(sqlValue("SELECT COUNT(*) FROM audit_keys").toInt(), 1);
+	QCOMPARE(errorCode([&]() { AuditLog::checkpoint(ctx); }), QString());
 }
 
 /* Two gaps, then a rotation: the numbers add up */
@@ -3067,14 +3150,15 @@ void test_service_checkpoint::droppedEntryFails_data()
 /* BTD-351: a trigger in the database file drops or changes an audit entry
  * without an error: the operation succeeded, the next entry took the
  * number and verify() passed. The triggers of the older tests all raise an
- * error. */
+ * error. A TEMP trigger is not in the file: only reading the entry back
+ * finds it, not the check of the schema. */
 void test_service_checkpoint::droppedEntryFails()
 {
 	QFETCH(QString, trigger);
 	QFETCH(bool, batch);
 
 	appendSample(2);
-	sql("CREATE TRIGGER btd351 " + trigger);
+	sql("CREATE TEMP TRIGGER btd351 " + trigger);
 	QString code = errorCode([&]() {
 		if (!batch) {
 			Database.model<db_key>()->newKey(ctx,
@@ -3106,7 +3190,7 @@ void test_service_checkpoint::droppedEntryFails()
 
 void test_service_checkpoint::droppedCheckpointFails()
 {
-	sql(QString("CREATE TRIGGER btd351 BEFORE INSERT ON audit_log WHEN "
+	sql(QString("CREATE TEMP TRIGGER btd351 BEFORE INSERT ON audit_log WHEN "
 		"NEW.action='%1' BEGIN SELECT RAISE(IGNORE); END")
 		.arg(AuditLog::actionCheckpoint));
 	QCOMPARE(keyAtCheckpoint(3, "victim"),
@@ -3121,6 +3205,9 @@ void test_service_checkpoint::droppedCheckpointFails()
 void test_service_checkpoint::removingSchemaFails_data()
 {
 	QTest::addColumn<QStringList>("statements");
+	QTest::newRow("trigger on the log") << QStringList {
+		"CREATE TRIGGER btd351 AFTER INSERT ON Audit_Log WHEN "
+		"NEW.action='audit.checkpoint' BEGIN SELECT 1; END" };
 	QTest::newRow("trigger on another table") << QStringList {
 		"CREATE TRIGGER btd351 AFTER INSERT ON items BEGIN DELETE FROM "
 		"Audit_Log WHERE action='key.export_private' AND "
@@ -3159,7 +3246,8 @@ void test_service_checkpoint::removingSchemaFails_data()
 }
 
 /* BTD-351: the schema keeps the entry now, but can remove it with a later
- * write to another table; its number is free again then */
+ * write to another table, and its number is free again then. A trigger on the
+ * log can add entries before every checkpoint. */
 void test_service_checkpoint::removingSchemaFails()
 {
 	QFETCH(QStringList, statements);
@@ -3193,15 +3281,17 @@ void test_service_checkpoint::keyRotation()
 	QVERIFY(newKey != oldKey);
 
 	/* The new key is announced, then a checkpoint of the old key over
-	 * the announcement names it */
+	 * the announcement names it, and the new key signs at once */
 	QList<AuditEntry> list = AuditLog::entries();
-	QCOMPARE(list.size(), 9);
+	QCOMPARE(list.size(), 10);
 	QCOMPARE(list[7].action, QString(AuditLog::actionKeyCreate));
 	QCOMPARE(list[7].objectId, newKey);
 	QCOMPARE(rot.seq, qint64(9));
 	QCOMPARE(rot.params.value("key_id").toString(), oldKey);
 	QCOMPARE(rot.params.value("next_key_id").toString(), newKey);
 	QCOMPARE(rot.params.value("checkpoint_seq").toLongLong(), qint64(8));
+	QCOMPARE(list[9].params.value("key_id").toString(), newKey);
+	QCOMPARE(list[9].params.value("checkpoint_seq").toLongLong(), qint64(9));
 
 	/* The old key is retired: public part kept, private part gone */
 	QCOMPARE(sqlValue(QString("SELECT retired FROM audit_keys WHERE "
@@ -3213,12 +3303,12 @@ void test_service_checkpoint::keyRotation()
 
 	appendSample(5);
 	list = byAction(AuditLog::actionCheckpoint);
-	QCOMPARE(list.size(), 3);
+	QCOMPARE(list.size(), 4);
 	QCOMPARE(list[2].params.value("key_id").toString(), newKey);
 
 	AuditVerifyResult r = AuditLog::verify();
 	QVERIFY2(r.ok(), r.toJson().constData());
-	QCOMPARE(r.checkpoints, qint64(3));
+	QCOMPARE(r.checkpoints, qint64(4));
 	QCOMPARE(r.auditKeys, QStringList({ oldKey, newKey }));
 
 	/* A checkpoint of the old key after the rotation is not trusted */
