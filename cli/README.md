@@ -42,7 +42,11 @@ bxc-pki export "BxC OT Issuing" --format trustlist --target-format opcua-dir --o
   character. What they encrypted still opens with the same password: if the UTF-8 bytes do not fit
   a database, a private key or an imported file, their Latin-1 form is tried. A database keeps the
   old form until its password is changed, so one whose password had `?` in place of other characters
-  opens with any password of the same shape until then: change the password. A token PIN from
+  opens with any password of the same shape until then: change the password (GUI, Extra > Change
+  DataBase password). The same holds for a key with a password of its own, which the change of the
+  database password does not touch: reset its password and set it again. A real `?` in a password
+  also accepts one other character there, in new databases too. On Windows `env:` is UTF-8 as well;
+  what older versions made of it, the ANSI code page, is tried as a third form. A token PIN from
   `pass:` or the GUI stays Latin-1, because a wrong second try would cost a retry of the token.
 - Keys: `--key <type>` generates a new key; the type names are exactly those of the bootstrap
   file (bxc-pki `schemas/bootstrap.schema.json` `$defs/keyType`: `rsa-2048`, `rsa-3072`,

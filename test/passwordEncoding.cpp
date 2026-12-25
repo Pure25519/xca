@@ -6,8 +6,12 @@
  */
 
 #include "ui_PwDialog.h"
+#include "widgets/MainWindow.h"
 #include "widgets/PwDialog.h"
+#include "lib/database_model.h"
+#include "lib/db_key.h"
 #include "lib/pass_info.h"
+#include "lib/pki_evp.h"
 #include "lib/PwDialogCore.h"
 
 #include "main.h"
@@ -37,4 +41,26 @@ void test_main::passwordDialogEncoding()
 	pin.setPin();
 	QCOMPARE(typed(&pin, QString::fromUtf8("M\u00fcller")),
 		QByteArray("M\xfcller"));
+}
+
+/* Extra > Change DataBase password accepts the current password in the form
+ * the old version stored: the only way to end that form */
+void test_main::changeOldFormPassword()
+{
+	const QByteArray now = QString::fromUtf8("M\u00fcller").toUtf8();
+	try {
+		openDB();
+		Database.model<db_key>()->changeDatabasePassword(
+			Passwd(QByteArray("M\xfcller")));
+		pwdialog->setExpectations(QList<pw_expect*>{
+			new pw_expect(now.constData(), pw_ok),
+			new pw_expect(now.constData(), pw_ok),
+		});
+		mainwin->changeDbPass();
+		QCOMPARE(QByteArray(pki_evp::sessionPassword()), now);
+		Passwd old(QByteArray("M\xfcller"));
+		QVERIFY(!pki_evp::validateDatabasePassword(old));
+	} catch (errorEx &err) {
+		QFAIL(CCHAR(err.getString()));
+	}
 }

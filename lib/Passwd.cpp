@@ -9,6 +9,9 @@
 #include <cstring>
 #include <utility>
 #include <openssl/crypto.h>
+#if defined(Q_OS_WIN32)
+#include <windows.h>
+#endif
 #include "Passwd.h"
 
 void secretWipe(QByteArray &b)
@@ -111,18 +114,35 @@ Passwd passwordBytes(const QString &text)
 	return pass;
 }
 
-Passwd legacyPassword(const Passwd &pass)
+QList<Passwd> legacyPasswords(const Passwd &pass)
 {
+	QList<Passwd> forms;
 	/* the "x": fromUtf8() drops a leading byte order mark */
 	Passwd marked("x");
 	marked.append(pass.constData(), pass.size());
 	QString text = QString::fromUtf8(marked.constData(), marked.size());
 	SecretGuard guard(text);
 	QByteArray latin = text.toLatin1();
-	Passwd old;
 	/* bytes that are no UTF-8 do not come back the same */
-	if (passwordBytes(text) == marked && latin != marked)
-		old.append(latin.constData() + 1, latin.size() - 1);
+	if (passwordBytes(text) != marked || latin == marked) {
+		secretCleanse(latin);
+		return forms;
+	}
+	Passwd old;
+	old.append(latin.constData() + 1, latin.size() - 1);
 	secretCleanse(latin);
-	return old;
+	forms << old;
+#if defined(Q_OS_WIN32)
+	/* as the C runtime made the environment for getenv() */
+	LPCWSTR wide = reinterpret_cast<LPCWSTR>(text.utf16()) + 1;
+	int chars = int(text.size()) - 1;
+	Passwd ansi;
+	ansi.resize(WideCharToMultiByte(CP_ACP, 0, wide, chars,
+				nullptr, 0, nullptr, nullptr));
+	WideCharToMultiByte(CP_ACP, 0, wide, chars, ansi.data(),
+				int(ansi.size()), nullptr, nullptr);
+	if (!ansi.isEmpty() && ansi != old && ansi != pass)
+		forms << ansi;
+#endif
+	return forms;
 }

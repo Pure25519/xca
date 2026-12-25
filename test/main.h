@@ -66,6 +66,7 @@ class test_main: public QObject
 
 	/* passwordEncoding.cpp */
 	void passwordDialogEncoding();
+	void changeOldFormPassword();
 
 	/* pinHexOption.cpp */
 	void pinHexOption();

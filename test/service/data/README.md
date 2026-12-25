@@ -212,6 +212,7 @@ PKCS#8, `<name>.p12` and `<name>-pbmac1.p12` the leaf with its chain. For `umlau
 `$KEYPW` and `$FILEPW` from the table:
 
 ```
+mkdir p12 pbmac1 key
 bxc-pki init --cn "Fixture CA" --key ec-p256 --validity P20Y --db umlaut.xdb --password "pass:$DBPW"
 bxc-pki request-cert --cn own.example --dns own.example --key ec-p256 --db umlaut.xdb --password "pass:$DBPW"
 cli_fixture umlaut.xdb "pass:$DBPW" template Leaf serverAuth digitalSignature

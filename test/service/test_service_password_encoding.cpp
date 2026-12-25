@@ -16,7 +16,10 @@
 #include <QTemporaryDir>
 
 #include <openssl/evp.h>
+#include <openssl/ec.h>
+#include <openssl/err.h>
 #include <openssl/pem.h>
+#include <openssl/pkcs12.h>
 
 #include <functional>
 
@@ -33,7 +36,7 @@
 
 #include "ServiceTestCase.h"
 
-/* The passwords of make.sh, as text and as the old version stored them */
+/* The passwords of data/README.md, as text */
 static const QString umlaut = QString::fromUtf8("M\u00fcller-Gr\u00fcn");
 static const QString cyrillic = QString::fromUtf8(
 	"\u043f\u0430\u0440\u043e\u043b\u044c-\u0431\u0430\u0437\u044b");
@@ -54,6 +57,16 @@ class test_service_password_encoding : public ServiceTestCase
 		return QString(SERVICE_TEST_DATA "/legacy-password/") + name;
 	}
 	void openOld(const QString &dump, const QByteArray &password);
+	/* an errorEx, not a crash and no result */
+	template <class Call> static bool fails(Call call)
+	{
+		try {
+			call();
+		} catch (errorEx &) {
+			return true;
+		}
+		return false;
+	}
 
   private slots:
 	void sourcesAgree_data();
@@ -68,6 +81,12 @@ class test_service_password_encoding : public ServiceTestCase
 	void oldKeyFiles_data();
 	void oldKeyFiles();
 	void wrongFilePassword();
+	void validPaddingByAccident();
+	void oldHashes_data();
+	void oldHashes();
+	void ownPasswordBeforePkcs8();
+	void undecryptablePkcs12();
+	void lengthOfText();
 };
 
 void test_service_password_encoding::openOld(const QString &name,
@@ -101,6 +120,169 @@ void test_service_password_encoding::openOld(const QString &name,
 	} catch (enum open_result r) {
 		QFAIL(CCHAR(QString("not opened: %1").arg(r)));
 	}
+}
+
+/* the password hashes of older versions, of the Latin-1 bytes */
+void test_service_password_encoding::oldHashes_data()
+{
+	const QByteArray stored = umlaut.toLatin1();
+	QTest::addColumn<QString>("hash");
+	QTest::newRow("T") << pki_evp::sha512passwT(stored,
+					"T0123456789abcdef");
+	QTest::newRow("S") << pki_evp::sha512passwd(stored, "S1234");
+	QTest::newRow("md5") << pki_evp::md5passwd(stored);
+}
+
+void test_service_password_encoding::oldHashes()
+{
+	QFETCH(QString, hash);
+	QVERIFY(!hash.isEmpty());
+	Passwd pass(umlaut.toUtf8());
+	QVERIFY(pki_evp::fitsHash(pass, hash));
+	QCOMPARE(QByteArray(pass), umlaut.toLatin1());
+	Passwd wrong(cyrillic.toUtf8());
+	QVERIFY(!pki_evp::fitsHash(wrong, hash));
+	QCOMPARE(QByteArray(wrong), cyrillic.toUtf8());
+}
+
+/* A key with a password of its own in the 3DES encryption from before
+ * PKCS#8 */
+void test_service_password_encoding::ownPasswordBeforePkcs8()
+{
+	const QByteArray stored = umlautKey.toLatin1();
+	pki_evp *key = dynamic_cast<pki_evp *>(
+		Database.model<db_key>()->newKey(
+			ServiceContext(ServiceContext::cli, "os:service-test"),
+			keyjob("EC:prime256v1"), "old-3des"));
+	QVERIFY(key);
+	EVP_PKEY *pkey = key->decryptKey();
+	QVERIFY(pkey);
+	unsigned char *der = nullptr;
+	int len = i2d_PrivateKey(pkey, &der);
+	EVP_PKEY_free(pkey);
+	QVERIFY(len > 0);
+
+	unsigned char iv[EVP_MAX_IV_LENGTH] = "1234567";
+	unsigned char ckey[EVP_MAX_KEY_LENGTH];
+	QByteArray blob(len + 8 + EVP_MAX_BLOCK_LENGTH, 0);
+	unsigned char *out = (unsigned char *)blob.data();
+	int n = 0, last = 0;
+	memcpy(out, iv, 8);
+	EVP_BytesToKey(EVP_des_ede3_cbc(), EVP_sha1(), iv,
+		(const unsigned char *)stored.constData(), stored.size(), 1,
+		ckey, nullptr);
+	EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
+	QCOMPARE(EVP_EncryptInit(ctx, EVP_des_ede3_cbc(), ckey, iv), 1);
+	QCOMPARE(EVP_EncryptUpdate(ctx, out + 8, &n, der, len), 1);
+	QCOMPARE(EVP_EncryptFinal_ex(ctx, out + 8 + n, &last), 1);
+	EVP_CIPHER_CTX_free(ctx);
+	OPENSSL_free(der);
+	blob.truncate(8 + n + last);
+
+	QSqlQuery q;
+	q.prepare("UPDATE private_keys SET ownPass=1, private=? WHERE item=?");
+	q.addBindValue(QString::fromLatin1(blob.toBase64()));
+	q.addBindValue(key->getSqlItemId());
+	QVERIFY(q.exec());
+	QCOMPARE(q.numRowsAffected(), 1);
+	Database.close();
+	pwdialog->expect(dbPassword);
+	Database.open(dbFile);
+
+	for (pki_evp *k : Store.getAll<pki_evp>())
+		if (k->getIntName() == "old-3des")
+			key = k;
+	QCOMPARE(key->getOwnPass(), pki_key::ptPrivate);
+	pwdialog->expect(umlautKey.toUtf8());
+	try {
+		pkey = key->decryptKey();
+	} catch (errorEx &err) {
+		QFAIL(CCHAR(err.getString()));
+	}
+	QVERIFY(pkey && EVP_PKEY_eq(pkey, key->getPubKey()) == 1);
+	EVP_PKEY_free(pkey);
+}
+
+/* In about one of 250 files of RFC 1423 the UTF-8 form of the password
+ * decrypts to valid padding: OpenSSL then reports no bad decrypt, and the
+ * old form must be tried all the same */
+void test_service_password_encoding::validPaddingByAccident()
+{
+	QByteArray stored = umlaut.toLatin1(), given = umlaut.toUtf8();
+	EVP_PKEY *pkey = EVP_EC_gen("P-256");
+	QVERIFY(pkey);
+	QByteArray pem;
+	for (int i = 0; i < 10000 && pem.isEmpty(); i++) {
+		BioByteArray b;
+		QCOMPARE(PEM_write_bio_PrivateKey_traditional(b, pkey,
+			EVP_aes_256_cbc(), (unsigned char *)stored.data(),
+			stored.size(), nullptr, nullptr), 1);
+		ERR_clear_error();
+		QByteArray text = b.byteArray();
+		EVP_PKEY_free(PEM_read_bio_PrivateKey(BioByteArray(text).ro(),
+			nullptr, nullptr, given.data()));
+		if (ERR_GET_LIB(ERR_peek_error()) == ERR_LIB_OSSL_DECODER)
+			pem = text;
+	}
+	ERR_clear_error();
+	QVERIFY2(!pem.isEmpty(), "no such file found");
+	for (int i = 0; i < 2; i++) {
+		pki_evp key;
+		pwdialog->expect(given);
+		try {
+			if (i)
+				key.fromPEMbyteArray(pem, "old.key");
+			else
+				key.fromBytes(pem, "old.key");
+		} catch (errorEx &err) {
+			QFAIL(CCHAR(err.getString()));
+		} catch (enum open_result r) {
+			QFAIL(CCHAR(QString("not read: %1").arg(r)));
+		}
+		QVERIFY(EVP_PKEY_eq(pkey, key.getPubKey()) == 1);
+	}
+	EVP_PKEY_free(pkey);
+}
+
+/* The password fits the MAC and the content still cannot be decrypted: the
+ * reason is reported, not a wrong password */
+void test_service_password_encoding::undecryptablePkcs12()
+{
+	const QByteArray password = cyrillicFile.toUtf8();
+	EVP_PKEY *pkey = EVP_EC_gen("P-256");
+	QVERIFY(pkey);
+	PKCS12 *p12 = PKCS12_create("another", "x", pkey, nullptr, nullptr,
+			0, 0, 0, -1, 0);
+	EVP_PKEY_free(pkey);
+	QVERIFY(p12);
+	QCOMPARE(PKCS12_set_mac(p12, password.constData(), password.size(),
+			nullptr, 0, 2048, EVP_sha256()), 1);
+	QString name = dir.filePath("undecryptable.p12");
+	BIO *b = BIO_new_file(name.toLocal8Bit().constData(), "wb");
+	QVERIFY(b);
+	QCOMPARE(i2d_PKCS12_bio(b, p12), 1);
+	BIO_free(b);
+	PKCS12_free(p12);
+
+	pwdialog->expect(password);
+	QString message;
+	try {
+		pki_pkcs12 read(name);
+	} catch (errorEx &err) {
+		message = err.getString();
+	}
+	QVERIFY2(message.contains("Unable to load the PKCS#12"),
+		CCHAR(message));
+}
+
+/* The limit of pass: counts characters as before, not the longer UTF-8 */
+void test_service_password_encoding::lengthOfText()
+{
+	const int max = PwDialogHeadless::maxLength;
+	QString text(max, QChar(0xfc));
+	QCOMPARE(PwDialogHeadless::readSource("pass:" + text).size(), 2 * max);
+	QVERIFY(fails([&]() {
+		PwDialogHeadless::readSource("pass:x" + text); }));
 }
 
 void test_service_password_encoding::sourcesAgree_data()
@@ -169,7 +351,10 @@ void test_service_password_encoding::legacyForm()
 {
 	QFETCH(QByteArray, given);
 	QFETCH(QByteArray, legacy);
-	QCOMPARE(QByteArray(legacyPassword(Passwd(given))), legacy);
+	QList<Passwd> forms = legacyPasswords(Passwd(given));
+	QCOMPARE(forms.isEmpty(), legacy.isEmpty());
+	if (!forms.isEmpty())
+		QCOMPARE(QByteArray(forms.first()), legacy);
 }
 
 void test_service_password_encoding::oldDatabase_data()
@@ -365,7 +550,7 @@ void test_service_password_encoding::oldKeyFiles()
 	exported.fload(data("cyrillic.key"));
 }
 
-/* Both forms are wrong: one attempt, reported as a wrong password */
+/* Both forms are wrong: reported as a wrong password */
 void test_service_password_encoding::wrongFilePassword()
 {
 	for (const QString &file : QStringList({ "umlaut.key", "umlaut.p12",

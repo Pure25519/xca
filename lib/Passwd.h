@@ -9,6 +9,7 @@
 #define __PASSWD_H
 
 #include <QByteArray>
+#include <QList>
 #include <QString>
 
 /* Zero the bytes of a secret in place (BTD-74). A buffer shared with
@@ -48,23 +49,26 @@ class Passwd: public QByteArray
  * from (BTD-348) */
 Passwd passwordBytes(const QString &text);
 
-/* The bytes the versions before BTD-348 made of the same text in the GUI
- * and from pass: Latin-1, with a question mark for every character outside
- * it. Empty if pass is ASCII or no text: then there is only one form */
-Passwd legacyPassword(const Passwd &pass);
+/* The other bytes the versions before BTD-348 made of the same text: the
+ * GUI and pass: gave Latin-1, with a question mark for every character
+ * outside it, and env: on Windows the ANSI code page. Empty if pass is
+ * ASCII or no text: then there is only one form */
+QList<Passwd> legacyPasswords(const Passwd &pass);
 
 /* Whether fits() accepts pass or, for what an older version has encrypted,
- * its legacy form; pass is the accepted form afterwards. Only to open what
- * exists: new secrets are never written with the legacy form of a text */
+ * a legacy form; pass is the accepted form afterwards. Only to open what
+ * exists: new secrets are never written with a legacy form of a text */
 template <class Fits> bool fitPassword(Passwd &pass, Fits fits)
 {
 	if (fits(pass))
 		return true;
-	Passwd old = legacyPassword(pass);
-	if (old.isEmpty() || !fits(old))
-		return false;
-	pass = old;
-	return true;
+	for (const Passwd &old : legacyPasswords(pass)) {
+		if (fits(old)) {
+			pass = old;
+			return true;
+		}
+	}
+	return false;
 }
 
 /* Wipes a string with a secret, for example a pass: source, when the

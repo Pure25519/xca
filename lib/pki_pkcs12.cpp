@@ -102,6 +102,14 @@ void pki_pkcs12::parse(const QByteArray &ba, const QString &fname)
 	 * Latin-1, the PBES2 encryption is not (BTD-348) */
 	int parsed = 0;
 	fitPassword(pass, [&](const Passwd &pw) {
+		/* another form that the MAC refuses is no second chance and
+		 * would hide the reason of the first failure */
+		ERR_set_mark();
+		bool fits = PKCS12_verify_mac(pkcs12, pw.constData(),
+						pw.size()) == 1;
+		ERR_pop_to_mark();
+		if (!fits)
+			return false;
 		ERR_clear_error();
 		parsed = PKCS12_parse(pkcs12, pw.constData(), &mykey, &mycert,
 				&certstack);

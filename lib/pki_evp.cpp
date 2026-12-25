@@ -46,16 +46,16 @@ struct RecordedPass
 	Passwd pass{};
 	/* how often the password was used */
 	int used{};
-	/* answers the next request instead of asking: the legacy form of
+	/* answer the next requests instead of asking: the legacy forms of
 	 * pass, for a file encrypted by an older version (BTD-348) */
-	Passwd legacy{};
+	QList<Passwd> legacy{};
 	bool isLegacy{};
 
-	/* After pass did not fit: true if its legacy form is next */
+	/* After pass did not fit: true if a legacy form is next */
 	bool nextForm()
 	{
 		if (!isLegacy)
-			legacy = legacyPassword(pass);
+			legacy = legacyPasswords(pass);
 		return !legacy.isEmpty();
 	}
 };
@@ -66,9 +66,9 @@ static int recordingCallback(char *buf, int size, int rwflag, void *userdata)
 	int len;
 	r->isLegacy = !r->legacy.isEmpty();
 	if (r->isLegacy) {
-		len = MIN(size, (int)r->legacy.size());
-		memcpy(buf, r->legacy.constData(), len);
-		r->legacy.cleanse();
+		Passwd form = r->legacy.takeFirst();
+		len = MIN(size, (int)form.size());
+		memcpy(buf, form.constData(), len);
 	} else {
 		len = PwDialogCore::pwCallback(buf, size, rwflag, r->info);
 	}
@@ -339,8 +339,13 @@ void pki_evp::fromPEMbyteArray(const QByteArray &ba, const QString &name)
 		p.throwError();
 		if (p.getResult() != pw_ok)
 			throw p.getResult();
-		if (!pkey && openssl_pw_error(rec.used > used) &&
-		    !rec.nextForm())
+		/* whatever the error is: the wrong form can decrypt to
+		 * valid padding (openssl_pw_error()) */
+		if (!pkey && rec.used > used && rec.nextForm()) {
+			pki_ign_openssl_error();
+			continue;
+		}
+		if (!pkey && openssl_pw_error(rec.used > used))
 			PwDialogCore::passwordRetry(p.getPurpose());
 		/* an empty queue asks again; take_openssl_errors() names an
 		 * empty queue too (BTD-95), so look first */
@@ -503,8 +508,13 @@ void pki_evp::fromBytes(const QByteArray &ba, const QString &fname)
 		p.throwError();
 		if (p.getResult() != pw_ok)
 			throw p.getResult();
-		if (!pkey && openssl_pw_error(rec.used > used) &&
-		    !rec.nextForm())
+		/* whatever the error is: the wrong form can decrypt to
+		 * valid padding (openssl_pw_error()) */
+		if (!pkey && rec.used > used && rec.nextForm()) {
+			pki_ign_openssl_error();
+			continue;
+		}
+		if (!pkey && openssl_pw_error(rec.used > used))
 			PwDialogCore::passwordRetry(p.getPurpose());
 		if (pki_ign_openssl_error())
 			break;
@@ -519,7 +529,8 @@ void pki_evp::fromBytes(const QByteArray &ba, const QString &fname)
 		int used = rec.used;
 		pkey = d2i_PKCS8PrivateKey_bio(BioByteArray(ba).ro(),
 						NULL, recordingCallback, &rec);
-		if (!pkey && rec.used > used && rec.nextForm()) {
+		while (!pkey && rec.used > used && rec.nextForm()) {
+			used = rec.used;
 			pki_ign_openssl_error();
 			pkey = d2i_PKCS8PrivateKey_bio(BioByteArray(ba).ro(),
 						NULL, recordingCallback, &rec);

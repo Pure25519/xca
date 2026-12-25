@@ -242,8 +242,12 @@ static Passwd readFirstLine(QFile &f, const QString &source)
 Passwd PwDialogHeadless::readSource(const QString &source, bool pin)
 {
 	Passwd pass;
+	/* the limit counts the characters of a text given as such, as it did
+	 * before UTF-8 made it longer (BTD-348) */
+	qsizetype length = -1;
 
 	if (source.startsWith("pass:")) {
+		length = source.size() - 5;
 		/* no QString copy of the secret; the bytes are wiped once
 		 * they are in the Passwd (BTD-74) */
 		QByteArray bytes = pin ? source.toLatin1() : source.toUtf8();
@@ -258,6 +262,14 @@ Passwd PwDialogHeadless::readSource(const QString &source, bool pin)
 					.arg(var));
 		/* the environment itself keeps the value; it belongs to
 		 * the process and its children */
+#if defined(Q_OS_WIN32)
+		/* getenv() converts it to the ANSI code page */
+		QString text = qEnvironmentVariable(var.toLocal8Bit());
+		SecretGuard guard(text);
+		if (!pin)
+			pass = passwordBytes(text);
+		else
+#endif
 		pass.append(value);
 		chompLine(pass);
 	} else if (source.startsWith("file:")) {
@@ -282,7 +294,7 @@ Passwd PwDialogHeadless::readSource(const QString &source, bool pin)
 		throw secretError(secretError::unreadable,
 			QObject::tr("The password from %1 is empty")
 				.arg(sourceName(source)));
-	if (pass.size() > maxLength)
+	if ((length < 0 ? pass.size() : length) > maxLength)
 		throw secretError(secretError::unreadable,
 			QObject::tr("The password from %1 is longer than %2 bytes")
 				.arg(sourceName(source)).arg(maxLength));

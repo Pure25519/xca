@@ -37,6 +37,7 @@
 #include "lib/database_lock.h"
 #include "lib/database_model.h"
 #include "lib/exception.h"
+#include "lib/pki_evp.h"
 #include "lib/PwDialogCore.h"
 #include "lib/settings.h"
 #include "lib/staged_file.h"
@@ -382,11 +383,16 @@ void test_service_database_lock::settingsReadUnderTheLock()
 
 void test_service_database_lock::secondInitOtherPassword_data()
 {
+	QTest::addColumn<QByteArray>("stored");
 	QTest::addColumn<QByteArray>("password");
 	QTest::addColumn<QString>("code");
-	QTest::newRow("other password") << QByteArray("another one")
-		<< "rejected";
-	QTest::newRow("same password") << QByteArray(dbPassword) << "";
+	QTest::newRow("other password") << QByteArray(dbPassword)
+		<< QByteArray("another one") << "rejected";
+	QTest::newRow("same password") << QByteArray(dbPassword)
+		<< QByteArray(dbPassword) << "";
+	/* the other program is a version before BTD-348 */
+	QTest::newRow("same password, Latin-1") << QByteArray("M\xfcller")
+		<< QByteArray("M\xc3\xbcller") << "";
 }
 
 /* Two programs create one database at once: the second one takes no
@@ -394,9 +400,10 @@ void test_service_database_lock::secondInitOtherPassword_data()
  * and encrypted keys that nobody could open. */
 void test_service_database_lock::secondInitOtherPassword()
 {
+	QFETCH(QByteArray, stored);
 	QFETCH(QByteArray, password);
 	QFETCH(QString, code);
-	QString hash = Settings["pwhash"];
+	QString hash = pki_evp::sha512passwT(stored, Settings["pwhash"]);
 	QVERIFY(!hash.isEmpty());
 	Database.close();
 	pwdialog->delegateTo(new OtherInit(db, hash, password.constData()));
