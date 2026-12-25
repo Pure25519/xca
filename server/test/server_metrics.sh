@@ -284,7 +284,14 @@ send "$R/j2" admin /v1/metrics
 jobs='xca_db_jobs_total{state="done"}'
 n=$(($(value "$R/j2" "$jobs") - $(value "$R/j1" "$jobs")))
 [ "$n" = 4 ] || fail "$n jobs between two scrapes, expected 4 with the two login entries"
+send "$R/j3" admin /v1/metrics
+# read at the SIGHUP; written now, since an idle connection is closed after 5 s
+ROLES="[ $(xs_role ca-admin "\"client_certs\": $(cc admin)"),
+  $(xs_role reader "\"client_certs\": $(cc auditor)") ]"
+config 100 limits/job_timeout_s 20 > "$WORK/xca-server.json" || die "no configuration"
 # one connection of the auditor, whose login is done before the reload
+# a connection closed early is a failed check, not the end of the shell
+trap '' PIPE
 mkfifo "$WORK/pipe"
 timeout 90 "$OPENSSL" s_client -quiet -connect "127.0.0.1:$PORT" -CAfile "$P/ca.pem" \
     -cert "$P/auditor.pem" -key "$P/auditor.key" < "$WORK/pipe" > "$R/open" 2> /dev/null &
@@ -293,16 +300,12 @@ exec 4> "$WORK/pipe"
 say() { printf 'GET %s HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n' "$1" >&4; }
 say /v1/status
 for _ in $(seq 1 60); do grep -q '"actor"\|"database"' "$R/open" && break; sleep 0.5; done
-send "$R/j3" admin /v1/metrics
-ROLES="[ $(xs_role ca-admin "\"client_certs\": $(cc admin)"),
-  $(xs_role reader "\"client_certs\": $(cc auditor)") ]"
-config 100 limits/job_timeout_s 20 > "$WORK/xca-server.json" || die "no configuration"
 "$SQL_EXEC" "$DB" -c "BEGIN IMMEDIATE" -c "SELECT 'locked'" --sleep 6 -c "COMMIT" > "$WORK/hold.out" 2>&1 &
 hold=$!
 for _ in $(seq 1 100); do grep -q locked "$WORK/hold.out" && break; sleep 0.1; done
 grep -q locked "$WORK/hold.out" || fail "the database is not locked: $(cat "$WORK/hold.out")"
 kill -HUP "$PID"
-sleep 3
+sleep 1
 say /v1/metrics
 wait "$hold"
 for _ in $(seq 1 60); do grep -q '"forbidden"\|^xca_' "$R/open" && break; sleep 0.5; done
