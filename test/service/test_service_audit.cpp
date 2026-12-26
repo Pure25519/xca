@@ -102,6 +102,9 @@ class test_service_audit : public ServiceTestCase
 	void tamper_data();
 	void tamper();
 	void appendRejectsInvalidEntries();
+	void untrustedValuesBounded_data();
+	void untrustedValuesBounded();
+	void untrustedEntryBounded();
 	void noSecretsInEntryOrExport();
 	void allowListCarriesNoSecrets();
 	void exportJsonLines();
@@ -922,6 +925,84 @@ void test_service_audit::appendRejectsInvalidEntries()
 	AuditVerifyResult r = AuditLog::verify();
 	QVERIFY(r.ok());
 	QCOMPARE(r.entries, qint64(1));
+}
+
+void test_service_audit::untrustedValuesBounded_data()
+{
+	QTest::addColumn<QString>("value");
+	QTest::addColumn<bool>("cut");
+
+	QTest::newRow("empty") << QString() << false;
+	QTest::newRow("largest") << QString(510, 'a') << false;
+	QTest::newRow("one more") << QString(511, 'a') << true;
+	QTest::newRow("escaped") << QString(200, QChar(1)) << true;
+	QTest::newRow("backslashes") << QString(300, '\\') << true;
+	QTest::newRow("two bytes each") << QString(256, QChar(0xe4)) << true;
+	QTest::newRow("surrogate pairs") << QString::fromUtf8(
+		QByteArray("\xf0\x9f\x98\x80").repeated(200)) << true;
+	QTest::newRow("shifted surrogate pairs") << "a" + QString::fromUtf8(
+		QByteArray("\xf0\x9f\x98\x80").repeated(200)) << true;
+	/* 300 KB */
+	QString subject;
+	for (int i = 0; subject.size() < 300 * 1024; i++)
+		subject += QString("OU=unit %1,").arg(i);
+	QTest::newRow("many RDNs") << subject << true;
+	QTest::newRow("looks like a cut one") << QString("CN=x[cut: 9 bytes")
+		<< true;
+}
+
+/* BTD-351: a value of an unauthenticated client has a fixed largest size
+ * in the log, says that it was cut, and two different ones never look the
+ * same. No test wrote a value of more than a few bytes before. */
+void test_service_audit::untrustedValuesBounded()
+{
+	QFETCH(QString, value);
+	QFETCH(bool, cut);
+
+	QString b = AuditParams::bounded(value);
+	QByteArray stored = AuditLog::canonicalJson(b);
+	QVERIFY2(stored.size() <= AuditParams::maxUntrusted,
+		stored.constData());
+	if (!cut) {
+		QCOMPARE(b, value);
+		return;
+	}
+	QString mark = QString("[cut: %1 bytes, sha256 %2]")
+		.arg(value.toUtf8().size()).arg(QString::fromLatin1(
+			QCryptographicHash::hash(value.toUtf8(),
+				QCryptographicHash::Sha256).toHex()));
+	QVERIFY2(b.endsWith(mark), CCHAR(b));
+	QCOMPARE(b.count("[cut: "), 1);
+	QVERIFY(value.startsWith(b.chopped(mark.size())));
+	/* no half of a surrogate pair */
+	QCOMPARE(QString::fromUtf8(b.toUtf8()), b);
+	/* a difference at the end shows, and a value made to look like the
+	 * cut one does, too */
+	QVERIFY(AuditParams::bounded(value + "x") != b);
+	QVERIFY(AuditParams::bounded(b) != b);
+}
+
+/* A refusal with every value at 300 KB: the row and its export line stay
+ * below the size doc/audit-checkpoints.md states */
+void test_service_audit::untrustedEntryBounded()
+{
+	QVariantMap p;
+	for (const char *key : { "subject", "issuer", "reason",
+			"verify_error", "tls_alert", "ca_ref", "name",
+			"item_id", "operation_id", "api_key_id",
+			"peer_address" })
+		p[key] = QString(300 * 1024, QChar(1));
+	p["count"] = 7;
+	AuditLog::append(ServiceContext(ServiceContext::rest, "os:test"),
+		AuditLog::actionAuthDenied, "connection", "",
+		AuditParams::fromMap(AuditParams::bounded(p)), "denied",
+		"tls_handshake_failed");
+	AuditEntry e = AuditLog::entries().last();
+	QCOMPARE(e.params.value("count").toInt(), 7);
+	int size = AuditLog::canonicalJson(e.toMap(true)).size();
+	QVERIFY2(size <= 8192, CCHAR(QString::number(size)));
+	QVERIFY(size > 11 * 400);
+	QVERIFY(AuditLog::verify().ok());
 }
 
 void test_service_audit::noSecretsInEntryOrExport()

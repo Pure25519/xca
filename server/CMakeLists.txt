@@ -72,12 +72,16 @@ const char rolesJson[] = R\"xcaroles(@server_roles_json@)xcaroles\";
 	${SERVER_DIR}/main.cpp
 	${SERVER_DIR}/auth.cpp ${SERVER_DIR}/auth.h
 	${SERVER_DIR}/denied_limit.cpp ${SERVER_DIR}/denied_limit.h
+	${SERVER_DIR}/health.cpp ${SERVER_DIR}/health.h
+	${SERVER_DIR}/metrics.cpp ${SERVER_DIR}/metrics.h
+	${SERVER_DIR}/test_seams.cpp ${SERVER_DIR}/test_seams.h
 	${SERVER_DIR}/tls.cpp ${SERVER_DIR}/tls.h
 	${PROJECT_BINARY_DIR}/xca_server_roles.cpp
 	${SERVER_DIR}/config.cpp ${SERVER_DIR}/config.h
 	${SERVER_DIR}/connections.cpp ${SERVER_DIR}/connections.h
 	${SERVER_DIR}/worker.cpp ${SERVER_DIR}/worker.h
 	${SERVER_DIR}/session.cpp ${SERVER_DIR}/session.h
+	${SERVER_DIR}/read.cpp ${SERVER_DIR}/read.h
 	${SERVER_DIR}/routes.cpp ${SERVER_DIR}/routes.h
 	${PROJECT_BINARY_DIR}/local.h)
   # SYSTEM: the OpenSSL 4.1 deprecations inside the header (condition 6)

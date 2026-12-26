@@ -207,6 +207,11 @@ QByteArray a1int::i2d()
 	return i2d_bytearray(I2D_VOID(i2d_ASN1_INTEGER), get0());
 }
 
+int a1int::octets() const
+{
+	return int(ASN1_STRING_get_length(in.data()));
+}
+
 int a1int::derSize() const
 {
 	return i2d_ASN1_INTEGER(in.data(), nullptr);

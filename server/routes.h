@@ -15,14 +15,18 @@
  *   5. the body is read, then authentication once more: a reload meanwhile
  *      may have revoked the certificate or changed the roles (BTD-313)
  *      the role and CA check of the operation: 403 forbidden + auth.denied
- *   6. the handler: GET /v1/status and POST /v1/reload; every other
- *      operation of roles.json is a stub that answers 501 not_implemented
+ *   6. the handler: GET /v1/status, GET /v1/metrics (metrics.h), POST
+ *      /v1/reload and the read resources with their CA scope (read.h);
+ *      every other operation of roles.json is a stub that answers 501
+ *      not_implemented
  * The certificate of a connection is verified for each request, with the
  * CRLs in use (tls.h): one that has been revoked, or whose CRL has expired,
  * is 401 with the reason in auth.denied, and the connection is closed.
  * Every error is application/problem+json with the members type, title,
  * status, detail and code; a full job queue or a job timeout is 503 with
- * Retry-After.
+ * Retry-After. So is a request that has waited longer than the job timeout
+ * for the share of its client (connections.h): right after the limit of the
+ * header, without authentication and without an audit entry.
  */
 
 #ifndef __XCA_SERVER_ROUTES_H
@@ -40,9 +44,19 @@ namespace xcaserver {
 class AuthAudit;
 class ClientCas;
 class Config;
+class DbWorker;
+class Metrics;
 class OperationTable;
 class PeerCertificate;
 class RoleHolder;
+
+/* The options of a listening socket: SO_REUSEADDR for a quick restart, not
+ * the SO_REUSEPORT of cpp-httplib, with which a second server on the same port
+ * would share its connections instead of failing (BTD-163) */
+inline void exclusivePort(socket_t sock)
+{
+	httplib::set_socket_opt(sock, SOL_SOCKET, SO_REUSEADDR, 1);
+}
 
 /* "cert:<lowercase hex SHA-256 of the peer certificate DER>", empty
  * without a peer certificate */
@@ -64,7 +78,7 @@ JobResult reloadConfiguration(DbWorker &worker, const Config &config,
 void installRoutes(httplib::Server &srv, DbWorker &worker,
 		const Config &config, const OperationTable &operations,
 		std::shared_ptr<const ClientCas> cas, RoleHolder &roles,
-		AuthAudit &audit);
+		AuthAudit &audit, Metrics &metrics);
 
 }
 

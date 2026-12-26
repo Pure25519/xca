@@ -82,36 +82,92 @@ void DbWorker::run()
 			task = std::move(queue.front());
 			queue.pop_front();
 		}
-		task.result->set_value(execute(task.job));
+		JobResult r = execute(task.job);
+		/* what the job holds ends before its caller goes on */
+		task.job = nullptr;
+		task.finish(r);
+		/* at a stop one that fails (another process holds the
+		 * database) would be followed by a wait for each other */
+		if (task.keep && r.state == JobResult::failed)
+			refuse(true);
 	}
 }
 
-JobResult DbWorker::call(Job job, qint64 timeoutS)
+JobResult DbWorker::count(JobResult r)
+{
+	ended[r.state]++;
+	return r;
+}
+
+size_t DbWorker::queued()
+{
+	std::lock_guard<std::mutex> lock(mutex);
+	return queue.size();
+}
+
+void DbWorker::refuse(bool all)
+{
+	std::deque<Task> refused, kept;
+	{
+		std::lock_guard<std::mutex> lock(mutex);
+		if (!stopping)
+			return;
+		for (Task &t : queue)
+			(t.last || (t.keep && !all) ? kept : refused)
+				.push_back(std::move(t));
+		queue.swap(kept);
+	}
+	JobResult stopped;
+	stopped.state = JobResult::stopping;
+	for (const Task &t : refused)
+		t.finish(stopped);
+}
+
+enum JobResult::state DbWorker::submit(Job job, Finish finish,
+		bool beyondMax, bool keep)
+{
+	{
+		std::lock_guard<std::mutex> lock(mutex);
+		if (stopping)
+			return JobResult::stopping;
+		if (!beyondMax && queue.size() >= queueMax)
+			return JobResult::queueFull;
+		queue.push_back(Task{ std::move(job), std::move(finish), keep,
+			false });
+	}
+	cv.notify_one();
+	return JobResult::done;
+}
+
+JobResult DbWorker::call(Job job, qint64 timeoutS, bool beyondMax)
 {
 	JobResult r;
 	auto promise = std::make_shared<std::promise<JobResult>>();
 	std::future<JobResult> result = promise->get_future();
-	{
-		std::lock_guard<std::mutex> lock(mutex);
-		if (stopping) {
-			r.state = JobResult::stopping;
-			return r;
-		}
-		if (queue.size() >= queueMax) {
-			r.state = JobResult::queueFull;
-			return r;
-		}
-		queue.push_back(Task{ std::move(job), promise });
-	}
-	cv.notify_one();
+	r.state = submit(std::move(job), [promise](const JobResult &done) {
+		promise->set_value(done);
+	}, beyondMax);
+	if (r.state != JobResult::done)
+		return count(r);
 	if (timeoutS > 0 && result.wait_for(std::chrono::seconds(timeoutS)) !=
 				std::future_status::ready) {
 		/* the job finishes on the worker; its promise is kept alive
 		 * by the task */
 		r.state = JobResult::timedOut;
-		return r;
+		return count(r);
 	}
-	return result.get();
+	return count(result.get());
+}
+
+JobResult DbWorker::read(Job job, qint64 timeoutS,
+		std::shared_ptr<std::atomic<bool>> givenUp)
+{
+	JobResult r = call([job = std::move(job), givenUp]() {
+		return *givenUp ? QJsonObject() : job();
+	}, timeoutS);
+	if (r.state == JobResult::timedOut)
+		*givenUp = true;
+	return r;
 }
 
 JobResult DbWorker::shutdown(Job last)
@@ -126,14 +182,13 @@ JobResult DbWorker::shutdown(Job last)
 	{
 		std::lock_guard<std::mutex> lock(mutex);
 		stopping = true;
-		JobResult refused;
-		refused.state = JobResult::stopping;
-		for (Task &t : queue)
-			t.result->set_value(refused);
-		queue.clear();
-		queue.push_back(Task{ std::move(last), promise });
+		queue.push_back(Task{ std::move(last),
+			[promise](const JobResult &done) {
+				promise->set_value(done);
+			}, false, true });
 	}
 	cv.notify_one();
+	refuse(false);
 	JobResult r = result.get();
 	wait();
 	return r;

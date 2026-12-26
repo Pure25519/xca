@@ -14,7 +14,9 @@
  * the TLS server is set up (tls.h: TLS 1.2 at least, the client CAs; mTLS:
  * no handshake without a client certificate of those CAs unless API keys
  * are on) and bound, the DB worker opens the database and writes
- * server.start, then the server answers until SIGTERM or SIGINT. Stop:
+ * server.start, then the server answers until SIGTERM or SIGINT. The
+ * optional health listener (BTD-163) answers from before the open until the
+ * last request is done. Stop:
  * no new connections, the running job finishes, the summaries of the
  * rate-limited auth.denied entries are written, the worker writes
  * server.stop and closes the database, the lock is released, exit 0.
@@ -61,6 +63,8 @@
 #include "auth.h"
 #include "config.h"
 #include "connections.h"
+#include "health.h"
+#include "metrics.h"
 #include "session.h"
 #include "tls.h"
 #include "worker.h"
@@ -205,23 +209,49 @@ int serve(const Config &config, const OperationTable &operations)
 			size_t(config.limits.queueMax));
 	RoleHolder roleHolder(roles);
 	AuthAudit audit(worker, config);
+	Metrics metrics(config.metrics);
 	installRoutes(srv, worker, config, operations, clientCas, roleHolder,
-			audit);
+			audit, metrics);
 	if (!srv.bind_to_port(config.listenAddress.toStdString(),
 				config.listenPort))
 		return fail("listen_failed", QObject::tr("Cannot listen on "
 			"%1:%2").arg(config.listenAddress)
 			.arg(config.listenPort));
+	/* the optional health listener, plain HTTP (BTD-163) */
+	Readiness readiness(worker, config.limits.jobTimeoutS);
+	std::unique_ptr<httplib::Server> health;
+	if (config.health.enabled) {
+		health = healthServer(readiness, worker, config.limits);
+		if (!health->bind_to_port(config.health.address.toStdString(),
+					config.health.port))
+			return fail("listen_failed", QObject::tr("Cannot "
+				"listen on %1:%2 (health)")
+				.arg(config.health.address)
+				.arg(config.health.port));
+	}
 
 	/* a stop signal during the open stops right after it */
 	std::signal(SIGTERM, onStopSignal);
 	std::signal(SIGINT, onStopSignal);
+	/* the probes are answered while the database is opened */
+	std::thread healthThread;
+	if (health)
+		healthThread = std::thread([&health]() {
+			health->listen_after_bind();
+		});
+	auto stopHealth = [&health, &healthThread]() {
+		if (!healthThread.joinable())
+			return;
+		health->stop();
+		healthThread.join();
+	};
 	worker.start();
 	JobResult opened = worker.call([&config]() {
 		return openSession(config, httpLibrary());
 	});
 	if (opened.state != JobResult::done) {
 		worker.shutdown([]() { return closeSession(); });
+		stopHealth();
 		return fail(opened.code, opened.detail);
 	}
 
@@ -242,8 +272,10 @@ int serve(const Config &config, const OperationTable &operations)
 			e.params["subject"] = r.subject;
 			e.params["issuer"] = r.issuer;
 		}
-		audit.denied(e);
+		audit.denied(e, false);
 	});
+
+	readiness.setStarted(true);
 
 	std::atomic<bool> listening{ true };
 	/* stop() is not async-signal-safe: a thread watches the flag; it
@@ -286,6 +318,7 @@ int serve(const Config &config, const OperationTable &operations)
 				reloadOnSignal(worker, config, clientCas,
 						roleHolder);
 		}
+		readiness.setStarted(false);
 		srv.stop();
 	});
 	bool ok = srv.listen_after_bind();
@@ -300,6 +333,9 @@ int serve(const Config &config, const OperationTable &operations)
 	audit.flush();
 
 	JobResult closed = worker.shutdown([]() { return closeSession(); });
+	/* the entries above may wait for the database: until they are written
+	 * the process is alive for its probes, and not ready */
+	stopHealth();
 	lock.reset();
 	if (closed.state != JobResult::done)
 		return fail(closed.code, closed.detail);

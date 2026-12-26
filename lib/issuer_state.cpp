@@ -122,7 +122,7 @@ QList<revocationRow> IssuerState::rows(const QVariant &caId)
 			"FROM revocations WHERE caId=?");
 	q.bindValue(0, caId);
 	execOrThrow(q);
-	while (q.next()) {
+	while (nextOrThrow(q)) {
 		revocationRow row;
 		row.serial = q.value(0).toString();
 		row.record = q.record();
@@ -156,7 +156,7 @@ static QString storedSerial(const QVariant &caId, const QString &hex)
 	SQL_PREPARE(q, "SELECT serial FROM revocations WHERE caId=?");
 	q.bindValue(0, caId);
 	execOrThrow(q);
-	while (q.next()) {
+	while (nextOrThrow(q)) {
 		if (normalized(q.value(0).toString()) == hex)
 			return q.value(0).toString();
 	}
@@ -868,8 +868,9 @@ QStringList IssuerState::sync(const ServiceContext &ctx, pki_x509 *ca,
 			QString object = itemId(certs.value(hex));
 			if (!have[i].contains(hex)) {
 				insertRow(caId, winner);
+				/* the rows after the first are copies of it */
 				auditRevoke(log, caId, hex, winner, object,
-					want[hex].from);
+					touched ? "sibling" : want[hex].from);
 				touched = true;
 			} else if (differ &&
 				   !have[i][hex].rev().identical(winner)) {

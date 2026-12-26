@@ -7,7 +7,8 @@
 #     (status 200, a stub 501), one without a role, the same subject under a
 #     second trusted client CA and a wrong sha256 pin get 403 + auth.denied;
 #     every operation of roles.json x every role is 403 or 501 (200 for the
-#     real handlers getStatus and reloadConfiguration), never another 2xx; an
+#     real handlers getStatus, reloadConfiguration and the reads of BTD-156,
+#     404 for a read of an object that does not exist), never another 2xx; an
 #     unknown path is 404, another method 405; a role with cas [ca-a] gets 403
 #     for an operation that names ca-b and 501 for ca-a; auth.login is written
 #     once per connection and identity (keep-alive); the TLS protocol and
@@ -41,6 +42,8 @@
 #     every other read without a CA in the request is 403 for it until its
 #     handler filters by CA (reason ca_scope_unfiltered); the table test runs
 #     the limited role over every operation with ca-b as the CA
+#  D3. a certificate with 700 RDNs writes an entry of bounded size, and two of
+#     them that differ at the end stay different (BTD-351)
 #  D2. auth.denied_total_per_minute caps the single entries of all peers;
 #     what it holds back is one summary entry rate_limited_total (peer "*")
 # Environment: SERVER, BXC_PKI, XCA, SQL_EXEC, OPENSSL, WORK, ROLES_TSV (the
@@ -323,7 +326,13 @@ if start a "$WORK/a.json"; then
             case ",$roles," in
             *",$role,"*)
                 case "$op" in
-                getStatus|reloadConfiguration) expect "$op as $role" "$out" 200 ;;
+                # getHealth, getMetrics: BTD-163
+                getStatus|reloadConfiguration|getHealth|getMetrics|listObjects|listProfiles|listPolicies|exportIndex|listTokens|exportAudit|verifyAudit)
+                    expect "$op as $role" "$out" 200 ;;
+                # BTD-156: object 1 of keys may exist or not; p1 does not
+                getObject)
+                    case "$(status "$out")" in 200|404) ;; *) fail "$op as $role: $(status "$out")" ;; esac ;;
+                getProfile|getPolicy) expect "$op as $role" "$out" 404 document_not_found ;;
                 *) expect "$op as $role" "$out" 501 not_implemented ;;
                 esac
                 ;;
@@ -332,7 +341,9 @@ if start a "$WORK/a.json"; then
             table=$((table + 1))
         done
         # BTD-311: the role limited to ca-a, every CA in the request is ca-b:
-        # only getStatus (filtered by CA) passes, nothing else
+        # only getHealth (no data) and the operations that filter by CA pass
+        # (getStatus and the reads of BTD-156), an object of ca-b is unknown
+        # to it (404)
         target=/v1$(printf '%s' "$path" | sed -e 's/{collection}/keys/' -e "s/{id}/$ID_B/" \
             -e 's/{profileId}/p1/' -e 's/{policyId}/p1/' -e 's/{slot}/0/' \
             -e 's/{tokenObjectId}/AB/' -e 's/{approvalId}/aaaaaaaaaaaaaaaaaaaaaaaaaa/')
@@ -340,7 +351,11 @@ if start a "$WORK/a.json"; then
         out="$R/t-$op-scoped"
         send "$out" scoped "$method" "$target" "$body" 'If-Match: "1"'
         case ",$roles,:$op" in
-        *",ca_admin,"*:getStatus) expect "$op as ca_admin of ca-a" "$out" 200 ;;
+        *",ca_admin,"*:getStatus|*",ca_admin,"*:getHealth|*",ca_admin,"*:listObjects|*",ca_admin,"*:listProfiles|*",ca_admin,"*:listPolicies|*",ca_admin,"*:exportIndex)
+            expect "$op as ca_admin of ca-a" "$out" 200 ;;
+        *",ca_admin,"*:getObject) expect "$op as ca_admin of ca-a" "$out" 404 unknown_reference ;;
+        *",ca_admin,"*:getProfile|*",ca_admin,"*:getPolicy)
+            expect "$op as ca_admin of ca-a" "$out" 404 document_not_found ;;
         *) expect "$op as ca_admin of ca-a" "$out" 403 forbidden ;;
         esac
         table=$((table + 1))
@@ -397,10 +412,13 @@ if start a "$WORK/a.json"; then
     [ "$got" = "$all_certs" ] || fail "status with cas [*]: '$got' certificates, expected $all_certs: $(tail -1 "$f")"
     grep -q '"ca_scope": *\["\*"\]' "$f" || fail "status with cas [*]: no ca_scope [*]: $(tail -1 "$f")"
     grep -q '"audit_entries"' "$f" || fail "status with cas [*]: no audit_entries: $(tail -1 "$f")"
+    # BTD-156: the reads filter by CA
     send "$R/a-scope-list" scoped GET /v1/certificates
-    expect "scoped listObjects" "$R/a-scope-list" 403 forbidden
+    expect "scoped listObjects" "$R/a-scope-list" 200 &&
+        { grep -q "\"id\": *$ID_A[,}]" "$R/a-scope-list" && ! grep -q "\"id\": *$ID_B[,}]" "$R/a-scope-list" ||
+            fail "scoped listObjects: not exactly the certificates of ca-a: $(tail -1 "$R/a-scope-list")"; }
     send "$R/a-scope-get" scoped GET "/v1/certificates/$ID_B"
-    expect "scoped getObject of ca-b" "$R/a-scope-get" 403 forbidden
+    expect "scoped getObject of ca-b" "$R/a-scope-get" 404 unknown_reference
     ok "A8 a role of ca-a sees nothing of ca-b"
 
     # A6: keep-alive, one connection with two requests
@@ -446,7 +464,8 @@ if start a "$WORK/a.json"; then
     have "pin mismatch" 1 "action = 'auth.denied' AND actor = 'cert:$(fp pinned)' AND $(pj reason) = 'role'"
     # 3 of A5 and 2 of the table test (generateCrl, setRevocations for ca-b)
     have "CA scope" 5 "action = 'auth.denied' AND actor = 'cert:$(fp scoped)' AND $(pj reason) = 'ca_scope' AND $(pj operation_id) IN ('generateCrl', 'setRevocations')"
-    have "unfiltered reads of a scoped role" +2 "action = 'auth.denied' AND actor = 'cert:$(fp scoped)' AND $(pj reason) = 'ca_scope_unfiltered' AND $(pj operation_id) IN ('listObjects', 'getObject')"
+    # the slots of the server belong to no CA (BTD-156: tokens and audit stay unfiltered)
+    have "unfiltered reads of a scoped role" +1 "action = 'auth.denied' AND actor = 'cert:$(fp scoped)' AND $(pj reason) = 'ca_scope_unfiltered' AND $(pj operation_id) = 'listTokens'"
     # 1 of A5 and 1 of the table test
     have "write without CA for a scoped role" 2 "action = 'auth.denied' AND actor = 'cert:$(fp scoped)' AND $(pj reason) = 'role' AND $(pj operation_id) = 'createProfile'"
     have "auth.login of ca-admin" +1 "action = 'auth.login' AND actor = 'cert:$(fp admin)' AND result = 'success' AND $(pj actor_kind) = 'cert' AND $(pj subject) = 'CN=admin' AND $(pj issuer) = '$CA1' AND $w_peer"
@@ -481,7 +500,7 @@ if start b "$WORK/b.json"; then
     send "$R/b-reader-crl" "" POST /v1/crls '{"issuer":"Scope CA A"}' "X-API-Key: $KEY_READER"
     expect "reader key, generateCrl" "$R/b-reader-crl" 403 forbidden
     send "$R/b-reader-prof" "" GET /v1/profiles "" "X-API-Key: $KEY_READER"
-    expect "reader key, listProfiles" "$R/b-reader-prof" 501 not_implemented
+    expect "reader key, listProfiles" "$R/b-reader-prof" 200
     send "$R/b-admin-key" "" POST /v1/crls '{"issuer":"Scope CA A"}' "X-API-Key: $KEY_ADMIN"
     expect "admin key from file:" "$R/b-admin-key" 501 not_implemented
     send "$R/b-admin-cert" admin GET /v1/status
@@ -547,6 +566,39 @@ if start d2 "$WORK/d2.json"; then
     have "total summary" 1 "action = 'auth.denied' AND error_code = 'rate_limited_total' AND result = 'denied' AND $(pj peer_address) = '*' AND $(pj suppressed) = 3 AND $(pj denied_per_minute) = 2"
     have "no peer summary under the total cap" 0 "action = 'auth.denied' AND error_code = 'rate_limited'"
     ok "D2 total cap: 2 entries and a summary of 3"
+fi
+
+# D3: the size of an entry (BTD-351). The certificates of two clients of an unknown
+# CA with some 700 RDNs of 64 characters and 200 SANs differ in the last RDN only
+PORT=$((BASE + 6))
+config "$PORT" false 1000 "$ROLES_A" > "$WORK/d3.json"
+rdns=$(i=0; while [ $i -lt 700 ]; do printf '/OU=%04d%060d' $i 0; i=$((i + 1)); done)
+{
+    cat "$P/client.ext"
+    printf 'subjectAltName='
+    i=0
+    while [ $i -lt 200 ]; do printf 'DNS:host%d.example,' $i; i=$((i + 1)); done
+    printf 'DNS:last.example\n'
+} > "$P/large.ext"
+for n in large1 large2; do
+    o req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout "$P/$n.key" \
+        -out "$P/$n.csr" -subj "$rdns/CN=$n"
+    o x509 -req -in "$P/$n.csr" -CA "$P/other.pem" -CAkey "$P/other.key" -CAcreateserial \
+        -out "$P/$n.pem" -days 2 -extfile "$P/large.ext"
+done
+if start d3 "$WORK/d3.json"; then
+    for n in large1 large2; do
+        send "$R/d3-$n" $n GET /v1/status
+        no_answer "certificate $n" "$R/d3-$n"
+    done
+    stop d3
+    refused="action = 'auth.denied' AND error_code = 'tls_handshake_failed'"
+    have "large certificates" 2 "$refused AND $(pj subject) LIKE '%[cut: % bytes, sha256 %]'"
+    have "entries above the largest size" 0 "$refused AND length(CAST(params AS BLOB)) > 8192"
+    have "subjects above the largest size" 0 "$refused AND length(CAST($(pj subject) AS BLOB)) > 512"
+    n=$("$SQL_EXEC" "$DB" -c "SELECT COUNT(DISTINCT $(pj subject)) FROM audit_log WHERE seq > $START AND $refused")
+    [ "$n" = 2 ] || fail "two large subjects look the same: $n"
+    ok "D3 large certificates: bounded entries, two subjects"
 fi
 
 # === E. reload ======================================================================

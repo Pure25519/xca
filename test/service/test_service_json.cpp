@@ -26,6 +26,7 @@
 #include "lib/asn1int.h"
 #include "lib/audit.h"
 #include "lib/database_model.h"
+#include "lib/db_crl.h"
 #include "lib/db_temp.h"
 #include "lib/exception.h"
 #include "lib/importexport.h"
@@ -65,6 +66,7 @@ class test_service_json : public ServiceTestCase
 	void crl();
 	void crlNumberRange_data();
 	void crlNumberRange();
+	void crlNumberTooLong();
 	void crlWithoutNextUpdate();
 	void keys();
 	void templates();
@@ -330,6 +332,8 @@ void test_service_json::crlNumberRange_data()
 	QTest::newRow("2^63") << "9223372036854775808" << false;
 	QTest::newRow("2^159") <<
 		"730750818665451459101842416358141509827966271488" << false;
+	QTest::newRow("20 octets") <<
+		"1461501637330902918203684832716283019655932542975" << false;
 }
 
 void test_service_json::crlNumberRange()
@@ -347,6 +351,29 @@ void test_service_json::crlNumberRange()
 			.arg(v.type()).arg(v.toVariant().toString())));
 		QCOMPARE(v.toString(), number);
 	}
+}
+
+/* RFC 5280 5.2.3: at most 20 octets. A longer one is not converted to
+ * decimal, which takes quadratic time (BTD-156): 100000 octets here */
+void test_service_json::crlNumberTooLong()
+{
+	pki_crl *c = makeCrl("1461501637330902918203684832716283019655932542976",
+			true);
+	QJsonObject doc = JsonReport::crl(c);
+	delete c;
+	QVERIFY(doc.contains("crl_number"));
+	QVERIFY(doc.value("crl_number").isNull());
+
+	QByteArray raw(100000, 'x');
+	a1int num;
+	num.setRaw(reinterpret_cast<const unsigned char *>(raw.constData()),
+			unsigned(raw.size()));
+	qint64 n;
+	QVERIFY(!db_crl::crlNumberValue(num, &n));
+	QVERIFY(!db_crl::crlNumberValue(a1int(QString("8000000000000000")), &n));
+	QVERIFY(!db_crl::crlNumberValue(a1int(-1L), &n));
+	QVERIFY(db_crl::crlNumberValue(a1int(7L), &n));
+	QCOMPARE(n, qint64(7));
 }
 
 /* MINOR 10 (BTD-182): a CRL without nextUpdate has next_update null; the
@@ -516,6 +543,11 @@ void test_service_json::timestamps()
 	t.fromPlain("20261028213542Z");
 	QCOMPARE(JsonReport::timestamp(t).toString(),
 		QString("2026-10-28T21:35:42Z"));
+	/* an unreadable date is not "never" (BTD-156) */
+	for (const char *text : { "2026-damaged", "" }) {
+		t.fromPlain(text);
+		QVERIFY2(JsonReport::timestamp(t).isNull(), text);
+	}
 	QCOMPARE(JsonReport::revocationReason(10).toString(),
 		QString("aACompromise"));
 	/* a code RFC 5280 does not name is its number, no reason is null

@@ -45,12 +45,19 @@ namespace TestSeams
 	/* database_model (BTD-346): called during the schema migration,
 	 * right after the copy of the old file, inside the transaction */
 	extern std::function<void()> duringMigration;
-	/* AuditLog::verify() (BTD-346): called after the entries are read,
-	 * before the audit keys and the revocations */
+	/* AuditLog::verify() (BTD-346): called after the end of the log
+	 * is reached, before the audit keys and the revocations, inside the
+	 * read transaction */
 	extern std::function<void()> duringAuditVerify;
-	/* AuditLog::verify() (BTD-346): called when everything is read,
-	 * before the hashes and signatures are computed */
+	/* AuditLog::verify() (BTD-346): called before that transaction,
+	 * after the entries were read and computed */
 	extern std::function<void()> duringAuditCompute;
+	/* AuditLog::verify() (BTD-156): called for every entry, before it
+	 * is computed */
+	extern std::function<void()> duringAuditEntry;
+	/* writeCheckpoint() (BTD-351): called after the head of the log is
+	 * read, before its last checkpoint */
+	extern std::function<void()> duringAuditSign;
 	/* pki_scard (BTD-316): the next read of CKA_EC_PARAMS of a token
 	 * key fails with the PKCS#11 return value rv */
 	void failNextEcParamsRead(unsigned long rv);

@@ -24,6 +24,7 @@
 #include "lib/oid.h"
 #include "lib/pass_info.h"
 #include "lib/pki_export.h"
+#include "lib/pki_x509.h"
 #include "lib/settings.h"
 #include "lib/sql.h"
 #include "lib/XcaProgress.h"
@@ -100,8 +101,8 @@ qint64 countItems(const QList<enum pki_type> &types)
 			"type IN (%1)").arg(t.join(",")));
 }
 
-/* The bootstrap settings rows of kind ca: bootstrap CA id -> item id of
- * the CA certificate (written by bxc-pki bootstrap) */
+}
+
 QMap<QString, qint64> bootstrapCas()
 {
 	QMap<QString, qint64> cas;
@@ -109,7 +110,7 @@ QMap<QString, qint64> bootstrapCas()
 	SQL_PREPARE(q, "SELECT value FROM settings WHERE key_ LIKE "
 		"'bootstrap_%'");
 	execOrThrow(q, "CA scope");
-	while (q.next()) {
+	while (nextOrThrow(q, "CA scope")) {
 		QJsonObject row = QJsonDocument::fromJson(
 			q.value(0).toString().toUtf8()).object();
 		if (row.value("kind").toString() == "ca")
@@ -119,17 +120,22 @@ QMap<QString, qint64> bootstrapCas()
 	return cas;
 }
 
-/* The item ids of the CA certificates of the bootstrap CA ids */
 QList<qint64> caItems(const QStringList &ids)
 {
-	QMap<QString, qint64> cas = bootstrapCas();
-	QList<qint64> items;
-	for (const QString &id : ids)
-		if (cas.contains(id) && !items.contains(cas[id]))
-			items << cas[id];
-	return items;
+	return caItems(ids, bootstrapCas());
 }
 
+QList<qint64> caItems(const QStringList &ids, const QMap<QString, qint64> &cas)
+{
+	QList<qint64> items;
+	for (const QString &id : ids) {
+		pki_x509 *ca = dynamic_cast<pki_x509 *>(
+				Store.find(quint64(cas.value(id))));
+		for (const QVariant &v : IssuerState::ids(ca))
+			if (!items.contains(v.toLongLong()))
+				items << v.toLongLong();
+	}
+	return items;
 }
 
 void installHooks()
@@ -244,6 +250,67 @@ QJsonObject statusJob(const QString &actor, const CaScope &scope)
 	return status;
 }
 
+/* Whether the last audit entry of the server was written (BTD-163); on the
+ * DB worker only */
+static bool auditWritten = true;
+
+/* A shorter wait for the lock of another process than the connection has. The
+ * pragma is SQLite's; the server opens only SQLite files */
+class ShortBusyTimeout
+{
+	static void set(int ms)
+	{
+		if (QSqlDatabase::database().driverName() != "QSQLITE")
+			return;
+		XSqlQuery q;
+		if (!q.exec(QString("PRAGMA busy_timeout = %1").arg(ms)))
+			qWarning() << "PRAGMA busy_timeout:"
+				<< q.lastError().text();
+	}
+
+  public:
+	explicit ShortBusyTimeout(int ms)
+	{
+		set(ms);
+	}
+	~ShortBusyTimeout()
+	{
+		set(DbTransaction::busyTimeoutMs);
+	}
+	ShortBusyTimeout(const ShortBusyTimeout &) = delete;
+	ShortBusyTimeout &operator=(const ShortBusyTimeout &) = delete;
+};
+
+QJsonObject readyJob()
+{
+	if (!Database.isOpen())
+		throw serviceError("no_database",
+			QObject::tr("No database is open"));
+	/* the probe has given up after two seconds; the requests behind it
+	 * need the worker. Declared first: restored after the transaction */
+	ShortBusyTimeout shortWait(1000);
+	/* the write lock an audit entry needs; waits at most the busy
+	 * timeout while another process holds it. A
+	 * read-only database gets no lock and no error here, read_only tells */
+	Transaction;
+	TransThrow();
+	if (auditWritten) {
+		TransRollback();
+	} else {
+		/* not only the lock: a real write, down to the file */
+		XSqlQuery q;
+		SQL_PREPARE(q, "INSERT INTO settings (key_, value) "
+			"VALUES ('xca_server_ready', '')");
+		execOrThrow(q, "readiness");
+		SQL_PREPARE(q, "DELETE FROM settings WHERE "
+			"key_='xca_server_ready'");
+		execOrThrow(q, "readiness");
+		TransCommitThrow();
+		auditWritten = true;
+	}
+	return QJsonObject{ { "read_only", database_model::read_only } };
+}
+
 QJsonObject appendEntry(const QString &actor, const QString &action,
 		const QString &objectType, const QString &objectId,
 		const QVariantMap &params, const QString &result,
@@ -253,10 +320,20 @@ QJsonObject appendEntry(const QString &actor, const QString &action,
 		throw serviceError("no_database",
 			QObject::tr("No database is open"));
 	ServiceContext ctx = actor.isEmpty() ? serverContext() :
-			ServiceContext(ServiceContext::rest, actor);
-	AuditEntry e = AuditLog::append(ctx, action, objectType, objectId,
-			AuditParams::fromMap(params), result, errorCode);
-	return QJsonObject{ { "seq", e.seq } };
+			ServiceContext::remoteUser(ServiceContext::rest, actor);
+	try {
+		AuditEntry e = AuditLog::append(ctx, action, objectType,
+				objectId, AuditParams::fromMap(params), result,
+				errorCode);
+		/* inside the transaction of a caller the entry is written
+		 * with its COMMIT, or lost with it */
+		DbTransaction::onRollback([]() { auditWritten = false; });
+		DbTransaction::afterCommit([]() { auditWritten = true; });
+		return QJsonObject{ { "seq", e.seq } };
+	} catch (...) {
+		auditWritten = false;
+		throw;
+	}
 }
 
 QJsonObject caScopeJob(const QJsonValue &reference, bool issuerOf)
@@ -278,7 +355,7 @@ QJsonObject caScopeJob(const QJsonValue &reference, bool issuerOf)
 	bool byId = digits.match(text).hasMatch();
 	bool byFingerprint = !reference.isDouble() &&
 				hex.match(fingerprint).hasMatch();
-	while (q.next()) {
+	while (nextOrThrow(q, "CA scope")) {
 		qint64 id = q.value(0).toLongLong();
 		if ((byId && QString::number(id) == text) ||
 		    (!reference.isDouble() && q.value(1).toString() == text)) {
@@ -313,10 +390,9 @@ QJsonObject caScopeJob(const QJsonValue &reference, bool issuerOf)
 		item = q.value(0).toLongLong();
 	}
 	QJsonArray ids;
-	QMap<QString, qint64> cas = bootstrapCas();
-	for (auto it = cas.begin(); it != cas.end(); ++it)
-		if (it.value() == item)
-			ids << it.key();
+	for (const QString &id : bootstrapCas().keys())
+		if (caItems({ id }).contains(item))
+			ids << id;
 	return QJsonObject{ { "item", item }, { "bootstrap_ids", ids } };
 }
 

@@ -30,8 +30,18 @@
  *                  refused one is answered without it, the role check comes
  *                  after it), and for the peer to take the response. After
  *                  each request the connection goes behind those that wait.
- *                  A refused handshake also waits for the DB worker, which
- *                  writes its auth.denied entry
+ *                  With three or more workers at most worker_threads - 1
+ *                  of them handle requests, half of worker_threads those
+ *                  of one client (its certificate, without one its peer);
+ *                  a request beyond that waits in the queue and holds no
+ *                  worker. So one client whose requests wait for the
+ *                  database stops neither the handshakes nor /v1/health,
+ *                  which is not counted unless its peer leaves earlier
+ *                  answers unread (BTD-156). With one or two workers it can.
+ *                  A request whose client has gone while it waited for its
+ *                  share is not run
+ *                  A refused handshake does not wait for the DB worker,
+ *                  which writes its auth.denied entry
  *
  * Deadlines, each over all the bytes, however they are spread:
  *   TLS handshake                     limits.read_timeout_s
@@ -56,6 +66,9 @@
  * server's own time. A job never gets more read time than read_timeout_s,
  * the credit only makes up for the waiting. With bodies that do not come,
  * J is read_timeout_s: read_timeout_s * (1 + 2 R) + 1 s in all.
+ * The wait of a request with its whole header for the share of its client is
+ * added in full and not part of this bound. A request that has waited longer
+ * than job_timeout_s for its share is answered 503 at its turn (routes.cpp).
  *
  * A stop closes every waiting connection at once and ends a read in
  * progress; a request that is being handled gets its response.
@@ -90,6 +103,9 @@ class TlsServer : public httplib::Server
 			const std::function<bool(SSL_CTX *)> &setup);
 	~TlsServer() override;
 	bool is_valid() const override;
+	/* In a handler: whether the request waited longer than
+	 * limits.job_timeout_s for its share of the workers */
+	static bool waitedTooLong();
 
   private:
 	class Connection;
@@ -103,6 +119,8 @@ class TlsServer : public httplib::Server
 	const size_t queue;
 	const size_t perPeer;
 	const size_t headerMax;
+	const long long jobTimeout;
+	static thread_local bool waited;
 	/* the task queue of the running listen, owned by the library */
 	Front *front{};
 };
