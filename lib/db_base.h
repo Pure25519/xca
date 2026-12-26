@@ -183,7 +183,8 @@ class db_base: public QAbstractItemModel
 			return nullptr;
 		}
 
-		void dump(const QString &dirname) const;
+		/* false if an item was not written; the error is shown */
+		bool dump(const QString &dirname) const;
 		QModelIndex index(int row, int column,
 				const QModelIndex &parent = QModelIndex()) const;
 		QModelIndex index(pki_base *pki) const;

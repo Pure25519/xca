@@ -150,6 +150,13 @@ class test_service_importexport : public ServiceTestCase
 	void pkcs7ChainRoundTrip();
 	void privateExportAudit();
 	void clipboardPrivateKey();
+	void clipboardEncryptedKeys();
+	void ssh2Lengths_data();
+	void ssh2Lengths();
+	void truncatedOpensshKey_data();
+	void truncatedOpensshKey();
+	void ssh2Ed25519Length_data();
+	void ssh2Ed25519Length();
 	void privateExportEncrypted_data();
 	void privateExportEncrypted();
 	void crlImportAuditsRevocations();
@@ -742,35 +749,173 @@ void test_service_importexport::clipboardPrivateKey()
 #endif
 }
 
+/* "PEM + PKCS#8" for several certificates (BTD-349): every key type, and
+ * a key with a password of its own, ends under the database password */
+void test_service_importexport::clipboardEncryptedKeys()
+{
+	db_key *model = Database.model<db_key>();
+	pki_x509 *ca = rsaCa();
+	QVERIFY(ca);
+	QList<pki_key *> keys;
+	for (const char *type : { "EC:prime256v1", "Ed25519", "ML-DSA-65" }) {
+		keys << newKey(type, type);
+		QVERIFY2(keys.last(), type);
+	}
+	pwdialog->expect("BTD349-own-pass");
+	model->setOwnPass(model->index(keys[0]), pki_key::ptPrivate);
+	QCOMPARE(keys[0]->getOwnPass(), pki_key::ptPrivate);
+
+	ExportSpec spec;
+	spec.clipboard = true;
+	for (pki_key *key : keys) {
+		spec.items << certFor(key, ca);
+		QVERIFY(spec.items.last());
+	}
+	Settings["CertFormat"] = QString::number(7);
+	pwdialog->expect("BTD349-own-pass");
+	QByteArray text = Database.model<db_x509>()->exportItems(ctx, spec);
+
+	QCOMPARE(text.count("-----BEGIN CERTIFICATE-----"), keys.size());
+	QCOMPARE(text.count("-----BEGIN ENCRYPTED PRIVATE KEY-----"),
+		keys.size());
+	QCOMPARE(text.count("PRIVATE KEY-----"), 2 * keys.size());
+	BIO *b = BIO_new_mem_buf(text.constData(), text.size());
+	QStringList read, expected;
+	for (pki_key *key : keys) {
+		expected << publicPem(key);
+		X509_SIG *sig = PEM_read_bio_PKCS8(b, nullptr, nullptr, nullptr);
+		PKCS8_PRIV_KEY_INFO *p8 = sig ? PKCS8_decrypt(sig, dbPassword,
+						strlen(dbPassword)) : nullptr;
+		EVP_PKEY *pkey = p8 ? EVP_PKCS82PKEY(p8) : nullptr;
+		BioByteArray pub;
+		if (pkey)
+			PEM_write_bio_PUBKEY(pub, pkey);
+		read << QString::fromLatin1(pub.byteArray());
+		EVP_PKEY_free(pkey);
+		PKCS8_PRIV_KEY_INFO_free(p8);
+		X509_SIG_free(sig);
+	}
+	BIO_free(b);
+	QCOMPARE(read, expected);
+
+	QList<AuditEntry> exported = entries("key.export_private");
+	QCOMPARE(exported.size(), keys.size());
+	for (const AuditEntry &e : exported)
+		QCOMPARE(e.params.value("encrypted").toBool(), true);
+}
+
+/* The lengths in an SSH2 public key are unsigned: the 385 bytes of an
+ * RSA-3072 modulus (0x0181) were read as 129, a cut modulus that the check
+ * of the key refuses in most cases only (BTD-349) */
+void test_service_importexport::ssh2Lengths_data()
+{
+	QTest::addColumn<QString>("type");
+	for (const char *type : { "RSA:2048", "RSA:3072", "Ed25519" })
+		QTest::newRow(type) << type;
+}
+
+void test_service_importexport::ssh2Lengths()
+{
+	QFETCH(QString, type);
+	pki_key *key = newKey(type, "ssh");
+	QVERIFY(key);
+	QByteArray ssh = exportTo(Database.model<db_key>(), key, 23, QString());
+	pki_evp read;
+	read.fromBytes(ssh, "ssh.pub");
+	QCOMPARE(publicPem(&read), publicPem(key));
+}
+
+/* An OpenSSH private key that ends where the number of keys (4 bytes) is
+ * expected, or whose next length is no length: refused, without a read
+ * past the data (BTD-349) */
+void test_service_importexport::truncatedOpensshKey_data()
+{
+	QTest::addColumn<QByteArray>("rest");
+	for (int size = 0; size < 5; size++)
+		QTest::addRow("%d bytes", size) <<
+			QByteArray("\0\0\0\1\0", 5).left(size);
+	QTest::newRow("length 0xffffffff") <<
+		QByteArray("\0\0\0\1\xff\xff\xff\xff", 8);
+	QTest::newRow("length 0x7fffffff") <<
+		QByteArray("\0\0\0\1\x7f\xff\xff\xff", 8);
+}
+
+void test_service_importexport::truncatedOpensshKey()
+{
+	QFETCH(QByteArray, rest);
+	/* magic, cipher "none", KDF "none", no KDF options */
+	QByteArray data("openssh-key-v1\0" "\0\0\0\4none" "\0\0\0\4none"
+			"\0\0\0\0", 35);
+	data += rest;
+	BioByteArray pem;
+	QVERIFY(PEM_write_bio(pem, "OPENSSH PRIVATE KEY", "",
+		(const unsigned char *)data.constData(), data.size()));
+	pki_evp key;
+	bool refused = false;
+	try {
+		key.fromBytes(pem.byteArray(), "ssh.key");
+	} catch (errorEx &err) {
+		refused = !err.getString().isEmpty();
+	}
+	QVERIFY(refused);
+}
+
+/* An Ed25519 public key that is not 32 bytes long ended in std::bad_alloc,
+ * which the command line does not catch (BTD-349) */
+void test_service_importexport::ssh2Ed25519Length_data()
+{
+	QTest::addColumn<int>("size");
+	for (int size : { 0, 1, 31, 33 })
+		QTest::addRow("%d bytes", size) << size;
+}
+
+void test_service_importexport::ssh2Ed25519Length()
+{
+	QFETCH(int, size);
+	QByteArray data("\0\0\0\x0bssh-ed25519\0\0\0", 18);
+	data += char(size) + QByteArray(size, 'A');
+	QString message;
+	try {
+		pki_evp key;
+		key.fromBytes("ssh-ed25519 " + data.toBase64(), "ssh.pub");
+	} catch (errorEx &err) {
+		message = err.getString();
+	}
+	QCOMPARE(message, QString("Invalid SSH2 public key"));
+}
+
 /* Regression (BTD-34, review of xca#17): key.export_private records
- * whether the private key left encrypted. The clipboard text of
- * CertFormat 7 ("PEM + PKCS#8") holds a traditional, unencrypted PEM key
- * (pki_evp::pem()), the entry said encrypted=true. privateExportAudit
+ * whether the private key left encrypted. privateExportAudit
  * checked the number, the parameter names and the absence of secrets of
  * the entries, not this value, and clipboardPrivateKey used only the key
- * format 20. Likewise a PKCS#12 file with an empty password (accepted
- * from the password dialog, a password source is never empty) was
- * audited as encrypted=true, although anyone reads the key; no test
- * exported with an empty password.
+ * format 20. The clipboard text of CertFormat 7 ("PEM + PKCS#8") held an
+ * unencrypted key although the format says encrypted, and this table took
+ * that for right until BTD-349. Likewise a PKCS#12 file with an empty
+ * password (accepted from the password dialog, a password source is never
+ * empty) was audited as encrypted=true, although anyone reads the key; no
+ * test exported with an empty password.
  *
  * Every private key format, as written and as audited:
  *   format                     target           encrypted
  *    4 OpenVPN                 file             no
  *    6 PEM + key               file, clipboard  no
  *    7 PEM + PKCS#8            file             yes (AES-256-CBC)
- *    7 PEM + PKCS#8            clipboard        no
+ *    7 PEM + PKCS#8            clipboard        yes, database password
  *   14 PKCS #12 chain          file             yes
  *   14 PKCS #12 chain          file, empty pw   no
  *   15 PKCS #12                file             yes
  *   15 PKCS #12                file, empty pw   no
  *   20 PEM private             file, clipboard  no
  *   21 PEM encrypted           file             yes (AES-256-CBC)
+ *   21 PEM encrypted           clipboard (*)    yes, database password
  *   22 SSH2 private            file             no
  *   25 DER private             file             no
  *   26 PVK private (RSA, DSA)  file             no
  *   28 PKCS #8 encrypted       file             yes (AES-256-CBC)
+ *   28 PKCS #8 encrypted       clipboard (*)    yes, database password
  *   29 PKCS #8                 file, clipboard  no
  *   50 JSON Web Key private    file             no
+ *  (*) not in the menu, only as a stored setting
  *  7, 21, 28 with an empty password: rejected (missing_password), no
  *   key.export_private
  * Checked with the openssl program: an encrypted key reads with the
@@ -789,16 +934,18 @@ void test_service_importexport::privateExportEncrypted_data()
 	QTest::newRow("6 PEM + key") << true << 6 << false << false << false;
 	QTest::newRow("6 PEM + key, clipboard") << true << 6 << true << false << false;
 	QTest::newRow("7 PEM + PKCS#8") << true << 7 << false << true << false;
-	QTest::newRow("7 PEM + PKCS#8, clipboard") << true << 7 << true << false << false;
+	QTest::newRow("7 PEM + PKCS#8, clipboard") << true << 7 << true << true << false;
 	QTest::newRow("14 PKCS#12 chain") << true << 14 << false << true << false;
 	QTest::newRow("15 PKCS#12") << true << 15 << false << true << false;
 	QTest::newRow("20 PEM private") << false << 20 << false << false << false;
 	QTest::newRow("20 PEM private, clipboard") << false << 20 << true << false << false;
 	QTest::newRow("21 PEM encrypted") << false << 21 << false << true << false;
+	QTest::newRow("21 PEM encrypted, clipboard") << false << 21 << true << true << false;
 	QTest::newRow("22 SSH2 private") << false << 22 << false << false << false;
 	QTest::newRow("25 DER private") << false << 25 << false << false << false;
 	QTest::newRow("26 PVK private") << false << 26 << false << false << false;
 	QTest::newRow("28 PKCS#8 encrypted") << false << 28 << false << true << false;
+	QTest::newRow("28 PKCS#8 encrypted, clipboard") << false << 28 << true << true << false;
 	QTest::newRow("29 PKCS#8") << false << 29 << false << false << false;
 	QTest::newRow("29 PKCS#8, clipboard") << false << 29 << true << false << false;
 	QTest::newRow("50 JWK private") << false << 50 << false << false << false;
@@ -824,7 +971,9 @@ void test_service_importexport::privateExportEncrypted()
 	QFETCH(bool, clipboard);
 	QFETCH(bool, encrypted);
 	QFETCH(bool, emptyPassword);
-	QString passin = QString("env:%1").arg(exportVar);
+	/* the clipboard text is encrypted with the database password */
+	QString passin = clipboard ? QString("pass:%1").arg(dbPassword) :
+				QString("env:%1").arg(exportVar);
 	const pki_export *xport = pki_export::by_id(format);
 
 	importChain();

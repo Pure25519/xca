@@ -38,6 +38,8 @@ bool TestSeams::openFailsAfterUnlock()
 	return fail;
 }
 
+std::function<void()> TestSeams::afterAuditKeyGenerated;
+
 static bool lateOpenFailure;
 
 void TestSeams::failNextOpenAfterModels()

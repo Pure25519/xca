@@ -461,7 +461,7 @@ pki_base *db_base::insert(pki_base *item)
 	return insertPKI(item);
 }
 
-void db_base::dump(const QString &dir) const
+bool db_base::dump(const QString &dir) const
 {
 	QString dirname = dir + "/" + class_name;
 	QDir d(dirname);
@@ -478,7 +478,9 @@ void db_base::dump(const QString &dir) const
 	}
 	catch (errorEx &err) {
 		XCA_ERROR(err);
+		return false;
 	}
+	return true;
 }
 
 QModelIndex db_base::index(int row, int column,

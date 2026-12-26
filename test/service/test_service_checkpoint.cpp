@@ -2228,6 +2228,7 @@ void test_service_checkpoint::emptyPasswordSigns()
 	KeyContext::session()->passHash = pki_evp::sha512passwT(QByteArray(),
 						KeyContext::session()->passHash);
 	KeyContext::session()->password.cleanse();
+	Settings["pwhash"] = KeyContext::session()->passHash;
 	QVERIFY(pki_evp::validateDatabasePassword(Passwd()));
 	appendSample(2);
 	AuditLog::checkpoint(ctx);
@@ -3106,7 +3107,7 @@ void test_service_checkpoint::checkpointOfForeignKey()
 	appendSample(2);
 	AuditLog::checkpoint(ctx);
 	Passwd pass;
-	pass = "mallory";
+	pass = dbPassword; /* generate() takes no other one (BTD-349) */
 	AuditKey::Generated k = AuditKey::generate(pass);
 	forgeEntry(AuditLog::actionKeyCreate, k.id, QVariantMap {
 		{ "key_id", k.id }, { "key_type", AuditKey::typeEd25519 },
@@ -3151,7 +3152,7 @@ void test_service_checkpoint::invalidAnnouncement()
 	if (!first)
 		AuditLog::checkpoint(ctx);
 	Passwd pass;
-	pass = "mallory";
+	pass = dbPassword; /* generate() takes no other one (BTD-349) */
 	AuditKey::Generated k = AuditKey::generate(pass);
 	forgeEntry(AuditLog::actionKeyCreate, id, QVariantMap {
 		{ "key_id", id }, { "key_type", AuditKey::typeEd25519 },

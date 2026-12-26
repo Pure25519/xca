@@ -23,6 +23,12 @@ class pki_evp: public pki_key
 {
 		Q_OBJECT
 		QByteArray encKey;
+		/* the password hash that encKey, encrypted with the common
+		 * password, belongs to; empty if the caller gave the
+		 * password (BTD-349) */
+		QString encHash{};
+		void checkPasswordHash() const;
+		void forgetEncKey();
 		void init();
 		QByteArray getEncKey() const;
 		QString encKey_b64()
@@ -51,6 +57,21 @@ class pki_evp: public pki_key
 		 * (KeyContext, BTD-72); empty without an open database */
 		static Passwd sessionPassword();
 		static QString sessionHash();
+		/* The database password of the session or, if it is not the
+		 * one of the database now, asked for with the description
+		 * (BTD-349). In a transaction it does not ask because
+		 * another process has changed the password, but throws
+		 * database_password_changed. hash: the stored hash that the
+		 * password fits */
+		static Passwd databasePassword(const QString &description,
+				QString *hash = nullptr);
+		/* serviceError database_password_changed if the password
+		 * of the session is no longer the one of the database */
+		static void checkSessionPassword();
+		/* After a setOwnPass() that was not stored: the row is as it
+		 * was, and so is this object */
+		void revertOwnPass(enum passType stored);
+		[[noreturn]] static void throwPasswordChanged();
 		static QString md5passwd(QByteArray pass);
 		static QString sha512passwd(QByteArray pass, QString salt);
 		static QString sha512passwT(QByteArray pass, QString salt);
@@ -86,6 +107,9 @@ class pki_evp: public pki_key
 					const Passwd &ownPassBuf) const;
 		EVP_PKEY *priv2pub(EVP_PKEY* key);
 		static QString removeTypeFromIntName(QString n);
+		static bool isLegacyBlob(const QByteArray &blob);
+		/* serviceError private_key_unreadable: the row is damaged */
+		[[noreturn]] void throwUnreadable() const;
 
 		/* ML-DSA private key encodings of RFC 9881 (BTD-16): "both"
 		 * (seed and expanded key), "seed", "expanded" */
@@ -97,6 +121,7 @@ class pki_evp: public pki_key
 				const ExportOptions &opts);
 		EVP_PKEY *load_ssh_ed25519_privatekey(const QByteArray &ba,
 						const pass_info &p);
+		static Passwd dumpPassword();
 		void writeDefault(const QString &dirname) const;
 		/* enc NULL: unencrypted, pass is ignored. No prompt: the
 		 * caller provides the password (BTD-34). An ML-DSA key in

@@ -45,6 +45,17 @@ class AuditKey
 		QString id{};
 		QByteArray publicPem{};
 		QByteArray encryptedPrivate{};   // PKCS#8 DER, AES-256
+		/* The stored hash of the password that encrypts it, for
+		 * store(); never written or logged (BTD-349) */
+		QString passHash{};
+
+		Generated() = default;
+		Generated(const Generated &) = default;
+		Generated &operator=(const Generated &) = default;
+		~Generated()
+		{
+			secretCleanse(passHash);
+		}
 	};
 
 	/* The database password as pki_evp::tryDecryptKey() gets it: the
@@ -55,7 +66,11 @@ class AuditKey
 	static Passwd password(bool ask = true);
 	/* Generates a key encrypted with pass, without storing it */
 	static Generated generate(const Passwd &pass);
-	/* Stores a generated key; the caller announces it in the chain */
+	/* Stores a generated key; the caller announces it in the chain.
+	 * Throws serviceError("database_password_changed"), before it
+	 * writes, if the password of the database is no longer the one that
+	 * encrypts the key: compared under the write lock, in a transaction
+	 * of its own without one of the caller (BTD-349) */
 	static void store(const Generated &key);
 	/* The id of the key that signs new checkpoints, empty if none yet */
 	static QString current();

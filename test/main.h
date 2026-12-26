@@ -71,6 +71,10 @@ class test_main: public QObject
 	/* pinHexOption.cpp */
 	void pinHexOption();
 
+	/* dumpDatabase.cpp */
+	void dumpAfterCancelledPassword();
+	void changeStalePassword();
+
 	/* dnBounds.cpp */
 	void dnUpperBounds();
 

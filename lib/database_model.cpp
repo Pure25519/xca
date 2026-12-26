@@ -403,9 +403,8 @@ bool database_model::checkForOldDbFormat(const QString &dbfile) const
 		return 0;
 	if (!file.open(QIODevice::ReadOnly))
 		return 0;
-	file.read(head, sizeof head);
-	file.close();
-	return !memcmp(head, magic, sizeof head);
+	return file.read(head, sizeof head) == (qint64)sizeof head &&
+		!memcmp(head, magic, sizeof head);
 }
 
 /* Until BTD-52 PBE-SHA1-3DES was the compiled PKCS#12 default, and the
@@ -790,20 +789,104 @@ void database_model::timerEvent(QTimerEvent *event)
 	DbTransaction::DatabaseStamp = stamp;
 }
 
+/* The database password for the time of a dump: the session is as locked
+ * afterwards as it was before */
+class SessionUnlock
+{
+	KeyContext *keys{ KeyContext::session() };
+	Passwd before{};
+
+  public:
+	explicit SessionUnlock(const Passwd &pass)
+	{
+		before = keys->password;
+		keys->password = pass;
+	}
+	SessionUnlock(const SessionUnlock &) = delete;
+	SessionUnlock &operator=(const SessionUnlock &) = delete;
+	~SessionUnlock()
+	{
+		keys->password = before;
+	}
+};
+
+static QList<pki_evp *> privateKeys()
+{
+	QList<pki_evp *> list;
+	for (pki_evp *key : Store.getAll<pki_evp>())
+		if (key->isPrivKey())
+			list << key;
+	return list;
+}
+
 void database_model::dump_database(const QString &dirname) const
 {
 	if (dirname.isEmpty())
 		return;
+	/* like an export: nothing leaves without its audit entry */
+	if (read_only)
+		throw serviceError("read_only_database", tr("The database is "
+			"read-only. A dump needs an entry in its audit log"));
 
-	QDir d(dirname);
-	if (!d.exists() && !d.mkdir(dirname)) {
-		throw errorEx(tr("Unable to create '%1': %2").arg(dirname));
-		return;
+	ServiceContext ctx = ServiceContext::localUser(
+				ServiceContext::processChannel);
+	AuditParams params;
+	params.set("file", dirname);
+	QString failure = "cancelled";
+	try {
+		/* The verified password encrypts the private keys. Asked for
+		 * once and before anything is written (BTD-349) */
+		std::unique_ptr<SessionUnlock> unlock;
+		if (!privateKeys().isEmpty())
+			unlock.reset(new SessionUnlock(
+						pki_evp::dumpPassword()));
+		failure = "incomplete_dump";
+
+		QDir d(dirname);
+		if (!d.exists() && !d.mkdir(dirname))
+			throw errorEx(tr("Could not create directory %1")
+					.arg(nativeSeparator(dirname)));
+
+		/* The entries first: they may name a key that is not written
+		 * then, and a failure entry follows, but none is missing.
+		 * The keys as they are after the prompt */
+		{
+			Transaction;
+			TransThrow();
+			AuditParams all = params;
+			all.set("count",
+				(qint64)Store.getAll<pki_base>().size());
+			AuditLog::append(ctx, "database.dump", "database",
+					QString(), all);
+			for (pki_evp *key : privateKeys()) {
+				AuditParams p = params;
+				p.set("name", key->getIntName());
+				p.set("fingerprint",
+					key->fingerprint("der sha256"));
+				p.set("encrypted", true);
+				AuditLog::append(ctx, "key.export_private",
+					"key", key->getSqlItemId().toString(),
+					p);
+			}
+			TransCommitThrow();
+		}
+
+		qDebug() << "Dumping to" << dirname;
+		bool complete = true;
+		foreach(db_base *model, models)
+			complete &= model->dump(dirname);
+		if (!complete)
+			AuditLog::appendFailure(ctx, "database.dump",
+				"database", QString(), params, failure);
+	} catch (serviceError &err) {
+		AuditLog::appendFailure(ctx, "database.dump", "database",
+				QString(), params, err.code);
+		throw;
+	} catch (...) {
+		AuditLog::appendFailure(ctx, "database.dump", "database",
+				QString(), params, failure);
+		throw;
 	}
-
-	qDebug() << "Dumping to" << dirname;
-	foreach(db_base *model, models)
-		model->dump(dirname);
 }
 
 QString database_model::get_default_db() const

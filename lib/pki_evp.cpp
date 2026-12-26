@@ -89,10 +89,85 @@ Passwd pki_evp::sessionPassword()
 	return keys ? keys->password : Passwd();
 }
 
+/* The hash as it is stored now, not as it was when the session began:
+ * another process may have changed the password since (BTD-349). A hash in
+ * an older form than "T" was not written by a password change; for it the
+ * session has the new form (database_model::pwhashUpgrade()) */
 QString pki_evp::sessionHash()
 {
 	KeyContext *keys = KeyContext::session();
-	return keys ? keys->passHash : QString();
+	if (!keys || keys->passHash.isEmpty())
+		return QString();
+	XSqlQuery q;
+	SQL_PREPARE(q, "SELECT value FROM settings WHERE key_='pwhash'");
+	q.exec();
+	/* not readable is not unchanged */
+	if (q.lastError().isValid())
+		throwSqlError(q.lastError(), tr("The password of the database "
+			"could not be checked"));
+	QString stored = q.first() ? q.value(0).toString() : QString();
+	return stored.startsWith("T") ? stored : keys->passHash;
+}
+
+void pki_evp::throwPasswordChanged()
+{
+	throw serviceError("database_password_changed", tr(
+		"Another program has changed the password of the database. "
+		"Nothing was stored; open the database again with the new "
+		"password"));
+}
+
+void pki_evp::checkSessionPassword()
+{
+	KeyContext *keys = KeyContext::session();
+	QString hash = sessionHash();
+	/* another salt of the same password is no change */
+	if (keys && hash != keys->passHash &&
+	    sha512passwT(keys->password, hash) != hash)
+		throwPasswordChanged();
+}
+
+Passwd pki_evp::databasePassword(const QString &description, QString *hash)
+{
+	Passwd pass = sessionPassword();
+	/* read before the check: a change after it is found when the key is
+	 * stored */
+	QString checked = sessionHash();
+	pass_info p(XCA_TITLE, description);
+	p.setPurpose(pass_info::DatabasePassword);
+	while (!validateDatabasePassword(pass)) {
+		if (DbTransaction::active())
+			checkSessionPassword();
+		if (PwDialogCore::execute(&p, &pass,
+				sessionHash().isEmpty()) != pw_ok)
+			throw errorEx(tr("Password input aborted"));
+		checked = sessionHash();
+	}
+	if (hash)
+		*hash = checked;
+	return pass;
+}
+
+void pki_evp::forgetEncKey()
+{
+	encKey.fill(0);
+	encKey.clear();
+	secretCleanse(encHash);
+}
+
+void pki_evp::revertOwnPass(enum passType stored)
+{
+	forgetEncKey();
+	ownPass = stored;
+}
+
+/* In the transaction that stores encKey: the password must still be the one
+ * it was encrypted with, otherwise nobody could open the key (BTD-349) */
+void pki_evp::checkPasswordHash() const
+{
+	if (ownPass == ptCommon && !encHash.isEmpty() &&
+	    encHash != sessionHash())
+		throwPasswordChanged();
 }
 
 void pki_evp::init()
@@ -144,10 +219,16 @@ bool pki_evp::sqlUpdatePrivateKey()
 	q.bindValue(1, ownPass);
 	q.bindValue(2, sqlItemId);
 	AffectedItems(sqlItemId);
+	try {
+		checkPasswordHash();
+	} catch (...) {
+		/* the stored one counts */
+		forgetEncKey();
+		throw;
+	}
 	bool ok = q.exec();
 
-	encKey.fill(0);
-	encKey.clear();
+	forgetEncKey();
 
 	if (!ok)
 		throwSqlError(q.lastError(), tr("The private key '%1' could "
@@ -269,6 +350,7 @@ pki_evp::pki_evp(const pki_evp *pk)
 	ownPass = pk->ownPass;
 	isPub = pk->isPub;
 	encKey = pk->getEncKey();
+	encHash = pk->encHash;
 }
 
 pki_evp::pki_evp(const QString &n, int type)
@@ -469,8 +551,7 @@ EVP_PKEY *pki_evp::load_ssh_ed25519_privatekey(const QByteArray &ba,
 		throw(errorEx(tr("Encrypted SSH ED25519 keys not supported, yet")));
 	}
 	// check bytes 00 00 00 01
-	const char *d = content.constData();
-	if (d[0] || d[1] || d[2] || d[3] != 1)
+	if (!content.startsWith(QByteArray("\0\0\0\1", 4)))
 		return NULL;
 	content.remove(0, 4);
 	// Handle first occurrence of the public key
@@ -627,21 +708,14 @@ EVP_PKEY *pki_evp::tryDecryptKey() const
 	} else if (ownPass == ptBogus) { // BOGUS pass
 		ownPassBuf = "Bogus";
 	} else {
-		ownPassBuf = sessionPassword();
-		pass_info p(XCA_TITLE, tr("Please enter the database password for decrypting the key '%1'").arg(getIntName()));
-		p.setPurpose(pass_info::DatabasePassword);
-		while (!validateDatabasePassword(ownPassBuf)) {
-			ret = PwDialogCore::execute(&p, &ownPassBuf,
-							sessionHash().isEmpty());
-			if (ret != 1)
-				throw errorEx(tr("Password input aborted"),
-						getClassName());
-		}
+		ownPassBuf = databasePassword(tr("Please enter the database password for decrypting the key '%1'").arg(getIntName()));
 	}
 	QByteArray myencKey = getEncKey();
 	qDebug() << "myencKey.size()"<<myencKey.size();
+	bool legacy = isLegacyBlob(myencKey);
 	if (myencKey.size() == 0)
-		throw errorEx(tr("Private key has 0 size"));
+		throw serviceError("private_key_unreadable",
+			tr("Private key has 0 size"));
 
 	EVP_PKEY *priv = NULL;
 	X509_SIG *p8 = d2i_PKCS8_bio(BioByteArray(myencKey).ro(), NULL);
@@ -672,15 +746,15 @@ EVP_PKEY *pki_evp::tryDecryptKey() const
 					tr("The password of the private key '%1' "
 					"was not accepted").arg(getIntName()),
 					pass_info::KeyPassword);
-			throw errorEx(tr("Decryption of private key '%1' failed")
+			throw serviceError("private_key_unreadable",
+				tr("Decryption of private key '%1' failed")
 							.arg(getIntName()));
 		}
 		/* Decrypted, but OpenSSL refuses the key: an error, not a
 		 * NULL that decryptKey() retries and callers use (BTD-16) */
 		if (!priv) {
 			pki_ign_openssl_error();
-			throw errorEx(tr("The private key '%1' in the database "
-				"cannot be read").arg(getIntName()));
+			throwUnreadable();
 		}
 	} else {
 		pki_ign_openssl_error();
@@ -693,46 +767,64 @@ EVP_PKEY *pki_evp::tryDecryptKey() const
 		myencKey.fill(0);
 	}
 	pki_openssl_error();
+	/* as above: a wrong password of its own, or a damaged key */
+	if (!priv && ownPass == ptPrivate && legacy)
+		throw secretError(secretError::rejected,
+			tr("The password of the private key '%1' "
+			"was not accepted").arg(getIntName()),
+			pass_info::KeyPassword);
+	if (!priv)
+		throwUnreadable();
 	return priv;
 }
 
+void pki_evp::throwUnreadable() const
+{
+	throw serviceError("private_key_unreadable",
+		tr("The private key '%1' in the database cannot be read")
+			.arg(getIntName()));
+}
+
+/* The format of XCA 1.x: the IV (8 bytes) and at least one block of
+ * 3DES-CBC, 8 bytes each. The row can hold anything (BTD-349) */
+bool pki_evp::isLegacyBlob(const QByteArray &blob)
+{
+	return blob.size() >= 16 && blob.size() % 8 == 0;
+}
+
+/* NULL, with an empty OpenSSL error queue, if the blob is damaged or the
+ * password does not fit. The blob is wiped */
 EVP_PKEY *pki_evp::legacyDecryptKey(QByteArray &myencKey,
 				    const Passwd &ownPassBuf) const
 {
-	unsigned char *p;
-	const unsigned char *p1;
-	int outl, decsize;
-	unsigned char iv[EVP_MAX_IV_LENGTH];
-	unsigned char ckey[EVP_MAX_KEY_LENGTH];
+	EVP_PKEY *tmpkey = nullptr;
 
 	qDebug() << "legacyDecrypt" << this << myencKey.size();
-	EVP_PKEY *tmpkey;
-	EVP_CIPHER_CTX *ctx;
+	if (!isLegacyBlob(myencKey))
+		return nullptr;
+
 	const EVP_CIPHER *cipher = EVP_des_ede3_cbc();
-	p = (unsigned char *)OPENSSL_malloc(myencKey.size());
-	Q_CHECK_PTR(p);
-	p1 = p;
-	memset(iv, 0, EVP_MAX_IV_LENGTH);
-
-	memcpy(iv, myencKey.constData(), 8); /* recover the iv */
-	/* generate the key */
-	EVP_BytesToKey(cipher, EVP_sha1(), iv,
-		ownPassBuf.constUchar(), ownPassBuf.size(), 1, ckey, NULL);
-	ctx = EVP_CIPHER_CTX_new();
-	EVP_DecryptInit(ctx, cipher, ckey, iv);
-	EVP_DecryptUpdate(ctx, p , &outl,
-		(const unsigned char*)myencKey.constData() +8,
-		myencKey.size() -8);
-	decsize = outl;
-	EVP_DecryptFinal_ex(ctx, p + decsize , &outl);
-
-	EVP_CIPHER_CTX_cleanup(ctx);
-	decsize += outl;
-	tmpkey = d2i_PrivateKey(getKeyType(), NULL, &p1, decsize);
-	OPENSSL_cleanse(p, myencKey.size());
-	OPENSSL_free(p);
+	const unsigned char *iv = (const unsigned char *)myencKey.constData();
+	int len = myencKey.size() - 8, outl = 0, finl = 0;
+	unsigned char ckey[EVP_MAX_KEY_LENGTH];
+	Passwd plain;
+	plain.resize(len + 8);
+	unsigned char *p = (unsigned char *)plain.data();
+	EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
+	Q_CHECK_PTR(ctx);
+	/* generate the key, the salt is the IV */
+	if (EVP_BytesToKey(cipher, EVP_sha1(), iv, ownPassBuf.constUchar(),
+			ownPassBuf.size(), 1, ckey, nullptr) > 0 &&
+	    EVP_DecryptInit_ex(ctx, cipher, nullptr, ckey, iv) > 0 &&
+	    EVP_DecryptUpdate(ctx, p, &outl, iv + 8, len) > 0 &&
+	    EVP_DecryptFinal_ex(ctx, p + outl, &finl) > 0)
+	{
+		const unsigned char *p1 = p;
+		tmpkey = d2i_PrivateKey(getKeyType(), nullptr, &p1, outl + finl);
+	}
 	EVP_CIPHER_CTX_free(ctx);
-	pki_openssl_error();
+	OPENSSL_cleanse(ckey, sizeof ckey);
+	pki_ign_openssl_error();
 	myencKey.fill(0);
 	return tmpkey;
 }
@@ -973,6 +1065,7 @@ void pki_evp::encryptKey(const char *password)
 	Passwd ownPassBuf;
 
 	pki_openssl_error();
+	secretCleanse(encHash);
 	/* This key has its own, private password */
 	if (ownPass == ptPrivate) {
 		int ret;
@@ -993,17 +1086,7 @@ void pki_evp::encryptKey(const char *password)
 			ownPassBuf = password;
 			pki_openssl_error();
 		} else {
-			int ret = 0;
-			ownPassBuf = sessionPassword();
-			pass_info p(XCA_TITLE, tr("Please enter the database password for encrypting the key"));
-			p.setPurpose(pass_info::DatabasePassword);
-			while (!validateDatabasePassword(ownPassBuf)) {
-				ret = PwDialogCore::execute(&p, &ownPassBuf,
-							sessionHash().isEmpty());
-				if (ret != 1)
-					throw errorEx("Password input aborted",
-							getClassName());
-			}
+			ownPassBuf = databasePassword(tr("Please enter the database password for encrypting the key"), &encHash);
 		}
 	}
 
@@ -1067,7 +1150,7 @@ void pki_evp::bogusEncryptKey()
 
 pki_evp::~pki_evp()
 {
-	encKey.fill(0);
+	forgetEncKey();
 }
 
 QSqlError pki_evp::insertSqlData()
@@ -1079,14 +1162,14 @@ QSqlError pki_evp::insertSqlData()
 	if (isPubKey())
 		return QSqlError();
 
+	checkPasswordHash();
 	SQL_PREPARE(q, "INSERT INTO private_keys (item, ownPass, private) "
 		  "VALUES (?, ?, ?)");
 	q.bindValue(0, sqlItemId);
 	q.bindValue(1, ownPass);
 	q.bindValue(2, encKey_b64());
 	q.exec();
-	encKey.fill(0);
-	encKey.clear();
+	forgetEncKey();
 	return q.lastError();
 }
 
@@ -1104,17 +1187,15 @@ void pki_evp::restoreSql(const QSqlRecord &rec)
 QByteArray pki_evp::getEncKey() const
 {
 	XSqlQuery q;
-	QSqlError e;
-	QByteArray ba;
 
 	if (encKey.size() > 0 || !sqlItemId.isValid())
 		return encKey;
 
 	SQL_PREPARE(q, "SELECT private FROM private_keys WHERE item=?");
 	q.bindValue(0, sqlItemId);
-	q.exec();
-	e = q.lastError();
-	if (e.isValid() || !q.first())
+	/* a failure is no damaged key */
+	execOrThrow(q);
+	if (!q.first())
 		return QByteArray();
 	return QByteArray::fromBase64(q.value(0).toByteArray().trimmed());
 }
@@ -1142,30 +1223,53 @@ int PEM_write_bio_PrivateKey_traditional(BIO *bp, EVP_PKEY *x,
 			pem.toLatin1(), bp, (char*)x, enc, kstr, klen, cb, u);
 }
 
+/* The database password for a private key that leaves the database under
+ * it. An empty one protects nothing: refused (BTD-349) */
+Passwd pki_evp::dumpPassword()
+{
+	Passwd pass = databasePassword(tr("Please enter the database password. "
+			"It encrypts the private keys that are written"));
+	if (pass.isEmpty())
+		throw serviceError("missing_password", tr("The password of the "
+			"database is empty and cannot protect the private keys "
+			"that are written. Set a password for the database, or "
+			"export the keys with a password"));
+	return pass;
+}
+
+/* The clipboard text. A format with F_CRYPT, also the one with the
+ * certificate, is encrypted with the database password (BTD-349) */
 bool pki_evp::pem(BioByteArray &b, const pki_export *xport,
 			const ExportOptions &opts)
 {
-	EVP_PKEY *pkey;
+	bool pkcs8 = xport->match_all(F_PKCS8);
 
-	if (xport->match_all(F_PEM | F_PRIVATE)) {
-		pkey = decryptKeyForExport(opts);
-		int ok = PEM_write_bio_PrivateKey_traditional(b, pkey, nullptr,
-						nullptr, 0, nullptr, nullptr);
-		EVP_PKEY_free(pkey);
-		export_check(ok, "PEM_write_bio_PrivateKey_traditional", what());
-	} else if (xport->match_all(F_PKCS8 | F_PRIVATE)) {
-		const EVP_CIPHER *algo = xport->match_all(F_CRYPT) ?
-			EVP_aes_256_cbc() : NULL;
-		pkey = decryptKeyForExport(opts);
-		Passwd passwd = sessionPassword();
-		int ok = PEM_write_bio_PrivateKey(b, pkey, algo,
-					 passwd.constUchar(), passwd.size(),
-					 NULL, NULL);
-		EVP_PKEY_free(pkey);
-		export_check(ok, "PEM_write_bio_PrivateKey", what());
-	} else
+	if (!xport->match_all(F_PRIVATE) ||
+	    !(pkcs8 || xport->match_all(F_PEM)))
 		return pki_key::pem(b, xport, opts);
 
+	const EVP_CIPHER *algo = xport->match_all(F_CRYPT) ?
+		EVP_aes_256_cbc() : nullptr;
+	EVP_PKEY *pkey = decryptKeyForExport(opts);
+	int ok;
+	try {
+		Passwd passwd;
+		if (algo)
+			passwd = dumpPassword();
+		ok = pkcs8 ?
+			PEM_write_bio_PrivateKey(b, pkey, algo,
+				passwd.constUchar(), passwd.size(),
+				nullptr, nullptr) :
+			PEM_write_bio_PrivateKey_traditional(b, pkey, algo,
+				passwd.constUchar(), passwd.size(),
+				nullptr, nullptr);
+	} catch (...) {
+		EVP_PKEY_free(pkey);
+		throw;
+	}
+	EVP_PKEY_free(pkey);
+	export_check(ok, pkcs8 ? "PEM_write_bio_PrivateKey" :
+			"PEM_write_bio_PrivateKey_traditional", what());
 	return true;
 }
 
@@ -1258,9 +1362,7 @@ void pki_evp::writeDefault(const QString &dirname) const
 		}
 		/* PKCS#8 PBES2, not the RFC 1423 encryption of writeKey()
 		 * (BTD-52) */
-		Passwd passwd = sessionPassword();
-		writePKCS8(file, passwd.isEmpty() ? NULL :
-			EVP_aes_256_cbc(), passwd, true);
+		writePKCS8(file, EVP_aes_256_cbc(), dumpPassword(), true);
 		});
 }
 

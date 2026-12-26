@@ -31,7 +31,8 @@ void test_main::readOnlyDatabaseActions()
 	const QStringList writing { "BNnewKey", "BNimportKey", "BNdeleteKey",
 		"BNnewCert", "BNimportPKCS12", "BNdeleteCert", "BNnewReq",
 		"BNnewCrl", "BNnewTemp", "BNchangeTemp", "menu_import",
-		"act_extra_changeDbPassword", "act_file_options" };
+		"act_extra_changeDbPassword", "act_file_options",
+		"act_extra_dumpDatabase" };
 	const QStringList reading { "BNexportKey", "BNexportCert",
 		"BNdetailsCert", "BNexportCrl", "act_extra_exportIndex" };
 	/* a failed QVERIFY returns at once: the flag must not stay set */
