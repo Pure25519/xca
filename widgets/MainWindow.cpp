@@ -518,13 +518,13 @@ int MainWindow::checkOldGetNewPass(Passwd &pass)
 			tr("Please enter the current database password"));
 
 		/* Try empty password */
-		if (pki_evp::sha512passwT(pass, passHash) != passHash) {
+		if (!pki_evp::fitsHash(pass, passHash)) {
 			/* Not the empty password, check it */
 			if (PwDialogCore::execute(&p, &pass, false) != 1)
 				return 0;
 		}
 
-		if (pki_evp::sha512passwT(pass, passHash) != passHash) {
+		if (!pki_evp::fitsHash(pass, passHash)) {
 			XCA_WARN(tr("The entered password is wrong"));
 			return 0;
 		}
@@ -587,7 +587,7 @@ void MainWindow::openRemoteSqlDB()
 
 	if (opendb->exec()) {
 		descriptor = opendb->getDescriptor();
-		pass = opendb->dbPassword->text().toLatin1();
+		pass = passwordBytes(opendb->dbPassword->text());
 		params = database_model::splitRemoteDbName(descriptor);
 	}
 	delete opendb;

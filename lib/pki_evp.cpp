@@ -44,14 +44,42 @@ struct RecordedPass
 {
 	pass_info *info;
 	Passwd pass{};
+	/* how often the password was used */
+	int used{};
+	/* answer the next requests instead of asking: the legacy forms of
+	 * pass, for a file encrypted by an older version (BTD-348) */
+	QList<Passwd> legacy{};
+	bool isLegacy{};
+	/* why the key was refused with the password as given, empty if the
+	 * password was wrong */
+	QString reason{};
+
+	/* After pass did not fit: true if a legacy form is next */
+	bool nextForm()
+	{
+		if (!isLegacy)
+			legacy = legacyPasswords(pass);
+		return !legacy.isEmpty();
+	}
 };
 
 static int recordingCallback(char *buf, int size, int rwflag, void *userdata)
 {
 	RecordedPass *r = static_cast<RecordedPass *>(userdata);
-	int len = PwDialogCore::pwCallback(buf, size, rwflag, r->info);
-	if (len > 0)
-		r->pass = QByteArray(buf, len);
+	int len;
+	r->isLegacy = !r->legacy.isEmpty();
+	if (r->isLegacy) {
+		Passwd form = r->legacy.takeFirst();
+		len = MIN(size, (int)form.size());
+		memcpy(buf, form.constData(), len);
+	} else {
+		len = PwDialogCore::pwCallback(buf, size, rwflag, r->info);
+	}
+	if (len > 0) {
+		r->pass.cleanse();
+		r->pass.append(buf, len);
+	}
+	r->used++;
 	return len;
 }
 
@@ -294,6 +322,34 @@ bool pki_evp::openssl_pw_error(bool decrypted) const
 	return false;
 }
 
+/* For the public key of a file: OpenSSL asks for the password of an encrypted
+ * block before it looks for one, without a callback on the terminal */
+static int noPassword(char *, int, int, void *)
+{
+	return -1;
+}
+
+bool pki_evp::readAgain(RecordedPass &rec, bool decrypted) const
+{
+	bool wrong = openssl_pw_error(decrypted);
+	/* the first form that has a reason counts, the bad decrypt of
+	 * another one must not hide it; an empty queue has no reason
+	 * (BTD-95) */
+	if (!decrypted || !rec.isLegacy || rec.reason.isEmpty())
+		rec.reason = !wrong && ERR_peek_error() ?
+				take_openssl_errors() : QString();
+	pki_ign_openssl_error();
+	/* whatever the error was: a wrong form can decrypt to valid
+	 * padding (openssl_pw_error()) */
+	if (decrypted && rec.nextForm())
+		return true;
+	if (!rec.reason.isEmpty())
+		return false;
+	if (wrong || (decrypted && rec.isLegacy))
+		PwDialogCore::passwordRetry(rec.info->getPurpose());
+	return true;
+}
+
 void pki_evp::fromPEMbyteArray(const QByteArray &ba, const QString &name)
 {
 	EVP_PKEY *pkey;
@@ -304,27 +360,20 @@ void pki_evp::fromPEMbyteArray(const QByteArray &ba, const QString &name)
 	pkey = load_ssh_ed25519_privatekey(ba, p);
 	pki_ign_openssl_error();
 
-	/* why OpenSSL refused the private key, for the error below */
-	QString reason;
 	RecordedPass rec{ &p };
 	while (!pkey) {
-		int asked = p.getAttempts();
+		int used = rec.used;
 		pkey = PEM_read_bio_PrivateKey(BioByteArray(ba).ro(), NULL,
 						recordingCallback, &rec);
 		p.throwError();
 		if (p.getResult() != pw_ok)
 			throw p.getResult();
-		if (!pkey && openssl_pw_error(p.getAttempts() > asked))
-			PwDialogCore::passwordRetry(p.getPurpose());
-		/* an empty queue asks again; take_openssl_errors() names an
-		 * empty queue too (BTD-95), so look first */
-		if (ERR_peek_error()) {
-			reason = take_openssl_errors();
+		if (!pkey && !readAgain(rec, rec.used > used))
 			break;
-		}
 	}
 	if (!pkey)
-		pkey = PEM_read_bio_PUBKEY(BioByteArray(ba).ro(), NULL, NULL,0);
+		pkey = PEM_read_bio_PUBKEY(BioByteArray(ba).ro(), NULL,
+					noPassword, NULL);
 	/* pki_openssl_error() only prints: without this, a key OpenSSL
 	 * refuses (e.g. an ML-DSA seed that does not match its expanded
 	 * key, BTD-16) left an empty key object that crashed the import.
@@ -333,9 +382,9 @@ void pki_evp::fromPEMbyteArray(const QByteArray &ba, const QString &name)
 	if (!pkey) {
 		pki_ign_openssl_error();
 		throw errorEx(name.isEmpty() ?
-			tr("The key cannot be read: %1").arg(reason) :
+			tr("The key cannot be read: %1").arg(rec.reason) :
 			tr("The key in '%1' cannot be read: %2")
-				.arg(name, reason));
+				.arg(name, rec.reason));
 	}
 	pki_openssl_error();
 	/* the password callback ran: the file was encrypted (BTD-41) */
@@ -471,15 +520,13 @@ void pki_evp::fromBytes(const QByteArray &ba, const QString &fname)
 	EVP_PKEY *pkey;
 
 	do {
-		int asked = p.getAttempts();
+		int used = rec.used;
 		pkey = PEM_read_bio_PrivateKey(BioByteArray(ba).ro(),
 						NULL, recordingCallback, &rec);
 		p.throwError();
 		if (p.getResult() != pw_ok)
 			throw p.getResult();
-		if (!pkey && openssl_pw_error(p.getAttempts() > asked))
-			PwDialogCore::passwordRetry(p.getPurpose());
-		if (pki_ign_openssl_error())
+		if (!pkey && !readAgain(rec, rec.used > used))
 			break;
 	} while (!pkey);
 
@@ -489,8 +536,15 @@ void pki_evp::fromBytes(const QByteArray &ba, const QString &fname)
 	}
 	if (!pkey) {
 		pki_ign_openssl_error();
+		int used = rec.used;
 		pkey = d2i_PKCS8PrivateKey_bio(BioByteArray(ba).ro(),
 						NULL, recordingCallback, &rec);
+		while (!pkey && rec.used > used && rec.nextForm()) {
+			used = rec.used;
+			pki_ign_openssl_error();
+			pkey = d2i_PKCS8PrivateKey_bio(BioByteArray(ba).ro(),
+						NULL, recordingCallback, &rec);
+		}
 		p.throwError();
 	}
 	if (!pkey) {
@@ -514,8 +568,8 @@ void pki_evp::fromBytes(const QByteArray &ba, const QString &fname)
 	}
 	if (!pkey) {
 		pki_ign_openssl_error();
-		pkey = PEM_read_bio_PUBKEY(BioByteArray(ba).ro(), NULL, cb, &p);
-		p.throwError();
+		pkey = PEM_read_bio_PUBKEY(BioByteArray(ba).ro(), NULL,
+					noPassword, NULL);
 	}
 	if (!pkey) {
 		pki_ign_openssl_error();
@@ -538,12 +592,19 @@ void pki_evp::fromBytes(const QByteArray &ba, const QString &fname)
 	set_EVP_PKEY(pkey, fname, &ba, &rec.pass);
 }
 
-bool pki_evp::validateDatabasePassword(const Passwd &passwd)
+bool pki_evp::fitsHash(Passwd &passwd, const QString &hash)
 {
-	QString passHash = sessionHash();
-	return !passHash.isEmpty() &&
-			(sha512passwT(passwd, passHash) == passHash ||
-			 sha512passwd(passwd, passHash) == passHash);
+	return !hash.isEmpty() && fitPassword(passwd,
+		[&hash](const Passwd &p) {
+			return sha512passwT(p, hash) == hash ||
+				sha512passwd(p, hash) == hash ||
+				md5passwd(p) == hash;
+		});
+}
+
+bool pki_evp::validateDatabasePassword(Passwd &passwd)
+{
+	return fitsHash(passwd, sessionHash());
 }
 
 EVP_PKEY *pki_evp::tryDecryptKey() const
@@ -585,8 +646,13 @@ EVP_PKEY *pki_evp::tryDecryptKey() const
 	EVP_PKEY *priv = NULL;
 	X509_SIG *p8 = d2i_PKCS8_bio(BioByteArray(myencKey).ro(), NULL);
 	if (p8) {
-		PKCS8_PRIV_KEY_INFO *p8inf = PKCS8_decrypt(p8,
-				ownPassBuf.constData(), ownPassBuf.size());
+		PKCS8_PRIV_KEY_INFO *p8inf = nullptr;
+		fitPassword(ownPassBuf, [&](const Passwd &pass) {
+			p8inf = PKCS8_decrypt(p8, pass.constData(), pass.size());
+			if (!p8inf)
+				pki_ign_openssl_error();
+			return p8inf != nullptr;
+		});
 		if (p8inf) {
 			/* ML-DSA in a context that openssl.cnf does not
 			 * reach (mlDsaContext()) */
@@ -618,14 +684,20 @@ EVP_PKEY *pki_evp::tryDecryptKey() const
 		}
 	} else {
 		pki_ign_openssl_error();
-		priv = legacyDecryptKey(myencKey, ownPassBuf);
+		fitPassword(ownPassBuf, [&](const Passwd &pass) {
+			/* wiped by legacyDecryptKey() */
+			QByteArray blob(myencKey.constData(), myencKey.size());
+			priv = legacyDecryptKey(blob, pass);
+			return priv != nullptr;
+		});
+		myencKey.fill(0);
 	}
 	pki_openssl_error();
 	return priv;
 }
 
 EVP_PKEY *pki_evp::legacyDecryptKey(QByteArray &myencKey,
-				    Passwd &ownPassBuf) const
+				    const Passwd &ownPassBuf) const
 {
 	unsigned char *p;
 	const unsigned char *p1;
@@ -1124,9 +1196,19 @@ void pki_evp::fillJWK(QJsonObject &json, const pki_export *xport) const
 	EVP_PKEY_free(pkey);
 };
 
+/* OpenSSL's PEM reader takes no longer password: nobody could read the
+ * file again */
+static void checkFilePassword(const EVP_CIPHER *enc, const Passwd &pass)
+{
+	if (enc && pass.size() > PwDialogHeadless::maxLength)
+		throw errorEx(QObject::tr("The password is longer than %1 bytes")
+				.arg(PwDialogHeadless::maxLength));
+}
+
 void pki_evp::writePKCS8(QIODevice &file, const EVP_CIPHER *enc,
 		const Passwd &pass, bool pem, const ExportOptions &opts) const
 {
+	checkFilePassword(enc, pass);
 	EVP_PKEY *pkey = decryptKeyForExport(opts);
 	export_check(pkey != nullptr, "decryptKeyForExport", what());
 	/* With a cipher, kstr is never NULL: OpenSSL must not fall back
@@ -1186,6 +1268,7 @@ void pki_evp::writeKey(QIODevice &file, const EVP_CIPHER *enc,
 			const Passwd &pass, bool pem,
 			const ExportOptions &opts) const
 {
+	checkFilePassword(enc, pass);
 	if (isPubKey()) {
 		writePublic(file, pem);
 		return;

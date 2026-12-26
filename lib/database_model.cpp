@@ -1036,6 +1036,10 @@ void database_model::endKeySession()
 
 void database_model::pwhashUpgrade()
 {
+	/* the form of the password that encrypts the private keys, from
+	 * here on the password of the session (BTD-348) */
+	bool fits = pki_evp::fitsHash(keys.password, keys.passHash);
+
 	/* Start automatic update from sha512 to sha512*8000
 	 * if the password is correct. The old sha512 hash does
 	 * start with 'S', while the new hash starts with T. */
@@ -1047,10 +1051,7 @@ void database_model::pwhashUpgrade()
 		/* Fine, current hash function used. */
 		return;
 	}
-	if (pki_evp::sha512passwd(keys.password,
-				keys.passHash) == keys.passHash ||
-	    pki_evp::md5passwd(keys.password) == keys.passHash)
-	{
+	if (fits) {
 		QString salt = Entropy::makeSalt();
 		keys.passHash = pki_evp::sha512passwT(keys.password, salt);
 	}
@@ -1067,7 +1068,7 @@ void database_model::storeNewPass()
 	QString stored = Settings["pwhash"];
 	if (!stored.isEmpty()) {
 		TransRollback();
-		if (pki_evp::sha512passwT(keys.password, stored) != stored)
+		if (!pki_evp::fitsHash(keys.password, stored))
 			throw secretError(secretError::rejected, tr(
 				"Another program has just created the database "
 				"'%1' with a different password; nothing was "

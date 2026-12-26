@@ -164,7 +164,8 @@ void PwDialog::accept()
 			return;
 		}
 	} else {
-		final = pw.toLatin1();
+		/* a PIN stays Latin-1, see PwDialogHeadless::readSource() */
+		final = pi->isPin() ? Passwd(pw.toLatin1()) : passwordBytes(pw);
 	}
 	QDialog::accept();
 }

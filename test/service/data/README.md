@@ -191,3 +191,35 @@ python3 -c "import sqlite3; open('audit-legacy-spelling.sql','w').write('\n'.joi
 ```
 
 Regenerate it only with a build before BTD-97; a newer build writes the new spelling.
+
+## `legacy-password/`
+
+Databases and exported files whose passwords are not ASCII, written before BTD-348 by a build of
+bxc-main `f643e9cc`: the passwords came from `pass:`, which stored Latin-1 with `?` for every other
+character. `test_service_password_encoding` and `test_cli_password_encoding` check that they open
+with the same passwords. All keys are throwaway test keys. Do not make them again with a newer
+build: it writes UTF-8.
+
+| | `umlaut` | `cyrillic` |
+|---|---|---|
+| database password | `Müller-Grün` | `пароль-базы` (stored as `??????-????`) |
+| own password of the key `own.example` | `Schlüssel` | `ключ` (`????`) |
+| password of the exported files | `Prüfung` | `экспорт` (`???????`) |
+
+`<name>.sql` is a dump (Python `sqlite3.iterdump()`) with a CA, its CRL, a leaf certificate with a
+key of its own password, a template and an audit key; `<name>.key` is the CA key as encrypted
+PKCS#8, `<name>.p12` and `<name>-pbmac1.p12` the leaf with its chain. For `umlaut`, with `$DBPW`,
+`$KEYPW` and `$FILEPW` from the table:
+
+```
+mkdir p12 pbmac1 key
+bxc-pki init --cn "Fixture CA" --key ec-p256 --validity P20Y --db umlaut.xdb --password "pass:$DBPW"
+bxc-pki request-cert --cn own.example --dns own.example --key ec-p256 --db umlaut.xdb --password "pass:$DBPW"
+cli_fixture umlaut.xdb "pass:$DBPW" template Leaf serverAuth digitalSignature
+bxc-pki sign own.example --ca "Fixture CA" --template Leaf --validity P19Y --db umlaut.xdb --password "pass:$DBPW"
+bxc-pki export own.example --type certificate --format p12 --out p12 --db umlaut.xdb --password "pass:$DBPW" --export-pass "pass:$FILEPW"
+bxc-pki export own.example --type certificate --format p12 --pkcs12-mac pbmac1 --out pbmac1 --db umlaut.xdb --password "pass:$DBPW" --export-pass "pass:$FILEPW"
+bxc-pki export "Fixture CA" --type key --format pkcs8 --out key --db umlaut.xdb --password "pass:$DBPW" --export-pass "pass:$FILEPW"
+cli_fixture umlaut.xdb "pass:$DBPW" ownpass own.example "pass:$KEYPW"
+xca --no-gui --database umlaut.xdb --password "pass:$DBPW" --audit-rotate-key
+```

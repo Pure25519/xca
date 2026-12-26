@@ -79,8 +79,9 @@ void pki_pkcs12::parse(const QByteArray &ba, const QString &fname)
 			algorithm += QString(", iteration %1").arg(a1int(maciter).toDec());
 	}
 	try {
-		while (!PKCS12_verify_mac(pkcs12, pass.constData(),
-						pass.size())) {
+		while (!fitPassword(pass, [pkcs12](const Passwd &pw) {
+				return PKCS12_verify_mac(pkcs12, pw.constData(),
+						pw.size()) == 1; })) {
 			if (pass.size() > 0)
 				PwDialogCore::passwordRetry(p.getPurpose());
 			enum open_result result =
@@ -97,9 +98,31 @@ void pki_pkcs12::parse(const QByteArray &ba, const QString &fname)
 		throw;
 	}
 	STACK_OF(X509) *certstack = sk_X509_new_null();
-	int parsed = PKCS12_parse(pkcs12, pass.constData(), &mykey, &mycert,
+	/* The MAC of PKCS#12 is the same for both forms of a password within
+	 * Latin-1, the PBES2 encryption is not (BTD-348) */
+	int parsed = 0;
+	/* of the first form that the MAC accepts */
+	unsigned long error = 0;
+	QString reason;
+	fitPassword(pass, [&](const Passwd &pw) {
+		/* another form that the MAC refuses is no second chance */
+		ERR_set_mark();
+		bool fits = PKCS12_verify_mac(pkcs12, pw.constData(),
+						pw.size()) == 1;
+		ERR_pop_to_mark();
+		if (!fits)
+			return false;
+		ERR_clear_error();
+		parsed = PKCS12_parse(pkcs12, pw.constData(), &mykey, &mycert,
 				&certstack);
-	int error = ERR_peek_error();
+		if (parsed != 1 && !error) {
+			error = ERR_peek_error();
+			reason = take_openssl_errors();
+		}
+		return parsed == 1;
+	});
+	if (parsed == 1)
+		error = 0;
 	if (ERR_GET_REASON(error) == PKCS12_R_MAC_VERIFY_FAILURE) {
 		pki_ign_openssl_error();
 		PKCS12_free(pkcs12);
@@ -113,7 +136,7 @@ void pki_pkcs12::parse(const QByteArray &ba, const QString &fname)
 	/* unchecked, a PFX OpenSSL could not decrypt (e.g. RC2 without the
 	 * legacy provider) ended in no items without a reason (BTD-95) */
 	if (!parsed) {
-		QString reason = take_openssl_errors();
+		pki_ign_openssl_error();
 		PKCS12_free(pkcs12);
 		sk_X509_pop_free(certstack, X509_free);
 		failed_files << fname;
