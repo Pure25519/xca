@@ -25,6 +25,7 @@ class IssuanceSpec;
 class RenewalSpec;
 class ServiceContext;
 
+class CaUrlNotes;
 class KeyUnlock;
 
 class db_x509: public db_x509super
@@ -38,9 +39,11 @@ class db_x509: public db_x509super
 		 * stored and nullptr returned (BTD-369) */
 		pki_x509 *issue(const IssuanceSpec &spec, AuditParams &params,
 				const ServiceContext &ctx, const QString &action,
-				extList *planned = nullptr);
+				extList *planned = nullptr,
+				CaUrlNotes *urlNotes = nullptr);
 		pki_x509 *issueAudited(const ServiceContext &ctx,
-				const IssuanceSpec &spec, const QString &action);
+				const IssuanceSpec &spec, const QString &action,
+				CaUrlNotes *notes);
 	protected:
 		dbheaderList getHeaders();
 		void dereferenceIssuer();
@@ -48,8 +51,10 @@ class db_x509: public db_x509super
 	public:
 		/* The extensions a certificate of spec would get, built and
 		 * checked as newCert() does, but never signed or stored
-		 * (--plan, BTD-369) */
-		extList plannedExtensions(const IssuanceSpec &spec);
+		 * (--plan, BTD-369). notes, here and below: what the URLs
+		 * of the issuer did to the certificate (BTD-354) */
+		extList plannedExtensions(const IssuanceSpec &spec,
+				CaUrlNotes *notes = nullptr);
 		db_x509();
 		pki_base *newPKI(enum pki_type type = none);
 		pki_x509 *findIssuer(pki_x509 *client);
@@ -72,7 +77,8 @@ class db_x509: public db_x509super
 		 * outside a transaction: a failure entry appended inside the
 		 * caller's transaction would be rolled back with it. */
 		pki_x509 *newCert(const ServiceContext &ctx,
-				const IssuanceSpec &spec);
+				const IssuanceSpec &spec,
+				CaUrlNotes *notes = nullptr);
 		/* Renews or re-keys certificates (BTD-56), all in one
 		 * transaction: one entry certificate.renew per certificate
 		 * (the parameters of certificate.issue plus the predecessor),
@@ -82,7 +88,8 @@ class db_x509: public db_x509super
 		 * returned. Throws like newCert(), plus the errors of
 		 * RenewalSpec::issuanceSpec(). */
 		QList<pki_x509 *> renew(const ServiceContext &ctx,
-				const QList<RenewalSpec> &specs);
+				const QList<RenewalSpec> &specs,
+				QList<CaUrlNotes> *notes = nullptr);
 		/* The PKCS#12 algorithm and ML-DSA encoding of the
 		 * options; by default the setting pkcs12_enc_algo and
 		 * OpenSSL's encoding */

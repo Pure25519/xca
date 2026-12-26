@@ -177,6 +177,10 @@ const QStringList &AuditParams::allowList()
 		 * (trustlist.export) */
 		"crl_validity", "reissue_fraction", "size_budget",
 		"trigger", "trust_list_budget",
+		/* the URLs of a CA (BTD-354, ca.urls), now and before, and
+		 * where the CDP and AIA of a certificate came from */
+		"cdp", "ca_issuers", "ocsp", "old_cdp", "old_ca_issuers",
+		"old_ocsp", "ca_urls", "kept_urls",
 		/* renewal and re-key (BTD-56) */
 		"predecessor_id", "predecessor_serial", "rekey",
 		"serial_kept",

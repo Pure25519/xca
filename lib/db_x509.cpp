@@ -23,6 +23,7 @@
 #include "audit.h"
 #include "issuance.h"
 #include "issuance_checks.h"
+#include "ca_urls.h"
 #include "crl_policy.h"
 #include "profile_store.h"
 #include "request.h"
@@ -901,7 +902,7 @@ static void freeExtValue(int nid, void *value)
  * CSR's, as XCA always did. *merge receives the decision per extension
  * for the audit: "ku=union+csr", "eku=request+default", ... */
 static void mergeRequest(const IssuanceSpec &spec, pki_x509 *cert,
-			QString *merge)
+			const QList<int> &fromCa, QString *merge)
 {
 	const ExtensionSpec &e = spec.extensions;
 	X509_REQ *req = spec.request->getReq();
@@ -983,9 +984,41 @@ static void mergeRequest(const IssuanceSpec &spec, pki_x509 *cert,
 		return;
 	extList el = spec.request->getV3ext();
 	for (int i = 0; i < el.count(); i++) {
-		if (!handled.contains(el[i].nid()))
+		if (!handled.contains(el[i].nid()) &&
+		    !fromCa.contains(el[i].nid()))
 			cert->addV3ext(el[i], true);
 	}
+}
+
+/* The URLs of the issuer in the certificate (BTD-354): CDP and AIA of the
+ * CA that signs, unless the template has its own; a renewal takes them
+ * instead of the predecessor's. None for a self-signed certificate. What the
+ * request asks for there does not count once the CA has URLs: the holder
+ * must not choose where the revocation is looked up. Returns those */
+static QList<int> issuerUrls(const IssuanceSpec &spec, pki_x509 *cert,
+			CaUrlNotes &notes)
+{
+	X509 *x = cert->getCert();
+	QList<int> fromCa;
+	if (!spec.signer)
+		return fromCa;
+	X509 *signer = spec.signer->getCert();
+	if (EVP_PKEY_eq(X509_get0_pubkey(x), X509_get0_pubkey(signer)) == 1 &&
+	    X509_NAME_cmp(X509_get_subject_name(x),
+			X509_get_subject_name(signer)) == 0)
+		return fromCa;
+	/* read in the transaction of the issuance: another process may have
+	 * changed them */
+	CaUrls urls = CaUrls::of(spec.signer);
+	fromCa = urls.notFromRequest();
+	urls.apply(cert, spec.predecessor != nullptr, notes);
+	if (!spec.request)
+		return fromCa;
+	extList asked = spec.request->getV3ext();
+	for (int nid : fromCa)
+		if (asked.idxByNid(nid) >= 0)
+			notes.dropped << OBJ_nid2sn(nid);
+	return fromCa;
 }
 
 /* The extensions named in order first, in that order (BTD-54) */
@@ -1020,18 +1053,19 @@ static void orderExtensions(const QList<int> &order, pki_x509 *cert)
 				take_openssl_errors()));
 }
 
-extList db_x509::plannedExtensions(const IssuanceSpec &spec)
+extList db_x509::plannedExtensions(const IssuanceSpec &spec,
+			CaUrlNotes *notes)
 {
 	AuditParams params;
 	extList el;
 	issue(spec, params, ServiceContext(ServiceContext::cli, QString()),
-		QString(), &el);
+		QString(), &el, notes);
 	return el;
 }
 
 pki_x509 *db_x509::issue(const IssuanceSpec &spec, AuditParams &params,
 			const ServiceContext &ctx, const QString &action,
-			extList *planned)
+			extList *planned, CaUrlNotes *urlNotes)
 {
 	pki_x509 *cert = nullptr, *stored = nullptr, *signcert;
 	pki_key *signkey, *clientkey = spec.key, *tempkey = nullptr;
@@ -1143,6 +1177,10 @@ pki_x509 *db_x509::issue(const IssuanceSpec &spec, AuditParams &params,
 			.arg(spec.name, err.getString()));
 	}
 
+	// CDP and AIA of the CA, before the request and the checks
+	CaUrlNotes notes;
+	const QList<int> fromCa = issuerUrls(spec, cert, notes);
+
 	// apply extensions from CSR if requested; a profile takes only
 	// the SAN (BTD-65), SAN, KU and EKU follow their merge mode (BTD-54)
 	QString merge;
@@ -1150,13 +1188,26 @@ pki_x509 *db_x509::issue(const IssuanceSpec &spec, AuditParams &params,
 		requestSan(spec, cert);
 		/* eku_default and the purposes a CSR may name (BTD-54) */
 		if (spec.extensions.ekuMerge != ExtensionSpec::merge_legacy)
-			mergeRequest(spec, cert, &merge);
+			mergeRequest(spec, cert, fromCa, &merge);
 	} else if (spec.request) {
-		mergeRequest(spec, cert, &merge);
+		mergeRequest(spec, cert, fromCa, &merge);
+	}
+	for (const QString &name : notes.dropped)
+		merge += (merge.isEmpty() ? "" : ",") + name + "=csr_dropped";
+	if (!notes.decisions.isEmpty())
+		params.set("ca_urls", notes.decisions.join(","));
+	if (!notes.kept.isEmpty()) {
+		QStringList l;
+		for (const CaUrlNotes::Replaced &k : notes.kept)
+			l << k.extension + "=" + k.before;
+		params.set("kept_urls", l.join(" "));
 	}
 	if (!merge.isEmpty())
 		params.set("merge", merge);
 	orderExtensions(spec.extensionOrder, cert);
+	notes.noCdp = spec.signer && X509_get_ext_by_NID(cert->getCert(),
+			NID_crl_distribution_points, -1) < 0 &&
+		X509_get_ext_by_NID(cert->getCert(), NID_no_rev_avail, -1) < 0;
 
 	IssuanceChecks::certificate(spec, cert, chain);
 	/* the policies of the spec, of the CA and of its stored profile:
@@ -1188,6 +1239,8 @@ pki_x509 *db_x509::issue(const IssuanceSpec &spec, AuditParams &params,
 		planned->setStack(X509_get0_extensions(cert->getCert()));
 		delete cert;
 		delete tempkey;
+		if (urlNotes)
+			*urlNotes = notes;
 		return nullptr;
 	}
 
@@ -1265,11 +1318,18 @@ pki_x509 *db_x509::issue(const IssuanceSpec &spec, AuditParams &params,
 	 * same key shares them anyway (BTD-344) */
 	if (spec.predecessor && stored->isCA() &&
 	    EVP_PKEY_eq(X509_get0_pubkey(spec.predecessor->getCert()),
-			X509_get0_pubkey(stored->getCert())) != 1)
+			X509_get0_pubkey(stored->getCert())) != 1) {
 		ProfileStore::inherit(ctx, spec.predecessor, stored);
+		/* the old URLs serve what the old key signed (BTD-354) */
+		notes.notInherited = CaUrls::stored(spec.predecessor);
+		if (notes.notInherited)
+			params.warn("ca_urls_not_inherited");
+	}
 	AuditLog::append(ctx, action, "certificate",
 			stored->getSqlItemId().toString(), params);
 	TransCommitThrow();
+	if (urlNotes)
+		*urlNotes = notes;
     }
     catch (...) {
 	/* an outer transaction still holds a stored certificate and
@@ -1286,11 +1346,12 @@ pki_x509 *db_x509::issue(const IssuanceSpec &spec, AuditParams &params,
 }
 
 pki_x509 *db_x509::issueAudited(const ServiceContext &ctx,
-			const IssuanceSpec &spec, const QString &action)
+			const IssuanceSpec &spec, const QString &action,
+			CaUrlNotes *notes)
 {
 	AuditParams params = issuanceParams(spec);
 	try {
-		return issue(spec, params, ctx, action);
+		return issue(spec, params, ctx, action, nullptr, notes);
 	} catch (serviceError &err) {
 		/* after the rollback, so the entry is kept (lib/audit.h) */
 		AuditLog::appendFailure(ctx, action, "certificate",
@@ -1305,9 +1366,9 @@ pki_x509 *db_x509::issueAudited(const ServiceContext &ctx,
 }
 
 pki_x509 *db_x509::newCert(const ServiceContext &ctx,
-			const IssuanceSpec &spec)
+			const IssuanceSpec &spec, CaUrlNotes *notes)
 {
-	return issueAudited(ctx, spec, "certificate.issue");
+	return issueAudited(ctx, spec, "certificate.issue", notes);
 }
 
 /* The parameters of a renewal's failure entry before its spec exists */
@@ -1358,7 +1419,8 @@ void db_x509::unlockRenewalKeys(const ServiceContext &ctx,
 }
 
 QList<pki_x509 *> db_x509::renew(const ServiceContext &ctx,
-			const QList<RenewalSpec> &specs)
+			const QList<RenewalSpec> &specs,
+			QList<CaUrlNotes> *notes)
 {
 	QList<pki_x509 *> renewed;
 	KeyUnlock unlock;
@@ -1383,7 +1445,11 @@ QList<pki_x509 *> db_x509::renew(const ServiceContext &ctx,
 					renewalParams(r), err.code);
 				throw;
 			}
-			renewed << issueAudited(ctx, spec, "certificate.renew");
+			CaUrlNotes n;
+			renewed << issueAudited(ctx, spec, "certificate.renew",
+						&n);
+			if (notes)
+				*notes << n;
 		}
 		TransCommitThrow();
 	} catch (...) {

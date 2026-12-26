@@ -93,6 +93,9 @@ class test_main: public QObject
 	/* exportPkcs12Mac.cpp */
 	void exportPkcs12Mac();
 
+	/* caUrlsValidate.cpp */
+	void caUrlsInValidatePage();
+
 	/* importPEM.cpp */
 	void importPEM();
 	void importLockedKeepsItems();
