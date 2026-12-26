@@ -260,6 +260,11 @@ void test_service_inventory_filter::rejectsWhatDoesNotFit_data()
 		<< QString("{\"subject_contains\": \"%1\"}").arg(QString(4097, 'a'));
 	QTest::newRow("profile too long") << "certificates"
 		<< QString("{\"profile\": \"%1\"}").arg(QString(4097, 'a'));
+	/* a NUL becomes \\00: a saved query has to read it again */
+	for (const char *f : { "profile", "subject_contains", "san" })
+		QTest::addRow("canonical %s too long", f) << "certificates"
+			<< QString("{\"%1\": \"%2\"}").arg(f,
+				QString("\\u0000").repeated(1366));
 	QTest::newRow("canonical subject too long") << "certificates"
 		<< QString("{\"subject\": \"CN=%1\"}")
 			.arg(QString("\\n").repeated(2000));

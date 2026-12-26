@@ -1,7 +1,8 @@
 /* vi: set sw=4 ts=4:
  *
- * The read resources of xca-server (BTD-156): jobs for the DB worker only
- * (worker.h), one per GET operation of roles.json.
+ * The read resources of xca-server (BTD-156) and the saved queries of the
+ * lists (BTD-162): jobs for the DB worker only (worker.h), one per
+ * operation of roles.json.
  *
  * CA scope (BTD-311, decisions of 2026-11-19): a restricted identity sees
  *   a certificate      issued by a CA of its scope, or the CA certificate
@@ -31,6 +32,12 @@
  * Lists are ordered by item id and paged by keyset: limit (1-1000) items
  * after the item id after; next is the item id to continue after, or null
  * at the end.
+ *
+ * A filter (BTD-162) only narrows what a restricted identity sees, and tells
+ * nothing of a CA outside: ca with an id that is no CA of the scope, whether
+ * it exists or not, matches nothing, as does a saved query with such a ca or
+ * one whose CA is gone; profile matches certificates the CAs of the scope
+ * issued, not that of such a CA itself if another CA issued it.
  */
 
 #ifndef __XCA_SERVER_READ_H
@@ -40,6 +47,7 @@
 
 #include <QByteArray>
 #include <QJsonObject>
+#include <QMap>
 #include <QString>
 
 #include "session.h"
@@ -50,10 +58,30 @@ namespace xcaserver {
  * scope; the answer to the client is that for one that does not exist */
 extern const char outsideScope[];
 
-/* listObjects: the item list (kind items) of a collection (keys,
- * requests, certificates, crls) with next */
+/* The filter parameters of listObjects as given: fields, or with byQuery the
+ * saved query of the name query */
+struct ListFilter
+{
+	QMap<QString, QString> fields{};
+	bool byQuery{};
+	QString query{};
+};
+
+/* listObjects: {"list": the item list (kind items) of a collection (keys,
+ * requests, certificates, crls) with next}; for a filtered list of
+ * certificates also "index_missing", the number of certificates of the
+ * scope without their filter columns. invalid_filter, unknown_query */
 QJsonObject listObjectsJob(const QString &collection, const CaScope &scope,
-		qint64 after, int limit);
+		qint64 after, int limit, const ListFilter &filter);
+/* listQueries: {"list": the list document (kind queries), "unreadable": the
+ * number of saved queries it lacks because they cannot be read} */
+QJsonObject listQueriesJob();
+/* getQuery, createQuery, deleteQuery: the saved-query document; the writes
+ * have an audit entry of the actor on the channel rest */
+QJsonObject getQueryJob(const QString &name);
+QJsonObject createQueryJob(const QString &actor, const QString &name,
+		const QString &collection, const QJsonObject &filter);
+QJsonObject deleteQueryJob(const QString &actor, const QString &name);
 /* getObject: the document of bxc-pki show; unknown_reference for an item
  * that does not exist, is deleted, is outside the scope or belongs to
  * another collection (wrong_object_type for the last one) */

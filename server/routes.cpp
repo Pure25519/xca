@@ -22,6 +22,7 @@
 
 #include "lib/audit.h"
 #include "lib/exception.h"
+#include "lib/inventory_filter.h"
 #include "lib/json_report.h"
 
 #include "auth.h"
@@ -104,6 +105,13 @@ int jobStatus(const QString &code)
 		return 404;
 	if (code == "invalid_value")
 		return 400;
+	/* the inventory filters and saved queries (BTD-162) */
+	if (code == "invalid_filter" || code == "invalid_query_name")
+		return 400;
+	if (code == "unknown_query")
+		return 404;
+	if (code == "query_exists")
+		return 409;
 	return 500;
 }
 
@@ -125,9 +133,8 @@ void answer(httplib::Response &res, const JobResult &r)
 	case JobResult::timedOut:
 		res.set_header("Retry-After", "1");
 		problem(res, 503, "job_timeout", QObject::tr("The job did "
-			"not finish within the job timeout; unless it is a "
-			"read that had not started, it still finishes on the "
-			"server"));
+			"not finish within the job timeout; if it had "
+			"started, it still finishes on the server"));
 		return;
 	case JobResult::stopping:
 		problem(res, 503, "server_stopping",
@@ -169,7 +176,8 @@ class Authorized
 };
 const char authorizationOld[] = "authorization_old";
 
-/* A read on the worker */
+/* A job on the worker that is worth nothing without its answer: a read, or a
+ * write that must not start after its caller got a 503 */
 JobResult readFor(Context &ctx, Authorized &authorized,
 		std::function<QJsonObject()> job,
 		std::shared_ptr<std::atomic<bool>> givenUp =
@@ -426,7 +434,72 @@ void hideOutsideScope(Context &ctx, const Operation &op,
 			false);
 }
 
-/* The read resources (BTD-156, read.h); false for another operation */
+/* The filter parameters of listObjects (BTD-162); their values are checked
+ * on the worker. A parameter it does not know is refused: with a misspelt
+ * filter the list would have more than was asked for. false after the
+ * answer */
+bool listFilter(const httplib::Request &req, httplib::Response &res,
+		ListFilter *filter)
+{
+	const QStringList fields = InventoryFilter::allFields();
+	filter->byQuery = req.has_param("query");
+	for (const auto &param : req.params) {
+		QString name = QString::fromStdString(param.first);
+		QString value = QString::fromStdString(param.second);
+		bool paging = name == "limit" || name == "after";
+		QString refused;
+		if (req.get_param_value_count(param.first) > 1)
+			refused = QObject::tr("%1 is given more than once");
+		else if (!paging && name != "query" && !fields.contains(name))
+			refused = QObject::tr("'%1' is no parameter of a list");
+		else if (fields.contains(name) && filter->byQuery)
+			refused = QObject::tr("query runs a saved filter and "
+				"takes no other one beside it, here %1");
+		if (!refused.isEmpty()) {
+			name = name.left(80);
+			problem(res, 400, paging ? "invalid_value" :
+				"invalid_filter", refused.arg(name),
+				QJsonObject{ { "field", name } });
+			return false;
+		}
+		if (name == "query")
+			filter->query = value;
+		else if (!paging)
+			filter->fields[name] = value;
+	}
+	return true;
+}
+
+/* The members of the body of createQuery (QueryCreate of the spec); the job
+ * checks their values. false after the answer */
+bool queryBody(const httplib::Request &req, httplib::Response &res,
+		QJsonObject *body)
+{
+	*body = QJsonDocument::fromJson(QByteArray::fromStdString(req.body))
+			.object();
+	if (body->size() == 3 && (*body)["name"].isString() &&
+	    (*body)["collection"].isString() && (*body)["filter"].isObject())
+		return true;
+	problem(res, 400, "invalid_value", QObject::tr("The body must be a "
+		"JSON object with name, collection and filter"));
+	return false;
+}
+
+/* A list document, and in a header how many objects it may lack, if any */
+void answerList(httplib::Response &res, const JobResult &r,
+		const char *header, const char *count)
+{
+	if (r.state != JobResult::done) {
+		answer(res, r);
+		return;
+	}
+	if (int n = r.body[count].toInt())
+		res.set_header(header, QString::number(n).toStdString());
+	json(res, r.body["list"].toObject());
+}
+
+/* The read resources (BTD-156, read.h) and the saved queries (BTD-162);
+ * false for another operation */
 bool readOperation(Context &ctx, Authorized &authorized, const Operation &op,
 		const httplib::Request &req, httplib::Response &res,
 		const QMap<QString, QString> &params, const CaScope &scope,
@@ -436,14 +509,48 @@ bool readOperation(Context &ctx, Authorized &authorized, const Operation &op,
 	JobResult r;
 	if (o == "listObjects") {
 		qint64 limit, after;
-		if (!queryInt(req, res, "limit", 1, 1000, 100, &limit) ||
+		ListFilter filter;
+		if (!listFilter(req, res, &filter) ||
+		    !queryInt(req, res, "limit", 1, 1000, 100, &limit) ||
 		    !queryInt(req, res, "after", 0, maxJsonInteger, 0, &after))
 			return true;
 		QString collection = params.value("collection");
-		r = readFor(ctx, authorized, [=]() {
+		answerList(res, readFor(ctx, authorized, [=]() {
 			return listObjectsJob(collection, scope, after,
-					int(limit));
+					int(limit), filter);
+		}), "X-Filter-Index-Missing", "index_missing");
+		return true;
+	} else if (o == "listQueries") {
+		answerList(res, readFor(ctx, authorized, []() {
+			return listQueriesJob();
+		}), "X-Unreadable-Queries", "unreadable");
+		return true;
+	} else if (o == "getQuery") {
+		QString name = params.value("queryName");
+		r = readFor(ctx, authorized, [=]() {
+			return getQueryJob(name);
 		});
+	} else if (o == "deleteQuery") {
+		QString name = params.value("queryName");
+		QString actor = id.actor;
+		r = readFor(ctx, authorized, [=]() {
+			return deleteQueryJob(actor, name);
+		});
+	} else if (o == "createQuery") {
+		QJsonObject body;
+		if (!queryBody(req, res, &body))
+			return true;
+		QString actor = id.actor;
+		r = readFor(ctx, authorized, [=]() {
+			return createQueryJob(actor, body["name"].toString(),
+				body["collection"].toString(),
+				body["filter"].toObject());
+		});
+		if (r.state == JobResult::done) {
+			answer(res, r);
+			res.status = 201;
+			return true;
+		}
 	} else if (o == "getObject") {
 		QString collection = params.value("collection");
 		bool ok = false;

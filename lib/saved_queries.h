@@ -52,6 +52,8 @@ Query remove(const ServiceContext &ctx, const QString &name);
 /* by name; "name: reason" of each that get() refuses in *unreadable */
 QList<Query> list(QStringList *unreadable = nullptr);
 Query get(const QString &name);
+/* the collection of the query, also of one get() refuses; unknown_query */
+QString collectionOf(const QString &name);
 
 }
 

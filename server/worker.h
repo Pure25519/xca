@@ -7,13 +7,13 @@
  * QSqlDatabase connection, which Qt allows only in the thread that opened
  * it). One QThread therefore owns all of it: it opens the database, runs
  * every job one at a time, writes the stop entry and closes the database.
- * The HTTP pool threads never call lib/; they submit a job and wait for
- * its result.
+ * The HTTP pool threads never use the state of lib/ (STATIC-STATE.md); they
+ * submit a job and wait for its result.
  *
  * The queue is bounded (queue_max): a full queue refuses the job at once.
  * A job that does not finish within the job timeout is reported as timed
  * out to its caller; it still finishes (and is audited) on the worker,
- * except a read that had not started yet.
+ * except one of read() that had not started yet.
  */
 
 #ifndef __XCA_SERVER_WORKER_H

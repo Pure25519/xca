@@ -192,8 +192,8 @@ QList<qint64> missingItems()
 	XSqlQuery q;
 	SQL_PREPARE(q, QString("SELECT c.item %1 ORDER BY c.item")
 			.arg(missingRows));
-	q.exec();
-	while (q.next())
+	execOrThrow(q);
+	while (nextOrThrow(q))
 		items << q.value(0).toLongLong();
 	return items;
 }
