@@ -403,9 +403,8 @@ bool database_model::checkForOldDbFormat(const QString &dbfile) const
 		return 0;
 	if (!file.open(QIODevice::ReadOnly))
 		return 0;
-	file.read(head, sizeof head);
-	file.close();
-	return !memcmp(head, magic, sizeof head);
+	return file.read(head, sizeof head) == (qint64)sizeof head &&
+		!memcmp(head, magic, sizeof head);
 }
 
 /* Until BTD-52 PBE-SHA1-3DES was the compiled PKCS#12 default, and the

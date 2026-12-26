@@ -151,6 +151,12 @@ class test_service_importexport : public ServiceTestCase
 	void privateExportAudit();
 	void clipboardPrivateKey();
 	void clipboardEncryptedKeys();
+	void ssh2Lengths_data();
+	void ssh2Lengths();
+	void truncatedOpensshKey_data();
+	void truncatedOpensshKey();
+	void ssh2Ed25519Length_data();
+	void ssh2Ed25519Length();
 	void privateExportEncrypted_data();
 	void privateExportEncrypted();
 	void crlImportAuditsRevocations();
@@ -796,6 +802,86 @@ void test_service_importexport::clipboardEncryptedKeys()
 	QCOMPARE(exported.size(), keys.size());
 	for (const AuditEntry &e : exported)
 		QCOMPARE(e.params.value("encrypted").toBool(), true);
+}
+
+/* The lengths in an SSH2 public key are unsigned: the 385 bytes of an
+ * RSA-3072 modulus (0x0181) were read as 129, a cut modulus that the check
+ * of the key refuses in most cases only (BTD-349) */
+void test_service_importexport::ssh2Lengths_data()
+{
+	QTest::addColumn<QString>("type");
+	for (const char *type : { "RSA:2048", "RSA:3072", "Ed25519" })
+		QTest::newRow(type) << type;
+}
+
+void test_service_importexport::ssh2Lengths()
+{
+	QFETCH(QString, type);
+	pki_key *key = newKey(type, "ssh");
+	QVERIFY(key);
+	QByteArray ssh = exportTo(Database.model<db_key>(), key, 23, QString());
+	pki_evp read;
+	read.fromBytes(ssh, "ssh.pub");
+	QCOMPARE(publicPem(&read), publicPem(key));
+}
+
+/* An OpenSSH private key that ends where the number of keys (4 bytes) is
+ * expected, or whose next length is no length: refused, without a read
+ * past the data (BTD-349) */
+void test_service_importexport::truncatedOpensshKey_data()
+{
+	QTest::addColumn<QByteArray>("rest");
+	for (int size = 0; size < 5; size++)
+		QTest::addRow("%d bytes", size) <<
+			QByteArray("\0\0\0\1\0", 5).left(size);
+	QTest::newRow("length 0xffffffff") <<
+		QByteArray("\0\0\0\1\xff\xff\xff\xff", 8);
+	QTest::newRow("length 0x7fffffff") <<
+		QByteArray("\0\0\0\1\x7f\xff\xff\xff", 8);
+}
+
+void test_service_importexport::truncatedOpensshKey()
+{
+	QFETCH(QByteArray, rest);
+	/* magic, cipher "none", KDF "none", no KDF options */
+	QByteArray data("openssh-key-v1\0" "\0\0\0\4none" "\0\0\0\4none"
+			"\0\0\0\0", 35);
+	data += rest;
+	BioByteArray pem;
+	QVERIFY(PEM_write_bio(pem, "OPENSSH PRIVATE KEY", "",
+		(const unsigned char *)data.constData(), data.size()));
+	pki_evp key;
+	bool refused = false;
+	try {
+		key.fromBytes(pem.byteArray(), "ssh.key");
+	} catch (errorEx &err) {
+		refused = !err.getString().isEmpty();
+	}
+	QVERIFY(refused);
+}
+
+/* An Ed25519 public key that is not 32 bytes long ended in std::bad_alloc,
+ * which the command line does not catch (BTD-349) */
+void test_service_importexport::ssh2Ed25519Length_data()
+{
+	QTest::addColumn<int>("size");
+	for (int size : { 0, 1, 31, 33 })
+		QTest::addRow("%d bytes", size) << size;
+}
+
+void test_service_importexport::ssh2Ed25519Length()
+{
+	QFETCH(int, size);
+	QByteArray data("\0\0\0\x0bssh-ed25519\0\0\0", 18);
+	data += char(size) + QByteArray(size, 'A');
+	QString message;
+	try {
+		pki_evp key;
+		key.fromBytes("ssh-ed25519 " + data.toBase64(), "ssh.pub");
+	} catch (errorEx &err) {
+		message = err.getString();
+	}
+	QCOMPARE(message, QString("Invalid SSH2 public key"));
 }
 
 /* Regression (BTD-34, review of xca#17): key.export_private records

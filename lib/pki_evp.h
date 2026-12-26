@@ -94,6 +94,9 @@ class pki_evp: public pki_key
 					Passwd &ownPassBuf) const;
 		EVP_PKEY *priv2pub(EVP_PKEY* key);
 		static QString removeTypeFromIntName(QString n);
+		static bool isLegacyBlob(const QByteArray &blob);
+		/* serviceError private_key_unreadable: the row is damaged */
+		[[noreturn]] void throwUnreadable() const;
 
 		/* ML-DSA private key encodings of RFC 9881 (BTD-16): "both"
 		 * (seed and expanded key), "seed", "expanded" */

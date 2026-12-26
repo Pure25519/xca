@@ -15,6 +15,7 @@
 #include <QSqlError>
 #include <QSqlQuery>
 
+#include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/x509.h>
 
@@ -41,11 +42,24 @@ class test_service_legacy_keys : public ServiceTestCase
 	static QByteArray der(EVP_PKEY *pkey);
 	static bool isPkcs8(const QByteArray &blob);
 	static void sql(const QString &statement);
+	/* the code of the error of decryptKey(), empty without one */
+	static QString decryptError(pki_evp *key);
+	/* overwrites the blob of one key in the open database */
+	static void setBlob(int id, const QByteArray &blob);
 
   private slots:
 	void fixtureMatchesReader();
 	void openConvertsLegacyKeys();
 	void conversionCommitFails();
+	void damagedBlob_data();
+	void damagedBlob();
+	void damagedBlobOnOpen_data();
+	void damagedBlobOnOpen();
+	void damagedFirstBlock();
+	void passwordChangeWithDamagedKey();
+	void readFailure();
+	void damagedPkcs8();
+	void wrongOwnPassword();
 };
 
 void test_service_legacy_keys::openDump(const QString &name, bool marker)
@@ -199,6 +213,154 @@ void test_service_legacy_keys::conversionCommitFails()
 	for (const QByteArray &b : blobs())
 		QVERIFY(isPkcs8(b));
 	QVERIFY((bool)Settings["legacy-keys-updated"]);
+}
+
+QString test_service_legacy_keys::decryptError(pki_evp *key)
+{
+	try {
+		EVP_PKEY_free(key->decryptKey());
+	} catch (serviceError &err) {
+		return err.code;
+	} catch (secretError &err) {
+		return err.why == secretError::rejected ? "rejected" : "secret";
+	} catch (errorEx &err) {
+		return "untyped: " + err.getString();
+	}
+	return QString();
+}
+
+void test_service_legacy_keys::setBlob(int id, const QByteArray &blob)
+{
+	sql(QString("UPDATE private_keys SET private='%1' WHERE item=%2")
+		.arg(QString::fromLatin1(blob.toBase64())).arg(id));
+}
+
+/* A legacy blob is the IV (8 bytes) and the 3DES-CBC blocks (8 bytes each).
+ * legacyDecryptKey() took the length from the row unchecked: it read past a
+ * short blob, passed a negative length to OpenSSL and used a length nobody
+ * had set (BTD-349). The fixtures had complete blobs only */
+void test_service_legacy_keys::damagedBlob_data()
+{
+	QTest::addColumn<int>("size");
+	for (int size : { 0, 1, 7, 8, 9, 15, 16, 17, 24 })
+		QTest::addRow("%d bytes", size) << size;
+}
+
+void test_service_legacy_keys::damagedBlob()
+{
+	QFETCH(int, size);
+	openDump("schema8-legacy-keys.sql", true);
+	setBlob(1, QByteArray(size, 'A'));
+	QMap<int, QByteArray> before = blobs();
+	QCOMPARE(before[1].size(), size);
+	for (pki_evp *k : Store.sqlSELECTpki<pki_evp>(
+				"SELECT item FROM private_keys"))
+		QCOMPARE(decryptError(k), k->getSqlItemId().toInt() == 1 ?
+			QString("private_key_unreadable") : QString());
+	QCOMPARE(blobs(), before);
+}
+
+void test_service_legacy_keys::damagedBlobOnOpen_data()
+{
+	damagedBlob_data();
+}
+
+/* The open converts the other key and leaves the damaged one as it is */
+void test_service_legacy_keys::damagedBlobOnOpen()
+{
+	QFETCH(int, size);
+	openDump("schema8-legacy-keys.sql", true);
+	QByteArray damaged(size, 'A');
+	setBlob(1, damaged);
+	sql("DELETE FROM settings WHERE key_='legacy-keys-updated'");
+	reopenDatabase();
+	QVERIFY(Database.isOpen());
+	QMap<int, QByteArray> rows = blobs();
+	QCOMPARE(rows.keys(), QList<int>({ 1, 3 }));
+	QCOMPARE(rows[1], damaged);
+	QVERIFY(isPkcs8(rows[3]));
+	QVERIFY(!(bool)Settings["legacy-keys-updated"]);
+}
+
+/* A blob of the right size and with a valid padding whose content is no key */
+void test_service_legacy_keys::damagedFirstBlock()
+{
+	openDump("schema8-legacy-keys.sql", true);
+	QByteArray blob = blobs()[1];
+	blob[8] = blob[8] ^ 1;
+	setBlob(1, blob);
+	for (pki_evp *k : Store.sqlSELECTpki<pki_evp>(
+				"SELECT item FROM private_keys WHERE item=1")) {
+		QCOMPARE(decryptError(k), QString("private_key_unreadable"));
+		QCOMPARE(ERR_peek_error(), 0UL);
+		EVP_PKEY *pkey = k->legacyDecryptKey(blob,
+					KeyContext::session()->password);
+		QVERIFY(!pkey);
+		QCOMPARE(ERR_peek_error(), 0UL);
+		QCOMPARE(blob, QByteArray(blob.size(), '\0'));
+	}
+}
+
+/* One key that cannot be read stops the change of the database password;
+ * no other key gets the new one */
+void test_service_legacy_keys::passwordChangeWithDamagedKey()
+{
+	openDump("schema8-legacy-keys.sql", true);
+	setBlob(3, QByteArray(7, 'A'));
+	QMap<int, QByteArray> before = blobs();
+	QString hash = Settings["pwhash"], code;
+	Passwd pass;
+	pass = "another-pass";
+	try {
+		Database.model<db_key>()->changeDatabasePassword(pass);
+	} catch (serviceError &err) {
+		code = err.code;
+	}
+	QCOMPARE(code, QString("private_key_unreadable"));
+	QCOMPARE(blobs(), before);
+	QCOMPARE(QString(Settings["pwhash"]), hash);
+}
+
+/* A row that the database does not give is no damaged key */
+void test_service_legacy_keys::readFailure()
+{
+	openDump("schema8-legacy-keys.sql", true);
+	QList<pki_evp *> list = Store.sqlSELECTpki<pki_evp>(
+				"SELECT item FROM private_keys WHERE item=1");
+	QCOMPARE(list.size(), 1);
+	sql("ALTER TABLE private_keys RENAME TO private_keys_away");
+	QCOMPARE(decryptError(list[0]), QString("database_error"));
+}
+
+/* The same error for a damaged key in PKCS#8 */
+void test_service_legacy_keys::damagedPkcs8()
+{
+	openDump("schema8-fork.sql", true);
+	QByteArray blob = blobs()[1];
+	QVERIFY(isPkcs8(blob));
+	blob[blob.size() - 1] = blob[blob.size() - 1] ^ 1;
+	QVERIFY(isPkcs8(blob));
+	setBlob(1, blob);
+	for (pki_evp *k : Store.sqlSELECTpki<pki_evp>(
+				"SELECT item FROM private_keys WHERE item=1"))
+		QCOMPARE(decryptError(k), QString("private_key_unreadable"));
+}
+
+/* A key with its own password: a wrong one is a rejected password, as with
+ * PKCS#8, but a blob that cannot be one is damaged whatever is typed */
+void test_service_legacy_keys::wrongOwnPassword()
+{
+	openDump("schema8-legacy-keys.sql", true);
+	sql("UPDATE private_keys SET ownPass=1");
+	setBlob(3, QByteArray(7, 'A'));
+	reopenDatabase();
+	for (pki_evp *k : Store.sqlSELECTpki<pki_evp>(
+				"SELECT item FROM private_keys")) {
+		QCOMPARE(k->getOwnPass(), pki_key::ptPrivate);
+		pwdialog->expect("wrong-own-pass");
+		QCOMPARE(decryptError(k), k->getSqlItemId().toInt() == 1 ?
+			QString("rejected") : QString("private_key_unreadable"));
+	}
 }
 
 XCA_SERVICE_TEST_MAIN(test_service_legacy_keys)

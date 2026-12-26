@@ -502,8 +502,7 @@ EVP_PKEY *pki_evp::load_ssh_ed25519_privatekey(const QByteArray &ba,
 		throw(errorEx(tr("Encrypted SSH ED25519 keys not supported, yet")));
 	}
 	// check bytes 00 00 00 01
-	const char *d = content.constData();
-	if (d[0] || d[1] || d[2] || d[3] != 1)
+	if (!content.startsWith(QByteArray("\0\0\0\1", 4)))
 		return NULL;
 	content.remove(0, 4);
 	// Handle first occurrence of the public key
@@ -652,8 +651,10 @@ EVP_PKEY *pki_evp::tryDecryptKey() const
 	}
 	QByteArray myencKey = getEncKey();
 	qDebug() << "myencKey.size()"<<myencKey.size();
+	bool legacy = isLegacyBlob(myencKey);
 	if (myencKey.size() == 0)
-		throw errorEx(tr("Private key has 0 size"));
+		throw serviceError("private_key_unreadable",
+			tr("Private key has 0 size"));
 
 	EVP_PKEY *priv = NULL;
 	X509_SIG *p8 = d2i_PKCS8_bio(BioByteArray(myencKey).ro(), NULL);
@@ -679,61 +680,79 @@ EVP_PKEY *pki_evp::tryDecryptKey() const
 					tr("The password of the private key '%1' "
 					"was not accepted").arg(getIntName()),
 					pass_info::KeyPassword);
-			throw errorEx(tr("Decryption of private key '%1' failed")
+			throw serviceError("private_key_unreadable",
+				tr("Decryption of private key '%1' failed")
 							.arg(getIntName()));
 		}
 		/* Decrypted, but OpenSSL refuses the key: an error, not a
 		 * NULL that decryptKey() retries and callers use (BTD-16) */
 		if (!priv) {
 			pki_ign_openssl_error();
-			throw errorEx(tr("The private key '%1' in the database "
-				"cannot be read").arg(getIntName()));
+			throwUnreadable();
 		}
 	} else {
 		pki_ign_openssl_error();
 		priv = legacyDecryptKey(myencKey, ownPassBuf);
 	}
 	pki_openssl_error();
+	/* as above: a wrong password of its own, or a damaged key */
+	if (!priv && ownPass == ptPrivate && legacy)
+		throw secretError(secretError::rejected,
+			tr("The password of the private key '%1' "
+			"was not accepted").arg(getIntName()),
+			pass_info::KeyPassword);
+	if (!priv)
+		throwUnreadable();
 	return priv;
 }
 
+void pki_evp::throwUnreadable() const
+{
+	throw serviceError("private_key_unreadable",
+		tr("The private key '%1' in the database cannot be read")
+			.arg(getIntName()));
+}
+
+/* The format of XCA 1.x: the IV (8 bytes) and at least one block of
+ * 3DES-CBC, 8 bytes each. The row can hold anything (BTD-349) */
+bool pki_evp::isLegacyBlob(const QByteArray &blob)
+{
+	return blob.size() >= 16 && blob.size() % 8 == 0;
+}
+
+/* NULL, with an empty OpenSSL error queue, if the blob is damaged or the
+ * password does not fit. The blob is wiped */
 EVP_PKEY *pki_evp::legacyDecryptKey(QByteArray &myencKey,
 				    Passwd &ownPassBuf) const
 {
-	unsigned char *p;
-	const unsigned char *p1;
-	int outl, decsize;
-	unsigned char iv[EVP_MAX_IV_LENGTH];
-	unsigned char ckey[EVP_MAX_KEY_LENGTH];
+	EVP_PKEY *tmpkey = nullptr;
 
 	qDebug() << "legacyDecrypt" << this << myencKey.size();
-	EVP_PKEY *tmpkey;
-	EVP_CIPHER_CTX *ctx;
+	if (!isLegacyBlob(myencKey))
+		return nullptr;
+
 	const EVP_CIPHER *cipher = EVP_des_ede3_cbc();
-	p = (unsigned char *)OPENSSL_malloc(myencKey.size());
-	Q_CHECK_PTR(p);
-	p1 = p;
-	memset(iv, 0, EVP_MAX_IV_LENGTH);
-
-	memcpy(iv, myencKey.constData(), 8); /* recover the iv */
-	/* generate the key */
-	EVP_BytesToKey(cipher, EVP_sha1(), iv,
-		ownPassBuf.constUchar(), ownPassBuf.size(), 1, ckey, NULL);
-	ctx = EVP_CIPHER_CTX_new();
-	EVP_DecryptInit(ctx, cipher, ckey, iv);
-	EVP_DecryptUpdate(ctx, p , &outl,
-		(const unsigned char*)myencKey.constData() +8,
-		myencKey.size() -8);
-	decsize = outl;
-	EVP_DecryptFinal_ex(ctx, p + decsize , &outl);
-
-	EVP_CIPHER_CTX_cleanup(ctx);
-	decsize += outl;
-	tmpkey = d2i_PrivateKey(getKeyType(), NULL, &p1, decsize);
-	OPENSSL_cleanse(p, myencKey.size());
-	OPENSSL_free(p);
+	const unsigned char *iv = (const unsigned char *)myencKey.constData();
+	int len = myencKey.size() - 8, outl = 0, finl = 0;
+	unsigned char ckey[EVP_MAX_KEY_LENGTH];
+	Passwd plain;
+	plain.resize(len + 8);
+	unsigned char *p = (unsigned char *)plain.data();
+	EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
+	Q_CHECK_PTR(ctx);
+	/* generate the key, the salt is the IV */
+	if (EVP_BytesToKey(cipher, EVP_sha1(), iv, ownPassBuf.constUchar(),
+			ownPassBuf.size(), 1, ckey, nullptr) > 0 &&
+	    EVP_DecryptInit_ex(ctx, cipher, nullptr, ckey, iv) > 0 &&
+	    EVP_DecryptUpdate(ctx, p, &outl, iv + 8, len) > 0 &&
+	    EVP_DecryptFinal_ex(ctx, p + outl, &finl) > 0)
+	{
+		const unsigned char *p1 = p;
+		tmpkey = d2i_PrivateKey(getKeyType(), nullptr, &p1, outl + finl);
+	}
 	EVP_CIPHER_CTX_free(ctx);
-	pki_openssl_error();
+	OPENSSL_cleanse(ckey, sizeof ckey);
+	pki_ign_openssl_error();
 	myencKey.fill(0);
 	return tmpkey;
 }
@@ -1096,17 +1115,15 @@ void pki_evp::restoreSql(const QSqlRecord &rec)
 QByteArray pki_evp::getEncKey() const
 {
 	XSqlQuery q;
-	QSqlError e;
-	QByteArray ba;
 
 	if (encKey.size() > 0 || !sqlItemId.isValid())
 		return encKey;
 
 	SQL_PREPARE(q, "SELECT private FROM private_keys WHERE item=?");
 	q.bindValue(0, sqlItemId);
-	q.exec();
-	e = q.lastError();
-	if (e.isValid() || !q.first())
+	/* a failure is no damaged key */
+	execOrThrow(q);
+	if (!q.first())
 		return QByteArray();
 	return QByteArray::fromBase64(q.value(0).toByteArray().trimmed());
 }

@@ -211,6 +211,7 @@ Files that cannot be read (BTD-270): `importItems()` writes one `object.import` 
 
 A service that stores a private key or an audit key fails with `database_password_changed` if another
 process has changed the database password since the key was encrypted (BTD-349); nothing is stored.
+A service that needs a stored private key fails with `private_key_unreadable` if its row is damaged.
 
 Import and export (BTD-34):
 

@@ -6,6 +6,7 @@
  */
 
 #include <QJsonDocument>
+#include <QtEndian>
 
 #include "pki_key.h"
 #include "pki_x509super.h"
@@ -527,19 +528,17 @@ BIGNUM *pki_key::ssh_key_data2bn(QByteArray *ba) const
 QByteArray pki_key::ssh_key_next_chunk(QByteArray *ba) const
 {
 	QByteArray chunk;
-	const char *d;
-	int len;
 
 	if (!ba || ba->size() < 4)
 		throw errorEx(tr("Invalid SSH2 public key"));
 
-	d = ba->constData();
-	len = (d[0] << 24) + (d[1] << 16) + (d[2] << 8) + d[3];
+	/* unsigned: RSA-3072 has 0x81 in its length (BTD-349) */
+	quint32 len = qFromBigEndian<quint32>(ba->constData());
 
-	if (ba->size() < len + 4)
+	if (len > (quint32)ba->size() - 4)
 		throw errorEx(tr("Invalid SSH2 public key"));
 	chunk = ba->mid(4, len);
-	ba->remove(0, len +4);
+	ba->remove(0, len + 4);
 	return chunk;
 }
 
@@ -596,6 +595,9 @@ EVP_PKEY *pki_key::load_ssh2_key(const QByteArray &b)
 	} else if (sl[0].startsWith("ssh-ed25519")) {
 		ssh_key_check_chunk(&ba, "ssh-ed25519");
 		QByteArray pub = ssh_key_next_chunk(&ba);
+		/* no key, no parameters for fromParamData() (BTD-349) */
+		if (pub.size() != ED25519_KEYLEN)
+			throw errorEx(tr("Invalid SSH2 public key"));
 		pk = EVP_PKEY_new_raw_public_key(EVP_PKEY_ED25519, NULL,
 			(const unsigned char *)pub.constData(), pub.size());
 		pki_openssl_error();
