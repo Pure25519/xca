@@ -12,7 +12,6 @@
 #include <QPair>
 #include <QRegularExpression>
 #include <QSet>
-#include <QUrl>
 
 #include <openssl/evp.h>
 #include <openssl/x509v3.h>
@@ -20,6 +19,7 @@
 #include "audit.h"
 #include "exception.h"
 #include "issuance.h"
+#include "name_form.h"
 #include "pki_key.h"
 #include "policy.h"
 #include "pki_x509.h"
@@ -776,54 +776,6 @@ void IssuanceChecks::certificate(const IssuanceSpec &spec,
 		registrationSan(spec, cert);
 }
 
-/* A dNSName as RFC 5280 4.2.1.6 and the preferred name syntax want it:
- * ASCII labels of letters, digits and hyphens, none empty, no trailing
- * dot, a wildcard only as the whole leftmost label, an A-label that
- * decodes and encodes back to itself; never converted (no blind IDNA,
- * step-ca #2318, #2714). Returns why it is not, or a null string. */
-static QString dnsNameError(const QString &name)
-{
-	static const QRegularExpression ldh(
-		QRegularExpression::anchoredPattern(
-			"[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?"));
-	if (name.isEmpty())
-		return tr("it is empty");
-	if (name.endsWith('.'))
-		return tr("it ends with a dot");
-	if (name.size() > 253)
-		return tr("it is longer than 253 characters");
-	QStringList labels = name.split('.');
-	if (labels.first() == "*" && labels.size() < 3)
-		return tr("a wildcard needs at least two labels after it");
-	static const QRegularExpression numeric(
-		QRegularExpression::anchoredPattern("[0-9]+"));
-	if (numeric.match(labels.last()).hasMatch())
-		return tr("its last label is a number; an IP address belongs into iPAddress");
-	for (int i = 0; i < labels.size(); i++) {
-		const QString &l = labels[i];
-		if (l.isEmpty())
-			return tr("it has an empty label");
-		if (l == "*" && i == 0 && labels.size() > 1)
-			continue;
-		for (QChar c : l) {
-			if (c.unicode() > 127)
-				return tr("it is not ASCII; IDNs are written as A-labels (xn--)");
-		}
-		if (!ldh.match(l).hasMatch())
-			return tr("the label '%1' is no host name label").arg(l);
-		if (l.startsWith("xn--", Qt::CaseInsensitive)) {
-			QString u = QUrl::fromAce(l.toLatin1(),
-					QUrl::IgnoreIDNWhitelist);
-			if (u.isEmpty() || u.compare(l, Qt::CaseInsensitive) == 0 ||
-			    QString::fromLatin1(QUrl::toAce(u,
-				QUrl::IgnoreIDNWhitelist)).compare(l,
-					Qt::CaseInsensitive))
-				return tr("'%1' is no valid A-label").arg(l);
-		}
-	}
-	return QString();
-}
-
 void IssuanceChecks::sanIa5(const GENERAL_NAMES *san)
 {
 	for (int i = 0; i < sk_GENERAL_NAME_num(san); i++) {
@@ -858,7 +810,7 @@ void IssuanceChecks::names(const IssuanceSpec &spec, const pki_x509 *cert,
 		QString dns = QString::fromUtf8((const char *)
 				ASN1_STRING_get0_data(gn->d.dNSName),
 				ASN1_STRING_get_length(gn->d.dNSName));
-		QString why = dnsNameError(dns);
+		QString why = NameForm::dnsError(dns);
 		if (!why.isNull()) {
 			GENERAL_NAMES_free(san);
 			throw serviceError("invalid_dns_name",

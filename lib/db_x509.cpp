@@ -1162,15 +1162,20 @@ pki_x509 *db_x509::issue(const IssuanceSpec &spec, AuditParams &params,
 	/* the policies of the spec, of the CA and of its stored profile:
 	 * every issuance channel checks the same (BTD-167) */
 	IssuanceSpec named(spec);
-	for (const Policy &p : ProfileStore::policiesFor(spec.signer,
-				spec.profileVersion ? spec.profile : QString())) {
+	QStringList policyNames = ProfileStore::policyNamesFor(spec.signer,
+				spec.profileVersion ? spec.profile : QString());
+	/* a faulty stored policy ends it here: the audit entry names it */
+	if (!policyNames.isEmpty())
+		params.set("policies", policyNames.join(","));
+	for (const QString &name : policyNames) {
+		Policy p = ProfileStore::policy(name);
 		bool known = false;
 		for (const Policy &q : named.policies)
 			known |= q.id == p.id;
 		if (!known)
 			named.policies << p;
 	}
-	QStringList policyNames;
+	policyNames.clear();
 	for (const Policy &p : named.policies)
 		policyNames << p.id;
 	if (!policyNames.isEmpty())

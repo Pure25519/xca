@@ -102,7 +102,7 @@ class test_service_ca_renewal : public ServiceTestCase
 };
 
 static const char labOnly[] = "{\"schema\":\"urn:bxc-pki:schema:policy:v1\","
-	"\"id\":\"labonly\",\"names\":{\"dns\":{\"allow\":"
+	"\"id\":\"labonly\",\"description\":\"test\",\"names\":{\"dns\":{\"allow\":"
 	"[{\"type\":\"subtree\",\"value\":\"lab.example\"}]}}}";
 
 static QByteArray integer(const ASN1_INTEGER *i)
@@ -477,7 +477,7 @@ void test_service_ca_renewal::uniquenessCountsAllGenerations()
 	pki_x509 *ca = issue(caSpec("Unique Root"));
 	QVERIFY(ca);
 	policy(ca, "{\"schema\":\"urn:bxc-pki:schema:policy:v1\","
-		"\"id\":\"unique-dn\",\"uniqueness\":{\"fields\":"
+		"\"id\":\"unique-dn\",\"description\":\"test\",\"uniqueness\":{\"fields\":"
 		"[\"subject_dn\"],\"scope\":\"issuer\",\"status\":[\"valid\"]}}");
 	QVERIFY(issue(leafSpec("twin", ca, "twin.example")));
 	pki_x509 *nu = nullptr;
@@ -638,7 +638,7 @@ void test_service_ca_renewal::uniquenessAfterReplace()
 	pki_x509 *ca = issue(caSpec("Replaced Unique Root"));
 	QVERIFY(ca);
 	policy(ca, "{\"schema\":\"urn:bxc-pki:schema:policy:v1\","
-		"\"id\":\"unique-dn\",\"uniqueness\":{\"fields\":"
+		"\"id\":\"unique-dn\",\"description\":\"test\",\"uniqueness\":{\"fields\":"
 		"[\"subject_dn\"],\"scope\":\"issuer\",\"status\":[\"valid\"]}}");
 	IssuanceSpec twin = leafSpec("twin", ca, "twin.example");
 	twin.extensions.authorityKeyIdIssuer = true;

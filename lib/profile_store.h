@@ -100,11 +100,14 @@ namespace ProfileStore
 	 * profile_signature_mismatch. In the caller's transaction */
 	void inherit(const ServiceContext &ctx, const pki_x509 *from,
 			pki_x509 *to);
-	/* The policies db_x509::newCert() checks for every issuance under
+	/* The names of the policies db_x509::newCert() checks for every issuance under
 	 * ca (GUI, CLI, REST, EST, CMP): those assigned to the CA and, for a
 	 * stored profile, to the profile; retired ones are left out. Empty
 	 * before bxc_schema 4 or without assignments: today's behaviour. */
-	QList<Policy> policiesFor(const pki_x509 *ca, const QString &profile);
+	QStringList policyNamesFor(const pki_x509 *ca, const QString &profile);
+	/* The newest version as rules; invalid_policy with the policy and the
+	 * member if it was stored with a mistake (BTD-347) */
+	Policy policy(const QString &name);
 
 	pki_x509 *issue(const ServiceContext &ctx, pki_x509 *ca,
 			const QString &profile, pki_x509req *request,

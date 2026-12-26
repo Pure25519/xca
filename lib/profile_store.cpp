@@ -73,6 +73,22 @@ static ProfileStore::Document read(XSqlQuery &q, const QString &kind)
 	return d;
 }
 
+/* The stored policy as rules. One that an earlier build stored with a
+ * mistake is refused wherever it would decide (BTD-347); show(), update(),
+ * retire() and unassign() do not ask for it. */
+Policy ProfileStore::policy(const QString &name)
+{
+	Document d = show("policy", name);
+	try {
+		return Policy::fromJson(d.document);
+	} catch (serviceError &err) {
+		serviceError e(err.code, tr("The stored policy '%1' (version %2) is faulty, replace or unassign it: %3")
+			.arg(d.name).arg(d.version).arg(err.getString()));
+		e.details = err.details;
+		throw e;
+	}
+}
+
 static int newestVersion(const QString &kind, const QString &name)
 {
 	XSqlQuery q;
@@ -361,7 +377,7 @@ static void setAssigned(const ServiceContext &ctx, const QString &ownerType,
 		params.set("profile", owner);
 	auditedTransaction(ctx, action, kind, name, params, [&]() {
 		/* a retired document never takes effect: issue() refuses a
-		 * retired profile, policiesFor() leaves a retired policy out
+		 * retired profile, policyNamesFor() leaves a retired policy out
 		 * (BTD-232); unassign stays possible */
 		if (ProfileStore::show(kind, name).retired && on)
 			throw serviceError("document_retired",
@@ -406,6 +422,8 @@ void ProfileStore::assign(const ServiceContext &ctx, pki_x509 *ca,
 		[&]() {
 			if (kind == "profile")
 				signatureFits(show(kind, name).document, ca);
+			else
+				policy(name);
 		}, ca);
 }
 
@@ -422,6 +440,7 @@ void ProfileStore::assignToProfile(const ServiceContext &ctx,
 {
 	setAssigned(ctx, "profile", profile, "policy", policy, true, [&]() {
 		show("profile", profile);
+		ProfileStore::policy(policy);
 	});
 }
 
@@ -491,22 +510,20 @@ void ProfileStore::inherit(const ServiceContext &ctx, const pki_x509 *from,
 	}
 }
 
-QList<Policy> ProfileStore::policiesFor(const pki_x509 *ca,
+QStringList ProfileStore::policyNamesFor(const pki_x509 *ca,
 		const QString &profile)
 {
-	QList<Policy> policies;
+	QStringList names;
 	if (!ca)
-		return policies;
-	QStringList names = assigned(ca, "policy");
+		return names;
+	QStringList all = assigned(ca, "policy");
 	if (!profile.isEmpty())
-		names += assignedTo("profile", profile, "policy");
-	names.removeDuplicates();
-	for (const QString &name : names) {
-		Document p = show("policy", name);
-		if (!p.retired)
-			policies << Policy::fromJson(p.document);
-	}
-	return policies;
+		all += assignedTo("profile", profile, "policy");
+	all.removeDuplicates();
+	for (const QString &name : all)
+		if (!show("policy", name).retired)
+			names << name;
+	return names;
 }
 
 pki_x509 *ProfileStore::issue(const ServiceContext &ctx, pki_x509 *ca,
@@ -525,7 +542,7 @@ pki_x509 *ProfileStore::issue(const ServiceContext &ctx, pki_x509 *ca,
 			throw serviceError("profile_not_assigned",
 				tr("The profile '%1' is retired").arg(profile));
 		spec = Profile::fromJson(d.document).apply(request, key, reg, ca);
-		/* the policies follow in db_x509::newCert() (policiesFor()) */
+		/* the policies follow in db_x509::newCert() (policyNamesFor()) */
 		spec.profileVersion = d.version;
 	} catch (serviceError &err) {
 		AuditParams params;

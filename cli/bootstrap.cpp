@@ -331,6 +331,7 @@ class Run
 	QMap<QString, pki_x509 *> made{};
 
 	void record(Decision &d, const serviceError &err);
+	bool inFile(const QString &kind, const QString &id) const;
 	bool known(const QString &kind, const QString &id,
 		bool *retired = nullptr) const;
 	void references(const CaDef &c) const;
@@ -630,6 +631,14 @@ void Run::evaluateCa(Decision &d)
 	d.action = d.changed.isEmpty() ? "keep" : "update";
 }
 
+bool Run::inFile(const QString &kind, const QString &id) const
+{
+	for (const DocDef &doc : f.docs)
+		if (doc.kind == kind && doc.id == id)
+			return true;
+	return false;
+}
+
 /* A profile or policy id of the file, or (database open) of the
  * database */
 /* retired: set when the document exists only in the database and its
@@ -639,9 +648,8 @@ bool Run::known(const QString &kind, const QString &id, bool *retired) const
 {
 	if (retired)
 		*retired = false;
-	for (const DocDef &doc : f.docs)
-		if (doc.kind == kind && doc.id == id)
-			return true;
+	if (inFile(kind, id))
+		return true;
 	if (!dbOpen)
 		return false;
 	try {
@@ -676,6 +684,15 @@ void Run::references(const CaDef &c) const
 			throw atMember(serviceError("document_retired",
 				QString("%1: %2").arg(ptr, tr("the %1 '%2' "
 				"of the database is retired").arg(kind, id))), ptr);
+		/* assign() and every issuance refuse a stored policy with a
+		 * mistake (BTD-347): said by --plan and when nothing changes */
+		if (kind == "policy" && !inFile(kind, id)) {
+			try {
+				ProfileStore::policy(id);
+			} catch (serviceError &err) {
+				throw located(ptr, err);
+			}
+		}
 	};
 	if (!c.issuedWith.isEmpty())
 		check("profile", c.issuedWith,
