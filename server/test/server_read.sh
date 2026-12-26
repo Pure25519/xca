@@ -581,13 +581,14 @@ done
 # an id the canonical JSON of the log cannot hold is no entry that gets lost
 get "$R/h-big" scoped /v1/certificates/9007199254740992
 expect "an id above 2^53 - 1" "$R/h-big" 404 unknown_reference
-# the client chooses the name of a missing document: only its start is logged
+# the client chooses the name of a missing document: only its start is logged,
+# with the length and the hash of all of it (BTD-351)
 LONG=$(printf 'n%.0s' $(seq 1 1000))
 get "$R/h-long" scoped "/v1/profiles/$LONG"
 expect "a long name" "$R/h-long" 404 document_not_found
-names() { sql "SELECT MAX(LENGTH(json_extract(CAST(params AS TEXT), '\$.name'))) FROM audit_log WHERE action = 'auth.denied' AND json_extract(CAST(params AS TEXT), '\$.name') LIKE 'nnn%'"; }
-for _ in $(seq 1 60); do [ "$(names)" = 128 ] && break; sleep 0.5; done
-[ "$(names)" = 128 ] || fail "the name of a missing document in auth.denied has $(names) characters, expected 128"
+names() { sql "SELECT MAX(LENGTH(json_extract(CAST(params AS TEXT), '\$.name'))) FROM audit_log WHERE action = 'auth.denied' AND json_extract(CAST(params AS TEXT), '\$.name') LIKE 'nnn%[cut: 1000 bytes, sha256 %]'"; }
+for _ in $(seq 1 60); do [ "$(names)" = 510 ] && break; sleep 0.5; done
+[ "$(names)" = 510 ] || fail "the name of a missing document in auth.denied has $(names) characters, expected 510"
 grep -q 'audit_entry_lost' "$WORK"/srv/*.err && fail "an auth.denied was lost: $(grep -h audit_entry_lost "$WORK"/srv/*.err)"
 ok "C3 documents bound to a CA, one answer for hidden and missing"
 

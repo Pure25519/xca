@@ -321,9 +321,12 @@ Access authorize(const Identity &identity, const Operation &op,
 
 JobResult AuthAudit::write(const QString &actor, const QString &action,
 		const QString &objectType, const QString &objectId,
-		const QVariantMap &params, const QString &result,
+		const QVariantMap &values, const QString &result,
 		const QString &errorCode, bool wait, bool summary)
 {
+	/* before the queue holds it: what the client sent or its certificate
+	 * holds has no bound of its own (BTD-351) */
+	const QVariantMap params = AuditParams::bounded(values);
 	/* the entry names no secret, nor do the reports */
 	QString entry = QString("%1 (%2)").arg(action,
 				errorCode.isEmpty() ? result : errorCode);

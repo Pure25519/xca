@@ -28,6 +28,12 @@ static const QList<QPair<QString, const char *> > fields {
 	{ "checkpoints", QT_TRANSLATE_NOOP("AuditVerify", "Valid checkpoints") },
 	{ "lastCheckpointSeq", QT_TRANSLATE_NOOP("AuditVerify",
 		"Last valid checkpoint") },
+	{ "lastCheckpointHash", QT_TRANSLATE_NOOP("AuditVerify",
+		"Hash of the last valid checkpoint") },
+	{ "pinWarning", QT_TRANSLATE_NOOP("AuditVerify",
+		"Pinned checkpoint") },
+	{ "checkpointGaps", QT_TRANSLATE_NOOP("AuditVerify",
+		"Entries not signed in time") },
 	{ "unanchoredEntries", QT_TRANSLATE_NOOP("AuditVerify",
 		"Unanchored entries") },
 	{ "auditKeys", QT_TRANSLATE_NOOP("AuditVerify", "Audit keys") },
@@ -76,6 +82,7 @@ AuditVerify::AuditVerify(QWidget *parent) : QDialog(parent)
 	minCheckpoint = new QLineEdit(this);
 	minCheckpoint->setObjectName("dlg_auditVerify_minCheckpoint");
 	minCheckpoint->setAccessibleName(tr("Minimum checkpoint"));
+	minCheckpoint->setPlaceholderText(tr("number, or number:hash"));
 	pins->addRow(tr("Minimum checkpoint"), minCheckpoint);
 	layout->addLayout(pins);
 
@@ -99,8 +106,7 @@ AuditVerify::AuditVerify(QWidget *parent) : QDialog(parent)
 
 bool AuditVerify::adoptionOffered() const
 {
-	return result.reason == "checkpoint_missing" &&
-		result.auditKeys.isEmpty();
+	return result.reason == "checkpoint_missing";
 }
 
 static QString seqText(qint64 seq)
@@ -117,6 +123,18 @@ void AuditVerify::display(const AuditVerifyResult &r)
 	values["reason"]->setText(r.reason.isEmpty() ? tr("none") : r.reason);
 	values["checkpoints"]->setText(QString::number(r.checkpoints));
 	values["lastCheckpointSeq"]->setText(seqText(r.lastCheckpointSeq));
+	values["lastCheckpointHash"]->setText(r.lastCheckpointHash.isEmpty() ?
+		tr("none") : QString::fromLatin1(r.lastCheckpointHash));
+	values["pinWarning"]->setText(r.pins.minCheckpoint <= 0 ? tr("none") :
+		r.pins.checkpointHash.isEmpty() ? tr("number only: a log that "
+			"was cut off and has grown again passes") :
+			tr("number and hash"));
+	QStringList gaps;
+	for (const AuditCheckpointGap &g : r.gaps)
+		gaps << QString("%1-%2%3").arg(g.firstSeq).arg(g.lastSeq)
+			.arg(g.adopted ? " " + tr("(adopted)") : QString());
+	values["checkpointGaps"]->setText(gaps.isEmpty() ? tr("none") :
+		gaps.join("\n"));
 	values["unanchoredEntries"]->setText(
 		QString::number(r.unanchoredEntries));
 	values["auditKeys"]->setText(r.auditKeys.isEmpty() ? tr("none") :
@@ -142,8 +160,11 @@ void AuditVerify::verify()
 	pins.keys = pinKeys->text().split(',', Qt::SkipEmptyParts);
 	for (QString &k : pins.keys)
 		k = k.trimmed();
-	pins.minCheckpoint = minCheckpoint->text().trimmed().toLongLong();
+	QString checkpoint = minCheckpoint->text().trimmed();
 	try {
+		if (!checkpoint.isEmpty() && !pins.setCheckpoint(checkpoint))
+			throw errorEx(tr("Invalid checkpoint '%1', expected "
+				"<seq> or <seq>:<hash>").arg(checkpoint));
 		display(AuditLog::verify(pins));
 	} catch (errorEx &err) {
 		XCA_ERROR(err);
@@ -154,11 +175,11 @@ void AuditVerify::adopt()
 {
 	if (!adoptionOffered())
 		return;
-	/* The same decision as xca --audit-adopt (BTD-110): the first key
+	/* The same decision as xca --audit-adopt (BTD-110): the audit key
 	 * takes over entries nobody signed */
 	ServiceContext ctx = ServiceContext::localUser(ServiceContext::gui);
 	if (!xcaWarning::confirm(ctx, "audit.adopt", tr("Sign the %1 audit "
-		"entries that no checkpoint covers with a new audit key? "
+		"entries that no checkpoint covers with the audit key? "
 		"Check the log first: the adoption is recorded and cannot be "
 		"undone, and it also signs entries that may have been changed.")
 		.arg(result.unanchoredEntries)))

@@ -56,6 +56,7 @@ std::function<void()> TestSeams::duringMigration;
 std::function<void()> TestSeams::duringAuditVerify;
 std::function<void()> TestSeams::duringAuditCompute;
 std::function<void()> TestSeams::duringAuditEntry;
+std::function<void()> TestSeams::duringAuditSign;
 
 static unsigned long ecParamsFailure;
 

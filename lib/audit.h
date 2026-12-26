@@ -53,12 +53,15 @@
  * checkpoint signed it, a lowered one at once, and a raise in the
  * settings table alone changes nothing for verify(). Once a key was announced, a missing current key
  * fails the checkpoint with audit_key_missing instead of announcing a new
- * key. The first key is not announced over a log with too long an
- * unsigned tail either (audit_checkpoint_missing), so that the next
- * checkpoint does not sign a history whose checkpoints and keys were
+ * key. A log with too long an unsigned tail is not signed either
+ * (audit_checkpoint_missing), whether it has a key or not (BTD-351), so
+ * that the next checkpoint does not sign a history whose checkpoints were
  * deleted; adoptUnanchored() signs such a log on explicit request and
- * records the number of adopted entries as adopted_entries in the
- * announcement, which verify() reports.
+ * records the number of adopted entries as adopted_entries, in the
+ * announcement of the first key or else in the checkpoint, which verify()
+ * reports. A version before BTD-351 signed such a tail without a mark if
+ * there was a key: verify() reports that stretch in checkpoint_gaps, but
+ * the log stays valid.
  *
  * Remaining limits: entries after the last checkpoint (at most N + 1,
  * fewer after an export) are protected by the hash chain only; cutting
@@ -69,11 +72,21 @@
  * entries long; a log adopted with adoptUnanchored() is only as trustworthy
  * as the check before the adoption (adopted_entries in the report); a
  * whole log rewritten with a new key passes too, only the audit key id
- * pinned from an earlier export reveals it. Without the database password
+ * pinned from an earlier export reveals it, and only the pinned number and
+ * hash of a checkpoint reveal a log that was cut off or replaced by an
+ * older copy and has grown again. Without the database password
  * append() writes no checkpoint (the next append() tries again) and the
  * export exports without a new checkpoint; a log written that way for
- * more than interval + 1 entries fails verify() with checkpoint_missing
- * and needs adoptUnanchored() unless a key was announced before.
+ * more than interval + 1 entries fails verify() with checkpoint_missing.
+ * The process that wrote the entries still signs them once it has the
+ * password (own_entries in the checkpoint), if the log has a key and not
+ * more than interval + 1 entries of others are between them; any other needs
+ * adoptUnanchored().
+ *
+ * The writer reads every entry back before its transaction ends and, on
+ * SQLite, refuses a schema that can add or remove entries: a trigger that
+ * names audit_log, a view in its place, or a second table on its page
+ * (BTD-351).
  *
  * Caller contract (service functions of BTD-31..35):
  *  - Every service function receives a ServiceContext and appends exactly
@@ -202,6 +215,18 @@ class AuditParams
 	 * or date values and drops the rest */
 	static AuditParams fromMap(const QVariantMap &map);
 
+	/* The longest value of a client that proved nothing, or of its
+	 * certificate, in bytes of the canonical JSON it is stored as */
+	static const int maxUntrusted = 512;
+	/* v, or for a longer one its beginning and
+	 * "[cut: <n> bytes, sha256 <hex>]" with the length and the hash of
+	 * the whole value in UTF-8 (BTD-351). A value that contains "[cut: "
+	 * itself is treated like a longer one: no other value looks like a
+	 * cut one, and two cut ones differ when their values do. */
+	static QString bounded(const QString &v);
+	/* The same for every string of a map */
+	static QVariantMap bounded(const QVariantMap &map);
+
 	/* The state verify() needs to recompute a revocation row:
 	 * revocations(caId, serial, date, invaldate, reasonBit) */
 	static AuditParams revocation(qint64 caId, const QString &serial,
@@ -290,10 +315,32 @@ class AuditVerifyPins
 	QStringList keys{};          // the first key of the log is one of them
 	qint64 minCheckpoint{};      // 0: none; else the log has a valid
 	                             // checkpoint at this seq or later
+	QByteArray checkpointHash{}; // the hash of the entry minCheckpoint,
+	                             // lowercase hex; empty: only the number
+	                             // is pinned, which a log that was cut off
+	                             // and has grown again meets (BTD-351)
+	/* Takes "<seq>" or "<seq>:<hash>"; false if text is neither */
+	bool setCheckpoint(const QString &text);
 	bool isEmpty() const
 	{
 		return keys.isEmpty() && minCheckpoint <= 0;
 	}
+};
+
+/* A stretch longer than the checkpoint interval allows that no checkpoint
+ * signed in time (BTD-351): written without the database password, or its
+ * checkpoints were deleted. A version before BTD-351 also left one for a
+ * bulk writer and, before BTD-133, for an interval above the default. */
+class AuditCheckpointGap
+{
+  public:
+	qint64 firstSeq{};
+	qint64 lastSeq{};
+	/* signed on request (adoptUnanchored()); false: by a version that
+	 * did not ask */
+	bool adopted{};
+
+	QVariantMap toMap() const;
 };
 
 class AuditVerifyResult
@@ -307,6 +354,7 @@ class AuditVerifyResult
 	                         // checkpoint_hash, checkpoint_missing
 	qint64 checkpoints{};    // valid checkpoints
 	qint64 lastCheckpointSeq{};    // seq of the last valid checkpoint
+	QByteArray lastCheckpointHash{};    // the hash of that entry
 	qint64 failedCheckpointSeq{};  // seq of the first invalid one, 0 for
 	                               // checkpoint_missing
 	qint64 unanchoredEntries{};    // entries after the checkpoint_seq of
@@ -315,10 +363,13 @@ class AuditVerifyResult
 	QStringList auditKeys{};       // key ids, in the order they signed
 	QList<AuditStateMismatch> mismatches{};
 	qint64 unauditedRevocations{};   // also listed in mismatches
-	qint64 adoptedEntries{};   // unsigned entries the first key adopted
+	qint64 adoptedEntries{};   // unsigned entries that were adopted
+	QList<AuditCheckpointGap> gaps{};    // before the last checkpoint
 	/* The trust anchor of the call (BTD-101) and whether the log meets
-	 * it: reason untrusted_key or checkpoint_truncated otherwise */
+	 * it: reason untrusted_key, checkpoint_truncated or
+	 * checkpoint_replaced otherwise */
 	AuditVerifyPins pins{};
+	bool pinnedCheckpointFound{};
 	bool pinsOk{ true };
 
 	bool chainOk() const
@@ -399,7 +450,9 @@ class AuditLog
 	/* Appends one entry in its own (possibly nested) transaction.
 	 * The sequence number is the primary key, so two writers that read
 	 * the same predecessor cannot fork the chain: the second insert fails.
-	 * Throws errorEx on a database error. A checkpoint that is due
+	 * Throws errorEx on a database error, and serviceError
+	 * audit_entry_not_stored if the database dropped or altered the entry
+	 * without one, e.g. by a trigger (BTD-351). A checkpoint that is due
 	 * follows the entry in the same transaction. It never asks for the
 	 * password; when it fails before its first write (no password, no
 	 * usable key) it is skipped with a warning and the next append()
@@ -450,19 +503,24 @@ class AuditLog
 	/* Signs the newest entry; the first call creates the audit key.
 	 * Throws serviceError: audit_key_unavailable (no database password),
 	 * audit_key_missing (a key was announced, but no usable current key
-	 * is left; no new key is created), audit_checkpoint_missing (no key
-	 * yet and too long an unsigned tail, see adoptUnanchored()),
-	 * audit_chain_broken (the entries
-	 * since the last checkpoint do not chain, nothing is signed),
-	 * empty_audit_log. */
+	 * is left, or the log does not lead to it; no new key is created),
+	 * audit_checkpoint_missing (too long an unsigned tail, see
+	 * adoptUnanchored()), audit_chain_broken (the entries since the last
+	 * checkpoint do not chain, a checkpoint or announcement is not valid,
+	 * or the answers of the database do not fit together; nothing is
+	 * signed), empty_audit_log. */
 	static AuditEntry checkpoint(const ServiceContext &ctx);
-	/* Creates a new audit key, announces it and signs a checkpoint with
-	 * the old key that names the new one; the old key is retired */
+	/* Creates a new audit key, announces it, signs a checkpoint with the
+	 * old key that names the new one, and one with the new key directly
+	 * after it; the old key is retired. Checks the whole log first and
+	 * fails with audit_chain_broken if anything in it is not valid
+	 * (BTD-351). Returns the checkpoint of the old key. */
 	static AuditEntry rotateKey(const ServiceContext &ctx);
-	/* checkpoint() for a log without audit key whose unsigned tail is
-	 * longer than the interval allows, which checkpoint() refuses with
-	 * audit_checkpoint_missing: announces the first key with
-	 * adopted_entries and signs. Only after the log was checked. */
+	/* checkpoint() for a log whose unsigned tail is longer than the
+	 * interval allows, which checkpoint() refuses with
+	 * audit_checkpoint_missing: records adopted_entries in the
+	 * announcement of the first key, or in the checkpoint if there is a
+	 * key (BTD-351), and signs. Only after the log was checked. */
 	static AuditEntry adoptUnanchored(const ServiceContext &ctx);
 	/* The setting audit_checkpoint_interval, default 100, at most
 	 * maxCheckpointInterval (1000) */
@@ -526,7 +584,8 @@ class AuditLog
  * insert prepared once; whether a checkpoint is due is decided by
  * finish(). Only a log without any checkpoint is signed on the way, so
  * that its first key never meets a tail longer than the interval
- * (BTD-110). Nothing else may write an entry between append() calls. */
+ * (BTD-110); with a key the checkpoint of finish() signs own_entries.
+ * Nothing else may write an entry between append() calls. */
 class AuditBatch
 {
   public:

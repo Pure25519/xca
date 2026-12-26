@@ -477,7 +477,7 @@ bool readOperation(Context &ctx, Authorized &authorized, const Operation &op,
 			return getDocumentJob(kind, name, scope);
 		});
 		hideOutsideScope(ctx, op, req, id, scope, "document_not_found",
-			QVariantMap{ { "name", name.left(128) } }, &r);
+			QVariantMap{ { "name", name } }, &r);
 	} else if (o == "exportIndex") {
 		QString h = req.has_param("hierarchy") ? QString::fromStdString(
 			req.get_param_value("hierarchy")) : QString("false");
@@ -646,7 +646,7 @@ void run(Context &ctx, Authorized &authorized, const Operation &op,
 		}
 		QString refText = ref.isDouble() ?
 			QString::number(qint64(ref.toDouble())) :
-			ref.toString().left(128);
+			ref.toString();
 		/* one answer for a CA outside the scope, an unknown and an
 		 * ambiguous one: which it is, is only in auth.denied */
 		QString notThisCa = QObject::tr("The roles of %1 do not allow "

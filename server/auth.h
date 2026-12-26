@@ -258,10 +258,11 @@ class AuthAudit
 	 * else, so it goes into a full queue, too, and takes no place of
 	 * queuedMax. A stop still writes a queued entry. A lost or late entry
 	 * is reported on stderr, but not a refusal the queue has no place
-	 * for: denied() counts it. */
+	 * for: denied() counts it. The one place that bounds the values of
+	 * auth.login and auth.denied (AuditParams::bounded()). */
 	JobResult write(const QString &actor, const QString &action,
 		const QString &objectType, const QString &objectId,
-		const QVariantMap &params, const QString &result,
+		const QVariantMap &values, const QString &result,
 		const QString &errorCode, bool wait = true,
 		bool summary = false);
 	/* Queues them */

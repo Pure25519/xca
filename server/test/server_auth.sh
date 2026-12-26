@@ -42,6 +42,8 @@
 #     every other read without a CA in the request is 403 for it until its
 #     handler filters by CA (reason ca_scope_unfiltered); the table test runs
 #     the limited role over every operation with ca-b as the CA
+#  D3. a certificate with 700 RDNs writes an entry of bounded size, and two of
+#     them that differ at the end stay different (BTD-351)
 #  D2. auth.denied_total_per_minute caps the single entries of all peers;
 #     what it holds back is one summary entry rate_limited_total (peer "*")
 # Environment: SERVER, BXC_PKI, XCA, SQL_EXEC, OPENSSL, WORK, ROLES_TSV (the
@@ -564,6 +566,39 @@ if start d2 "$WORK/d2.json"; then
     have "total summary" 1 "action = 'auth.denied' AND error_code = 'rate_limited_total' AND result = 'denied' AND $(pj peer_address) = '*' AND $(pj suppressed) = 3 AND $(pj denied_per_minute) = 2"
     have "no peer summary under the total cap" 0 "action = 'auth.denied' AND error_code = 'rate_limited'"
     ok "D2 total cap: 2 entries and a summary of 3"
+fi
+
+# D3: the size of an entry (BTD-351). The certificates of two clients of an unknown
+# CA with some 700 RDNs of 64 characters and 200 SANs differ in the last RDN only
+PORT=$((BASE + 6))
+config "$PORT" false 1000 "$ROLES_A" > "$WORK/d3.json"
+rdns=$(i=0; while [ $i -lt 700 ]; do printf '/OU=%04d%060d' $i 0; i=$((i + 1)); done)
+{
+    cat "$P/client.ext"
+    printf 'subjectAltName='
+    i=0
+    while [ $i -lt 200 ]; do printf 'DNS:host%d.example,' $i; i=$((i + 1)); done
+    printf 'DNS:last.example\n'
+} > "$P/large.ext"
+for n in large1 large2; do
+    o req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout "$P/$n.key" \
+        -out "$P/$n.csr" -subj "$rdns/CN=$n"
+    o x509 -req -in "$P/$n.csr" -CA "$P/other.pem" -CAkey "$P/other.key" -CAcreateserial \
+        -out "$P/$n.pem" -days 2 -extfile "$P/large.ext"
+done
+if start d3 "$WORK/d3.json"; then
+    for n in large1 large2; do
+        send "$R/d3-$n" $n GET /v1/status
+        no_answer "certificate $n" "$R/d3-$n"
+    done
+    stop d3
+    refused="action = 'auth.denied' AND error_code = 'tls_handshake_failed'"
+    have "large certificates" 2 "$refused AND $(pj subject) LIKE '%[cut: % bytes, sha256 %]'"
+    have "entries above the largest size" 0 "$refused AND length(CAST(params AS BLOB)) > 8192"
+    have "subjects above the largest size" 0 "$refused AND length(CAST($(pj subject) AS BLOB)) > 512"
+    n=$("$SQL_EXEC" "$DB" -c "SELECT COUNT(DISTINCT $(pj subject)) FROM audit_log WHERE seq > $START AND $refused")
+    [ "$n" = 2 ] || fail "two large subjects look the same: $n"
+    ok "D3 large certificates: bounded entries, two subjects"
 fi
 
 # === E. reload ======================================================================

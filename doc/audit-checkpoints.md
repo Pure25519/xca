@@ -9,7 +9,7 @@ gap for every entry that a later checkpoint covers (PLAN.md section 6.3).
 | Entry action | When | Params |
 |---|---|---|
 | `audit.key_create` | before the first checkpoint, and on each key rotation | `key_id`, `key_type` (`ED25519`; entries before BTD-97 have `ed25519`), `public_key` (PEM), `adopted_entries` (only on a first key that adopted an unsigned log, see below) |
-| `audit.checkpoint` | after every N entries (database setting `audit_checkpoint_interval`, default 100, at most 1000; see below for a changed setting), before each export unless the newest entry is a checkpoint, on `AuditLog::checkpoint()` and `AuditLog::rotateKey()` | `checkpoint_seq`, `checkpoint_hash`, `checkpoint_time`, `key_id`, `next_key_id` (rotation only), `checkpoint_interval` (BTD-133), `signature` |
+| `audit.checkpoint` | after every N entries (database setting `audit_checkpoint_interval`, default 100, at most 1000; see below for a changed setting), before each export unless the newest entry is a checkpoint, on `AuditLog::checkpoint()` and `AuditLog::rotateKey()` | `checkpoint_seq`, `checkpoint_hash`, `checkpoint_time`, `key_id`, `next_key_id` (rotation only), `checkpoint_interval` (BTD-133), `adopted_entries` (an adoption with an existing key) and `own_entries` (BTD-351, both only when they apply), `signature` |
 
 A checkpoint signs the entry just before it: `checkpoint_seq` and `checkpoint_hash` are that
 entry's `seq` and `hash`. The signature (Base64, Ed25519) covers the canonical JSON (RFC 8785) of
@@ -33,7 +33,8 @@ whose public key is an audit key with the error code `audit_key` (for a key copi
 database and imported). The guard sits where XCA signs, so every caller is covered:
 `pki_x509::sign()` (issuance and the renewal dialog), `pki_x509req::createReq()` and
 `pki_crl::sign()`. A rotation announces the new key and signs a checkpoint with the old key that
-names it in `next_key_id`; the old key's private part is then deleted. A changed database password
+names it in `next_key_id`; the new key signs a checkpoint directly after it, and the old key's private
+part is deleted (one more `audit.checkpoint` since BTD-351). A changed database password
 re-encrypts the audit key (`MainWindow::changeDbPass`).
 
 Without the database password (`xca --no-gui` without `--password`, or the unlock dialog
@@ -46,20 +47,35 @@ the caller's transaction. An entry outside any transaction, such as the failure 
 function appends after its rollback, is already committed: the checkpoint failure is only logged,
 the caller keeps its own error code, and the next entry tries again (BTD-143).
 
-Entries after a change that does not chain are never signed (`audit_chain_broken`). Once the chain
-announced a key, a checkpoint without a usable current key (row deleted, retired without
-successor, private part gone) fails with `audit_key_missing` and creates no new key (BTD-110).
+What a checkpoint signs is the last hash that the scan before it computed itself, and the scan began
+at the first entry or at a checkpoint that the current key signed (BTD-351). Everything between is
+bound by SHA-256, whatever an index of a changed database file answers. The scan starts at the last
+checkpoint if the current key signed it; otherwise, e.g. after a rotation by a version before BTD-351,
+it checks the whole log with the rules of `--audit-verify`. So damage before the last checkpoint
+does not stop the next checkpoints. A rotation always checks the whole log first and is refused with
+the damaged entry named: the old key is gone after it, and with old damage nothing would be signed
+any more. A key of a damaged log can therefore be replaced only after a backup of the database was
+restored. An entry that another process writes during this check makes the rotation fail with
+`database_error` and changes nothing; repeat it while nobody writes. Entries that do not chain, a checkpoint or announcement that is not valid, and answers
+of the database that contradict each other are refused with `audit_chain_broken`. In the last case
+the message names the way out: rebuild the indexes (SQLite: `REINDEX`) and run `--audit-verify`; if
+that does not help, restore a backup. A refusal skips only the checkpoint, the entries are written.
 
-An automatic checkpoint that failed for such a state (a broken chain, a missing key, a key that
-does not decrypt) is not tried again for every following entry: each try scans the whole unsigned
-part, so an import would take quadratic time and log one line per entry. The next try comes when
-a new checkpoint changes the head, after an explicit checkpoint, rotation or adoption, after a
-change of the database password, or when the database is opened again (BTD-144). A missing or
-wrong password source is tried again with the next entry, since that try scans nothing.
+Once the chain announced a key, a checkpoint without a usable current key (row deleted, retired
+without successor, private part gone) fails with `audit_key_missing` and creates no new key (BTD-110).
 
-The first key is not announced over a log whose unsigned part is longer than any writer with the
-database password leaves (more than interval + 1 entries, the revocation baseline excepted): such
-a log looks exactly like one whose checkpoints and keys were deleted and rehashed. The automatic
+An automatic checkpoint that failed for such a state (a broken chain, a missing key, a key that does
+not decrypt) is not tried again for every following entry: each try scans the whole unsigned part,
+or the whole log, so an import would take quadratic time and log one line per entry. The next try
+comes when a new checkpoint changes the head, after an explicit checkpoint, rotation or adoption,
+after a change of the database password, or when the database is opened again (BTD-144). A missing
+or wrong password source is tried again with the next entry, since that try scans nothing. How long
+a late checkpoint is still made is the subject of the next paragraphs.
+
+No checkpoint signs a log whose unsigned part is longer than any writer with the database password
+leaves (more than interval + 1 entries, the revocation baseline excepted): such a log looks exactly
+like one whose checkpoints were deleted and rehashed. This holds for a log without a key (BTD-110)
+and for one that has its key (BTD-351; before, the next entry signed a forged log). The automatic
 checkpoint is skipped, an explicit checkpoint, rotation or export fails with
 `audit_checkpoint_missing`, and `--audit-verify` keeps reporting `checkpoint_missing`. A log that
 was really written without the password (e.g. `xca --no-gui` without `--password`) is signed only
@@ -69,26 +85,74 @@ on request, after it was checked:
 xca --no-gui --database pki.xdb --password file:db.pass --audit-adopt --audit-verify
 ```
 
+In a log that has its key, the entries a process wrote itself do not count towards the limit: a bulk
+writer (`AuditBatch`, e.g. a CRL imported with many revocations), a checkpoint that failed with a
+database error, or entries written before the password was there. The process keeps the hashes of its
+own entries; since each covers everything before it, one that is still in its place proves that nothing
+before it changed. The checkpoint then carries their number as `own_entries`. The entries of others,
+before, between and after them, still have to be within the limit of interval + 1 (the last checkpoint
+is one of them if another process wrote it), e.g. those of `xca --no-gui` calls without the password
+beside an open GUI. More of them, or a process that wrote none itself, need `--audit-adopt`.
+
+An `audit.key_create` and the checkpoint after it are written together. One without the other proves
+a deletion, however short the log is. And only the key the chain leads to signs: if the current key
+of `audit_keys` was never announced, or the rotation to it was deleted, every checkpoint and the
+adoption fail with `audit_key_missing`, since a signature of it would make the log invalid for good.
+The way out is a backup of the database that still holds the entries; without one the log stays
+unsigned, and `--audit-verify` keeps failing.
+
 A skipped automatic checkpoint is reported to the user (BTD-148), once per error code and open
 database: the GUI shows it in the status bar (no dialog, the work goes on), `xca --no-gui` prints
 one `Notice:` line on stderr per command. The notice names the code and the next step:
 
 | Code | Next step named in the notice |
 |---|---|
-| `audit_key_unavailable` | open the database with its password |
+| `audit_key_unavailable` | open the database with its password; the next entry is signed then, or after more entries than the interval allows `--audit-adopt` |
 | `audit_password_rejected` | check the password source |
 | `audit_checkpoint_missing` | check the log with `--audit-verify`, then sign it with `--audit-adopt` |
-| `audit_key_missing` | run `--audit-verify`; restore the audit key from a backup of the database |
+| `audit_key_missing` | run `--audit-verify`; restore the audit key, or the entries that announced it, from a backup of the database |
 | `audit_signing_failed`, `audit_key_failed`, any other | run `--audit-verify`; the message carries the OpenSSL reason |
 
 The exit code of the command stays 0: its own operation succeeded and its entry is stored. Scripts
 that must not go on with an unsigned tail run `--audit-verify`. The log line
 (`No audit checkpoint after entry`) remains and carries the code as well.
 
-`--audit-adopt` (`AuditLog::adoptUnanchored()`) announces the first key with `adopted_entries`,
-the number of entries it takes over without proof, and signs. The announcement is covered by the
-checkpoint, so the mark cannot be removed later, and `--audit-verify` reports it as
-`adopted_entries`.
+`--audit-adopt` (`AuditLog::adoptUnanchored()`) records `adopted_entries`, the number of entries it
+takes over without proof, and signs: in the announcement of the first key, or in the checkpoint
+itself when the log has a key. The checkpoint covers both, so the mark cannot be removed later, and
+`--audit-verify` reports it as `adopted_entries` and in `checkpoint_gaps`.
+
+## An entry the database does not keep (BTD-351)
+
+After the insert, and before its transaction can end, the writer reads the entry back and compares
+every column. If the row is missing or differs, e.g. because a trigger in the database file drops it
+with `RAISE(IGNORE)`, the operation fails with `audit_entry_not_stored` and is rolled back. On
+SQLite the same error refuses a schema that can add entries or remove a stored one with a later write:
+a trigger that names `audit_log`, on whatever table, a view called `audit_log`, or a second table on
+its first page. XCA creates none of them. While such an object exists nothing can be written, not even
+the failure entry; `DROP TRIGGER` or a backup of the database is the way out.
+
+The check of the schema asks the same file: whoever prepared the file can also hide a trigger from this
+query, and other changes of the file format are outside of it. It is a hurdle and no proof; the pin
+with a hash of `--audit-min-checkpoint` finds what was replaced below that checkpoint. On a database
+server only the row is compared; who may create triggers there is a matter of its permissions.
+
+## The size of an entry of xca-server (BTD-351)
+
+`auth.denied` and `auth.login` hold values that a client chooses: the names of its certificate, which
+nobody has verified when the handshake is refused, or a CA reference of the request. Every string
+parameter of these entries takes at most 512 bytes of canonical JSON (`AuditParams::maxUntrusted`,
+quotes and escapes included), so that an entry is never larger than 8 KiB as a line of the export. A
+longer value is stored as its beginning followed by
+
+```
+[cut: <n> bytes, sha256 <hex>]
+```
+
+with the length and the SHA-256 of the whole value in UTF-8. Two long values that begin alike stay
+different, and a certificate at hand can be compared: `printf %s "$subject" | sha256sum`. A value
+that contains `[cut: ` itself gets the mark, too, however short it is, so none can pass for the cut
+form of another one. Entries written before keep their long values and verify as before.
 
 ## Interval and key rotation on the command line (BTD-100)
 
@@ -102,7 +166,7 @@ xca --no-gui --database pki.xdb --password file:db.pass --audit-rotate-key
 |---|---|
 | `--audit-checkpoint-interval current` | prints `{"setting":"audit_checkpoint_interval","value":N}`; needs no password |
 | `--audit-checkpoint-interval <n>` | sets the interval (`AuditLog::setCheckpointInterval()`), 1 to 1000 (the clamp of BTD-110); prints `{"new_value":…,"old_value":…,"setting":"audit_checkpoint_interval"}` and writes one `settings.update` entry with both values in clear text. Outside the range or not a number: `invalid_value`, exit 1; without a verified password: `missing_password`, exit 1; nothing is written then |
-| `--audit-rotate-key` | `AuditLog::rotateKey()`: announces a new key and signs a checkpoint with the old one that names it in `next_key_id`; the old key is retired. Without the password `audit_key_unavailable`, exit 1. `--audit-verify` afterwards lists both keys in `audit_keys` |
+| `--audit-rotate-key` | `AuditLog::rotateKey()`: checks the whole log, announces a new key, signs a checkpoint with the old one that names it in `next_key_id`, and one with the new key; the old key is retired. A log with an entry or checkpoint that is not valid is refused with `audit_chain_broken`, exit 1, and the old key stays. Without the password `audit_key_unavailable`, exit 1. `--audit-verify` afterwards lists both keys in `audit_keys` |
 
 The interval decides when the next automatic checkpoint is written. Both options run before
 `--audit-verify` and `--audit-export` of the same command. REST endpoints for both are a
@@ -115,7 +179,7 @@ requirement for the REST work of Phase 3; there are none yet.
 | with `--password` (or an unlocked database) | signs a checkpoint over the newest entry unless it is one, then exports; exit 0, no warning: only the checkpoint row itself is left unanchored, which carries no data of its own (`unanchored_entries` 1, BTD-134) |
 | without a password source | read only (BTD-70): no checkpoint, nothing written to the database; exports the log as it is, writes `Warning: no database password given, no audit checkpoint signed; the newest N audit entries are not covered …` to stderr; exit 0. N is `unanchored_entries` of `--audit-verify`, the checkpoint row of the last checkpoint included (BTD-134) |
 | with a wrong password source | `audit_password_rejected`, exit 1 |
-| a log no checkpoint may sign: the entries since the last checkpoint do not chain (`audit_chain_broken`), the announced key is gone (`audit_key_missing`) or the unsigned part is too long (`audit_checkpoint_missing`) | read only for forensics (BTD-112): every entry is exported (file or standard output), no checkpoint, nothing written to the database; stderr gets `Warning: the audit log was exported read-only, no audit checkpoint signed: <code>: <reason>`; **exit 1**, so a script does not take it for a clean export. `--audit-verify` reports the break (a deleted key alone leaves the chain intact) |
+| a log no checkpoint may sign: the entries since the last checkpoint do not chain, a checkpoint or announcement is not valid, or the database contradicts itself (`audit_chain_broken`), the announced key is gone (`audit_key_missing`) or the unsigned part is too long (`audit_checkpoint_missing`) | read only for forensics (BTD-112): every entry is exported (file or standard output), no checkpoint, nothing written to the database; stderr gets `Warning: the audit log was exported read-only, no audit checkpoint signed: <code>: <reason>`; **exit 1**, so a script does not take it for a clean export. `--audit-verify` reports the break (a deleted key alone leaves the chain intact) |
 
 `AuditLog::exportJsonLines()` reports the skipped checkpoint in its `AuditSkippedCheckpoint`
 out-parameter (code and text), for the missing password source (`audit_key_unavailable`) too.
@@ -188,11 +252,12 @@ signed payload). At the first invalid checkpoint it reports
 A chain whose checkpoints all verify still fails with `reason` `checkpoint_missing`
 (`failed_checkpoint_seq` null, `first_broken_seq` the first entry that is not anchored) when
 checkpoints were deleted: `audit_keys` holds a key that no `audit.key_create` of the chain
-announces, or more than interval + 1 entries are unanchored (a writer with the database password
-never leaves more). The interval is the `checkpoint_interval` the last valid checkpoint signed
+announces, an `audit.key_create` is not followed by its checkpoint (BTD-351), or more than
+interval + 1 entries are unanchored (a writer with the database password leaves more only until its
+next checkpoint). The interval is the `checkpoint_interval` the last valid checkpoint signed
 (BTD-133): the setting `audit_checkpoint_interval` lives unsigned in the same database, so raising
-it there cannot hide deleted checkpoints. Without a signed interval (no checkpoint yet, or only
-checkpoints written before BTD-133) the setting counts at most up to the default 100. A changed
+it there cannot hide deleted checkpoints. A checkpoint written before BTD-133 signed no interval and
+counts as the default 100. Without a checkpoint the setting counts, at most up to 100. A changed
 setting keeps the log valid: the writer checkpoints after the smaller of the setting and the
 signed interval, so a raise takes effect after one checkpoint signed it, a lowering at once. A log
 written without the password with the setting above 100 and no checkpoint yet fails after 101
@@ -202,18 +267,39 @@ rows before it. A log written without the database password for longer than that
 way until it is adopted (above). An empty log with a row in `audit_keys` is a deleted log and
 reports `first_broken_seq` 1.
 
-Always reported: `checkpoints` (valid ones), `unanchored_entries` (entries after the
+Always reported: `checkpoints` (valid ones), `last_checkpoint_hash` (the `hash` of the entry
+`last_checkpoint_seq`, null without one), `unanchored_entries` (entries after the
 `checkpoint_seq` of the last valid checkpoint, the checkpoint row included), `audit_keys` (key
-ids in the order they signed) and `adopted_entries` (entries the first key adopted, 0 for none).
-An `adopted_entries` param on any other announcement, or one that does not count exactly the
-unsigned entries before it, is `checkpoint_key`.
+ids in the order they signed), `adopted_entries` (all adopted entries, 0 for none) and
+`checkpoint_gaps`. An `adopted_entries` param on an announcement other than the first, or one that
+does not count exactly the unsigned entries before it, is `checkpoint_key`.
 
-Remaining limits without a trust anchor: entries after the last checkpoint have the hash chain
-only; cutting off the newest entries including their checkpoints still verifies unless that
-removes a key announcement; deleting the whole log or its checkpoints together with the
-`audit_keys` rows verifies when the rest is at most interval + 1 entries long; an adopted log is
-only as trustworthy as the check before `--audit-adopt`; a log rewritten from the first key
-announcement with a new key verifies too.
+`checkpoint_gaps` (BTD-351) lists every stretch of the signed part that was longer than the interval
+allows when its checkpoint was made: `first_seq`, `last_seq` and `adopted`. With `adopted` true
+somebody signed it with `--audit-adopt`. With false a version before BTD-351 signed it, which asked
+nobody when the log had a key. Neither makes the report fail, so logs from before stay valid. The
+report cannot tell the cause: a time without the password, deleted checkpoints, and for a version
+before BTD-351 also a bulk writer or, before BTD-133, an interval above 100. Entries counted in
+`own_entries` are no gap.
+
+Remaining limits, for someone who can write the database file (the pins of the next section find the
+first three):
+
+- A log rewritten from the first key announcement with a new key verifies. The new key can hand over to
+  the genuine one by a rotation, then the program goes on signing that log. `--audit-key` with the id
+  of the genuine first key finds it.
+- Cutting off the newest entries including their checkpoints verifies, unless that removes a key
+  announcement and leaves its row in `audit_keys`, and the program signs on from there.
+  `--audit-min-checkpoint` with the hash of a later checkpoint finds it.
+- Deleting the whole log, or its checkpoints together with the `audit_keys` rows, verifies when the
+  rest is at most interval + 1 entries long (by the unsigned setting, so up to 101); a revocation
+  baseline at its start does not count.
+- Entries after the last checkpoint have the hash chain only. Whoever replaces them, or deletes the
+  newest checkpoint, and leaves at most interval + 1 unsigned entries gets them signed again. The
+  interval is the one the last checkpoint signed; a raised setting is signed by the next checkpoint and
+  counts from then on, at most 1000. This holds for each checkpoint: whoever can write the file again
+  and again gets such a part signed each time.
+- An adopted log is only as trustworthy as the check before `--audit-adopt`.
 
 ## Trust anchor (BTD-101)
 
@@ -221,32 +307,35 @@ The checks above use only what is in the database. Two options pin values from o
 from an earlier `--audit-verify` report or export:
 
 ```
-xca --no-gui --database pki.xdb --audit-verify --audit-key 3f2a… --audit-min-checkpoint 1204
+xca --no-gui --database pki.xdb --audit-verify --audit-key 3f2a… --audit-min-checkpoint 1204:9c41…
 ```
 
 | Option | Check | `reason` on failure |
 |---|---|---|
 | `--audit-key <key-id-list>` | the first entry of `audit_keys` is one of the comma separated ids; every later key must lead from it by rotation, so a rotation does not need a new pin | `untrusted_key` |
-| `--audit-min-checkpoint <seq>` | `last_checkpoint_seq` is at least `<seq>` | `checkpoint_truncated` |
+| `--audit-min-checkpoint <seq>:<hash>` (BTD-351) | the entry `<seq>` is a valid checkpoint with this `hash`: `last_checkpoint_seq` and `last_checkpoint_hash` of the earlier report | `checkpoint_truncated` if `last_checkpoint_seq` is below `<seq>`, else `checkpoint_replaced` |
+| `--audit-min-checkpoint <seq>` | `last_checkpoint_seq` is at least `<seq>`; the weaker pin, reported as `pin_warning` `checkpoint_number_only` | `checkpoint_truncated` |
 
 A chain or checkpoint error is reported first; the pin check only sets `reason` when the log is
 otherwise intact. The report always carries `pinned_keys` (empty without `--audit-key`) and
-`pinned_min_checkpoint` (null without `--audit-min-checkpoint`), so a stored report shows which
-anchor it was checked against. A rewritten log (new first key) and a log cut off with its newest
-checkpoints both fail with a pin. Keep the pins outside the database host, e.g. with the
-exports.
+`pinned_min_checkpoint` and `pinned_checkpoint_hash` (null without `--audit-min-checkpoint` or its
+hash), so a stored report shows which anchor it was checked against. A rewritten log (new first key)
+fails with the key pinned. A log that was cut off, or replaced by an older copy of the database,
+fails with the number pinned only until it has grown past that number again, since the program goes
+on signing it with the same key; with the hash pinned it always fails. Keep the pins outside the
+database host, e.g. with the exports.
 
 ## The check in the GUI (BTD-103)
 
 **Extra > Verify audit log** (`act_extra_verifyAudit`) runs the same `AuditLog::verify()` as
-`--audit-verify` and shows its report: result, entries, first entry not anchored, reason,
-valid checkpoints with the last one, unanchored entries, audit keys, adopted entries, unaudited
-revocations and the revocation state mismatches. The fields "Pinned audit key ids" and
-"Minimum checkpoint" are the trust anchor of `--audit-key` and `--audit-min-checkpoint`;
-**Verify** runs the check again with them. When the log has no audit key yet and verify reports
-`checkpoint_missing`, **Adopt unanchored entries** does what `--audit-adopt` does, after a
-question that names the number of entries (id `audit.adopt`); the announcement records them as
-`adopted_entries`. The dialog is not modal and needs an open database.
+`--audit-verify` and shows its report: result, entries, first entry not anchored, reason, valid
+checkpoints with the last one and its hash, entries not signed in time (`checkpoint_gaps`),
+unanchored entries, audit keys, adopted entries, unaudited revocations and the revocation state
+mismatches. The fields "Pinned audit key ids" and "Minimum checkpoint" are the trust anchor of
+`--audit-key` and `--audit-min-checkpoint`; **Verify** runs the check again with them, and "Pinned
+checkpoint" says whether only the number was pinned. When verify reports `checkpoint_missing`,
+**Adopt unanchored entries** does what `--audit-adopt` does, after a question that names the number
+of entries (id `audit.adopt`). The dialog is not modal and needs an open database.
 
 ## Checking an export with the OpenSSL CLI
 

@@ -683,6 +683,8 @@ void test_service_crl_issuer::bulkAuditEntries()
 		v = AuditLog::verify();
 	}
 	QVERIFY2(v.ok(), CCHAR(v.reason));
+	/* what the signing process wrote itself is no gap (BTD-351) */
+	QVERIFY(v.gaps.isEmpty());
 	QCOMPARE(AuditLog::lastParams(AuditLog::actionRevoke)
 			.value("restored_from").toString(), QString("sibling"));
 	if (before != 2)
@@ -706,7 +708,7 @@ void test_service_crl_issuer::failureLeavesNothing()
 		list << r;
 	}
 	/* the batch of audit entries, past the checkpoint interval */
-	sql("CREATE TRIGGER fail_mid BEFORE INSERT ON audit_log "
+	sql("CREATE TEMP TRIGGER fail_mid BEFORE INSERT ON audit_log "
 		"WHEN NEW.params LIKE '%047E%' "
 		"BEGIN SELECT RAISE(ABORT, 'mid'); END", {});
 	bool failed = false;
