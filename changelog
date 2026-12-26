@@ -1,6 +1,52 @@
 bxc-main (bxc-pki fork, unreleased)
 -----------------------------------
 
+ * BTD-349 (xca#230): security: a database dump always encrypts private
+   keys, asks for the database password and writes audit entries, and
+   the clipboard format "PEM + PKCS#8" encrypts the private key with
+   the database password. A session no longer stores keys under a
+   password that another program has changed
+   (database_password_changed). A damaged private key in the database
+   no longer crashes the program (private_key_unreadable), and a wrong
+   own password of a key in the format of XCA 1.x is refused at once.
+   RSA-3072 public keys are read correctly from SSH2 files: check keys
+   of this kind that were imported before. An Ed25519 SSH2 public key
+   of a wrong length is refused with an error.
+ * BTD-348 (xca#229): passwords are UTF-8 from every source; characters
+   outside Latin-1 are no longer replaced by "?". Databases, keys and
+   files with the old form still open; change the database password to
+   end it.
+ * BTD-351 (xca#228): security: values of unauthenticated clients in the
+   audit log are bounded, a checkpoint can be pinned with its hash
+   (--audit-min-checkpoint <seq>:<hash>), an entry the database does
+   not keep fails the operation (audit_entry_not_stored), and a long
+   unsigned stretch is signed only with --audit-adopt.
+ * BTD-347 (xca#227): security: name policies compare one normal form of
+   a name for deny and allow rules, and names without one are refused.
+   Policy documents that do not fit the schema are refused when they
+   are stored, assigned and used.
+ * BTD-163 (xca#212): xca-server gets an optional health listener (plain
+   HTTP on loopback) with GET /health and GET /ready for container
+   probes, and GET /v1/metrics for ca_admin and auditor in the
+   Prometheus format: counters of the audit log per action, channel and
+   result, the remaining lifetime of CA certificates and certificates
+   (per CA above metrics.certificates_max), the time to the nextUpdate
+   of the client CRLs, request latency and queue length. The member
+   metrics of xca-server.json is required. A second server on a port in
+   use no longer starts.
+ * BTD-156 (xca#211): xca-server answers the read resources: lists of
+   keys, requests, certificates and CRLs with keyset paging (limit,
+   after, next), single objects, profiles, policies, the certificate
+   index, the PKCS#11 slots (none yet), GET /v1/audit/verify (the report
+   of --audit-verify) and GET /v1/audit (the JSON Lines of
+   --audit-export, unsigned, in parts of 1000 entries or limit;
+   X-Next-After names the next part; audited as audit.export; HEAD is
+   refused). A role limited to some CAs sees only their objects, those
+   of a renewed CA included; anything else is not found. A revocation
+   with a damaged date still counts and stays in the CRL, and dates
+   that cannot be read are null in the JSON output. A refused TLS
+   handshake no longer waits for the database, and a client that only
+   closes its connection is no auth.denied.
  * BTD-370 (xca#224): security: a PKCS#11 library that a database names
    is loaded only after the user accepted it once on this computer,
    when XCA asks, in its options or with the new command bxc-pki
