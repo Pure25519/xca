@@ -1,6 +1,142 @@
 bxc-main (bxc-pki fork, unreleased)
 -----------------------------------
 
+ * BTD-370 (xca#224): security: a PKCS#11 library that a database names
+   is loaded only after the user accepted it once on this computer,
+   when XCA asks, in its options or with the new command bxc-pki
+   token-library-accept. Before, opening a foreign database loaded and
+   ran any library it named. xca-server never loads one.
+ * BTD-344 (xca#223): the renewal of a certificate requires a signature
+   that verifies (signature_not_verified), keeps the profiles and
+   policies of a CA across its generations, rewrites an authority key
+   identifier with issuer and serial, and never takes SHA-1 over from
+   the old certificate. Where certificates of one CA (same name and
+   key) had different profiles assigned, each of them now allows all of
+   those profiles.
+ * BTD-345 (xca#222): a certificate, request or CRL with damaged
+   extensions no longer ends bxc-pki, the GUI or the server; it is
+   shown with the raw value or refused with an error. A CA certificate
+   with an extension that cannot be read signs no certificate and no
+   CRL (issuer_damaged); its revocations and policies still count for
+   its issuer. A new certificate with an unreadable extension is
+   refused. Reports show long OIDs completely and no longer contain
+   process memory.
+ * BTD-350 (xca#222): a write that fails for the last bookkeeping step
+   of a transaction, or for a mechanism of a token key, is reported and
+   rolled back instead of being ignored.
+ * BTD-346 (xca#221): several processes that open a database with an
+   older schema at the same time no longer damage it or lose changes,
+   and a second init with another password on the same new database
+   fails. The lock file <database>.lock is never opened through a link.
+   A new one can only be held by users who may write the database,
+   unless the database has an ACL or its owner and group cannot be set,
+   then it is readable for all; an existing one is not changed, and
+   xca-server and the command line warn with the command that repairs
+   it, to be run once after the upgrade. Whoever may read the database
+   can still block writes to it. bxc-pki init works again on an empty
+   PostgreSQL or MariaDB database, and no other command than init and
+   bootstrap creates tables there.
+ * BTD-313 (xca#203): xca-server checks client certificates and their
+   CAs against the CRLs of the client CAs (required tls.client_crl, one
+   CRL per CA, read again with POST /v1/reload or SIGHUP). A revoked
+   certificate, an expired CRL or a CA without a CRL is refused, also
+   on open connections; auth.denied names the reason. Two client CAs
+   with one name need the authority key identifier in their CRLs, and
+   none of these may have a distribution point; other CRL shapes that
+   cannot be checked are refused at the start.
+ * BTD-318 (xca#210): xca-server answers a method of the IANA HTTP
+   method registry that a path does not declare (e.g. QUERY, PROPFIND)
+   with 405 and the Allow header instead of 400.
+ * BTD-319 (xca#210): xca-server answers a single header line over
+   limits.header_max_bytes, up to 16384 bytes, with 431 instead of 400;
+   limits.header_max_bytes is at most 16384 (a configuration with a
+   higher value is refused). The library's own answers 415, 416 and 501
+   carry the codes unsupported_media_type, range_not_satisfiable and
+   not_implemented.
+ * BTD-162 (xca#220): fix of issuing: a character outside the Unicode
+   BMP (for example U+20BB7) in a subject given as text was left out of
+   the issued certificate or written as "??", without an error; it is
+   kept now, and invalid Unicode is refused. bxc-pki list filters by
+   expiry, issuing CA, profile, status, key type and size, subject and
+   SAN; filters can be saved and run by name. --ca covers every
+   certificate of a renewed CA (same subject name and key). The
+   database gets bxc_schema 6.
+ * BTD-337 (xca#219): MTC (experimental, draft-09): mtc-verify --ca
+   <file> <certificate>... verifies Merkle Tree Certificates offline
+   against one CA certificate, without a database. Only the CA
+   cosignature is required, so the result gives no transparency.
+ * BTD-304 (xca#208): xca-server: the configuration needs
+   limits.worker_threads (1 to 64) and limits.accept_queue_max (1 to
+   1024); the new optional limits.connections_per_peer_max (default 32)
+   limits the open connections of one IPv4 address or IPv6 /64, and the
+   process needs a file descriptor for every open connection (the soft
+   limit is raised; a too low hard limit refuses the configuration).
+   Handshake, request and response have total deadlines, and
+   limits.read_timeout_s and limits.write_timeout_s are at most 300
+   seconds. Silent or slow peers without credentials no longer hold a
+   worker, and a full server drops the oldest unproven connection for a
+   new one.
+ * BTD-305 (xca#208): new CMake option XCA_BUILD_SERVER, ON by default
+   on Linux and macOS, OFF on Windows.
+ * BTD-369 (xca#218): advanced extensions no longer expand variables,
+   including your own $name: write the value out, or \$ for a literal
+   dollar sign. CA:TRUE set only in the advanced text is refused:
+   choose "Certificate Authority" under basic constraints. .include,
+   .pragma, control characters and characters outside Latin-1 (also in
+   comments) are refused. A common name with a comma or control
+   character is refused for DNS:copycn.
+ * BTD-342 (xca#217): revocations and the CRL number belong to the
+   issuer (subject name and key): every certificate of a renewed CA
+   signs the complete list with a rising number; damaged databases are
+   completed on opening. Published CRLs of renewed CAs have to be
+   issued again.
+ * BTD-331 (xca#216): release builds use OpenSSL 4.1.1 (security fixes,
+   among them CVE-2026-123780).
+ * BTD-341 (xca#214): security: the clipboard format stored by the GUI
+   no longer changes the content of file exports; the trust list and
+   the OpenVPN export could contain unencrypted private keys, including
+   the CA key. Check exported files for "PRIVATE KEY-----".
+ * BTD-336 (xca#213): experimental: library for Merkle Tree
+   Certificates (draft-ietf-plants-merkle-tree-certs-09) with subtree
+   proofs and encodings.
+ * BTD-334 (xca#215): security: moving a private key to a PKCS#11 token
+   no longer destroys it. XCA replaces the software key only after the
+   key on the token has signed for it, does not write over a key slot
+   in use, and deletes or renames on a token only the objects of the
+   key in question.
+ * BTD-315 (xca#206): an existing <database>.lock of another user is
+   used read-only instead of refusing the open, so the server, the GUI
+   and the command line can share a database across user ids. A
+   database that this user may write, in a directory that does not
+   allow creating the lock file, is refused with
+   database_lock_unavailable; before, such an open went on without any
+   lock. A database opened through a symlink uses the lock of its real
+   path. Deleting the lock file of a running holder is unsupported.
+ * BTD-311, BTD-312, BTD-314 (xca#202): xca-server roles name their CAs
+   ("cas" is required, ["*"] for every CA); a role limited to some CAs
+   reads only what is filtered to them (GET /v1/status counts their
+   objects, other reads are refused until they filter); the auth.denied
+   rate limit keeps at most auth.denied_peers_max peer windows and at
+   most auth.denied_total_per_minute single entries per minute.
+ * BTD-316 (xca#204): the error token_error for unreadable curve
+   parameters of an EC key on a token names its cause (PKCS#11 function
+   and return value) in the member cause.
+ * BTD-302, BTD-303 (xca#198): xca-server, the GUI and the command line
+   share a kernel lock on <database>.lock: a server killed with
+   SIGKILL, also in a container that is recreated, no longer keeps the
+   database locked, and the server does not start while the GUI or the
+   command line has the database open.
+ * BTD-309 (xca#201): an EC key on a token with missing or broken curve
+   parameters (CKA_EC_PARAMS) gives the error token_error instead of a
+   crash.
+ * BTD-155 (xca#197): xca-server checks who calls what. Clients
+   authenticate by mTLS (subject and issuer DN, optional sha256 pin)
+   or, when auth.api_keys is on, by an X-API-Key header (at least 32
+   bytes, kept only as HMAC). Roles in xca-server.json allow operations
+   per CA, default deny; every operation of the REST API answers 403 or
+   501 until it is implemented. auth.login, a rate-limited auth.denied
+   and config.reload are audited; POST /v1/reload reads the roles
+   again.
  * BTD-298 (xca#196): the EC public key of a token that returns its point
    without the DER wrapper is read correctly also when the point happens
    to look like DER (about one P-256 key in 256).
