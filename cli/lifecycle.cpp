@@ -1,7 +1,7 @@
 /* vi: set sw=4 ts=4:
  *
- * The CRL lifecycle of bxc-pki part 2 (BTD-42): the commands revoke and
- * crl, and the CRL helpers that init, sign and export share (rule 7 and 8
+ * The CRL lifecycle of bxc-pki part 2 (BTD-42): the commands revoke,
+ * crl and ca-urls (BTD-354), and the CRL helpers that init, sign and export share (rule 7 and 8
  * of bxc-pki PLAN.md 8.4, PLAN.md 14.6). The handlers work on the service
  * layer only and run inside the runner's transaction (cli.h).
  */
@@ -85,6 +85,156 @@ CrlPolicy crlPolicy(const Options &o, const pki_x509 *ca)
 		p.sizeBudget = b;
 	}
 	return p;
+}
+
+/* --- URLs of a CA (BTD-354) ---------------------------------------------- */
+
+static const QList<QPair<enum CaUrls::kind, QString> > urlOptionNames {
+	{ CaUrls::crl, "crl-url" }, { CaUrls::caIssuers, "ca-issuers-url" },
+	{ CaUrls::ocsp, "ocsp-url" } };
+
+QList<OptionSpec> caUrlOptions(const QString &scope)
+{
+	return QList<OptionSpec> {
+		opt("crl-url", OptionSpec::string, "<url>", QObject::tr(
+			"where the CRL of the CA is published, "
+			"http://host/path/name.crl: the CRL distribution point "
+			"of the certificates the CA issues%1").arg(scope), true),
+		opt("ca-issuers-url", OptionSpec::string, "<url>", QObject::tr(
+			"where the certificate of the CA is published, "
+			"http://host/path/name.cer or .crt: caIssuers of their "
+			"authorityInfoAccess%1").arg(scope), true),
+		opt("ocsp-url", OptionSpec::string, "<url>", QObject::tr(
+			"the OCSP responder of the CA, http://host[/path]: OCSP "
+			"of their authorityInfoAccess%1").arg(scope), true),
+	};
+}
+
+bool hasCaUrlOptions(const Options &o)
+{
+	for (const auto &n : urlOptionNames)
+		if (o.has(n.second))
+			return true;
+	return false;
+}
+
+CaUrls caUrls(const Options &o, CaUrls urls)
+{
+	for (const auto &n : urlOptionNames) {
+		if (!o.has(n.second))
+			continue;
+		QStringList l = o.all(n.second);
+		QString field = "--" + n.second;
+		if (l == QStringList { QString() })
+			l.clear();
+		else if (l.contains(QString()))
+			throw usageError("invalid_value", QObject::tr(
+				"%1 \"\" removes the URLs and cannot stand "
+				"beside another %1").arg(field))
+				.with("field", field);
+		try {
+			urls.set(n.first, l);
+		} catch (serviceError &err) {
+			throw usageError(err.code, QString("%1: %2").arg(field,
+				err.getString())).with("field", field);
+		}
+	}
+	return urls;
+}
+
+void warnCaUrls(CommandContext &ctx, const CaUrlNotes &notes,
+		const QString &name)
+{
+	if (notes.noCdp)
+		ctx.result->warning("no_cdp", QObject::tr(
+			"The certificate '%1' names no CRL distribution point, "
+			"so nobody finds the CRL by it; 'bxc-pki ca-urls --ca "
+			"<ca> --crl-url <url>' sets one for the CA").arg(name));
+	for (const CaUrlNotes::Replaced &r : notes.replaced)
+		ctx.result->warning("ca_url_replaced", QObject::tr(
+			"%1 of '%2' has the URLs of the CA now: %3 (before: %4)")
+			.arg(r.extension, name, r.now, r.before));
+	for (const CaUrlNotes::Replaced &k : notes.kept)
+		ctx.result->warning("ca_url_kept", QObject::tr(
+			"%1 of '%2' was kept from the previous certificate, the "
+			"CA has no value for this one: %3").arg(k.extension, name, k.before));
+	if (!notes.dropped.isEmpty())
+		ctx.result->warning("csr_extensions_ignored", QObject::tr(
+			"The request of '%1' asks for %2; not taken, the CA "
+			"decides them").arg(name, notes.dropped.join(", ")));
+	if (notes.notInherited)
+		ctx.result->warning("ca_urls_not_inherited", QObject::tr(
+			"'%1' has a new key and no URLs: those of its "
+			"predecessor serve what the old key signed. Set new ones "
+			"with 'bxc-pki ca-urls'").arg(name));
+}
+
+static QJsonObject caUrlsReport(const pki_x509 *ca, const CaUrls &urls)
+{
+	QJsonObject o;
+	o["ca_id"] = ca->getSqlItemId().toLongLong();
+	o["ca_name"] = ca->getIntName();
+	o["issuer_id"] = IssuerState::issuerId(ca);
+	for (enum CaUrls::kind k : CaUrls::kinds)
+		o[CaUrls::kindName(k)] = QJsonArray::fromStringList(
+							urls.urls(k));
+	return o;
+}
+
+static pki_x509 *urlCa(const Options &o)
+{
+	pki_x509 *ca = resolveAs<pki_x509>(o.value("ca"), "certificate",
+					"--ca");
+	if (!ca->isCA())
+		throw serviceError("issuer_not_ca", QObject::tr(
+			"'%1' is no CA certificate").arg(ca->getIntName()))
+			.with("field", "--ca");
+	return ca;
+}
+
+static void setCaUrls(CommandContext &ctx)
+{
+	const Options &o = ctx.opts;
+	pki_x509 *ca = urlCa(o);
+	CaUrls urls, old;
+	bool damaged = false;
+	try {
+		old = CaUrls::of(ca);
+	} catch (serviceError &err) {
+		if (err.code != "ca_urls_invalid")
+			throw;
+		/* the way out of a damaged row: the new values replace it */
+		damaged = true;
+		ctx.result->warning(err.code, err.getString());
+	}
+	if (!o.has("clear"))
+		urls = caUrls(o, old);
+	ctx.step = QObject::tr("URLs of '%1'").arg(ca->getIntName());
+	bool changed = damaged || urls != old;
+	if (!ctx.plan)
+		urls.store(ctx.svc, ca);
+	else if (changed)
+		urls.checkNames(ca);
+	QJsonObject r = caUrlsReport(ca, urls);
+	r["changed"] = changed;
+	ctx.result->set("ca_urls", r);
+}
+
+static void cmdCaUrls(CommandContext &ctx)
+{
+	if (ctx.opts.has("clear") || hasCaUrlOptions(ctx.opts)) {
+		runInTransaction(ctx, { setCaUrls });
+		return;
+	}
+	if (ctx.plan)
+		throw usageError("conflicting_options", QObject::tr(
+			"--plan needs --crl-url, --ca-issuers-url, --ocsp-url "
+			"or --clear")).with("field", "--plan");
+	/* only shows: no transaction, no write lock */
+	pki_x509 *ca = urlCa(ctx.opts);
+	QJsonObject r = caUrlsReport(ca, CaUrls::of(ca));
+	r["changed"] = false;
+	ctx.result->set("ca_urls", r);
 }
 
 /* --- CRL issue and report ------------------------------------------------ */
@@ -560,6 +710,40 @@ void registerLifecycleCommands(Registry &r)
 	c.auditAction = "crl.generate";
 	c.auditObject = "crl";
 	c.handler = cmdCrl;
+	r.add(c);
+
+	c = Command();
+	c.name = "ca-urls";
+	c.summary = QObject::tr("show or set the CRL, caIssuers and OCSP URLs "
+				"of a CA");
+	c.description = QObject::tr(
+		"  The URLs a CA puts into every certificate it issues from now "
+		"on; issued\n  certificates keep theirs until they are renewed. "
+		"They belong to name and key of\n  the CA: a renewed CA "
+		"certificate keeps them, one with a new key has none. An\n  "
+		"extension of the template wins over them.\n  Without an option "
+		"the URLs are shown. Each option replaces the URLs of its\n  "
+		"kind and leaves the others alone; an empty value (--ocsp-url "
+		"\"\") removes that\n  kind, --clear removes all. Several URLs "
+		"of one kind: repeat the option (at\n  most %1). Only http. The "
+		"last part of a URL is the name of the published file:\n  no "
+		"other CA of the database may have the same.")
+		.arg(CaUrls::maxCount);
+	c.options = QList<OptionSpec> {
+		opt("ca", OptionSpec::reference, "<ca>",
+			QObject::tr("the CA certificate"), false, true),
+	} + caUrlOptions(QString());
+	for (OptionSpec &s : c.options)
+		s.emptyAllowed = s.name.endsWith("-url");
+	c.options << opt("clear", OptionSpec::flag, QString(),
+			QObject::tr("remove all URLs of the CA"));
+	for (const auto &n : urlOptionNames)
+		c.conflicts << qMakePair(QString("clear"), n.second);
+	c.writes = true;
+	c.ownTransaction = true;
+	c.auditAction = CaUrls::actionUrls;
+	c.auditObject = "certificate";
+	c.handler = cmdCaUrls;
 	r.add(c);
 }
 

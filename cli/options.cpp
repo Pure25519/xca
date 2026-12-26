@@ -118,7 +118,7 @@ static void checkValue(const OptionSpec &o, const QString &v)
 		break;
 	case OptionSpec::string:
 	case OptionSpec::reference:
-		if (v.isEmpty())
+		if (v.isEmpty() && !o.emptyAllowed)
 			throw usageError("invalid_value",
 				QObject::tr("--%1 needs a non-empty value")
 					.arg(o.name)).with("field", "--" + o.name);

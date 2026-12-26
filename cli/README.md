@@ -83,8 +83,9 @@ Members of part 2 (BTD-42), present only when a command sets them:
 | `crls` | init, revoke, crl, sign (re-issue), export trustlist | one entry per CRL: `ca_id`, `ca_name`, `crl_id`, `crl_name`, `crl_number`, `revoked_count`, `this_update`, `next_update`, `reissue_fraction`, `reissue_at`, `remaining_seconds`, `remaining_validity` (ISO 8601), `reissue_due`, `expired`, `der_size`, `size_budget`, `within_budget`, `trigger` (init, revoke, command, reissue_due, incomplete, missing); trustlist also `role` (trusted, issuer) and `reissued`. With `--plan` a CRL to be issued has `crl_id` null and only the times and settings |
 | `revocation` | revoke | `certificate_id`, `certificate_name`, `serial`, `reason` (RFC 5280 name), `ca_id`, `ca_name`, `revocation_date` (not with `--plan`) |
 | `renewal` | renew (BTD-56) | `predecessor` and `successor` (each `id`, `name`, `serial`; `successor` null with `--plan`), `rekey` |
+| `ca_urls` | ca-urls (BTD-354) | `ca_id`, `ca_name`, `issuer_id`, the lists `crl_distribution_points`, `ca_issuers` and `ocsp` after the command (with `--plan`: as they would be), `changed` |
 | `trust_list` | export trustlist | `target_format`, `size` (DER bytes of the CA certificates, CRLs and leaves), `budget`, `within_budget`, `on_budget_exceeded`, `ca_count`, `leaf_count` |
-| `warnings` | any | `code` and `detail` of what was accepted but must be seen: `budget_exceeded`, `crl_expired`, `crl_reissue_due`, `crl_missing` (trustlist with `--allow-stale-crl`), `cleanup_incomplete` (trustlist), `crl_not_issued` (init of a CA not valid now), `predecessor_key_compromised` (renew --rekey of a certificate revoked for keyCompromise), `revocations_restored` and `revocations_incomplete` (see Revocations of an issuer); also printed on stderr |
+| `warnings` | any | `code` and `detail` of what was accepted but must be seen: `budget_exceeded`, `crl_expired`, `crl_reissue_due`, `crl_missing` (trustlist with `--allow-stale-crl`), `cleanup_incomplete` (trustlist), `crl_not_issued` (init of a CA not valid now), `predecessor_key_compromised` (renew --rekey of a certificate revoked for keyCompromise), `no_cdp`, `ca_url_replaced`, `ca_url_kept`, `csr_extensions_ignored`, `ca_urls_not_inherited`, `ca_urls_invalid` (see URLs of a CA), `revocations_restored` and `revocations_incomplete` (see Revocations of an issuer); also printed on stderr |
 
 `--plan` (writing commands): nothing is generated, signed or stored. The handlers run the checks
 that need no signature — key type, inputs, `IssuanceChecks::preflight()` (spec, issuer chain,
@@ -136,7 +137,7 @@ xca-server loads no library that its database names, accepted or not.
 | `runInTransaction()` | `framework.cpp` | runs a list of handlers in ONE transaction it owns and commits. On failure everything is rolled back and the failure audit entries of the service calls are written again after the rollback (`AuditFailureCapture`, `lib/audit.h`). With `--plan` the handlers write and sign nothing (see below) |
 | references | `framework.cpp` | `--ca`, `--parent`, `--use-key`, `--template` and `show` take a database id or a unique name; an ambiguous name is `ambiguous_reference` with the candidates |
 | input checks | `input.cpp` | RFC 4514 subjects (order kept, multi-valued RDNs, DC, UTF8String), strict IP/URI/DNS/e-mail SANs, RFC 3339, ISO 8601 durations (`IsoDuration`, `lib/issuance.h`), key types |
-| CRL lifecycle | `lifecycle.cpp` | `revoke`, `crl`; `issueCrl()`, `reissueIfDue()`, `crlReport()` shared by init, sign and export; CRL settings per CA (`lib/crl_policy.h`) |
+| CRL lifecycle | `lifecycle.cpp` | `revoke`, `crl`, `ca-urls`; `issueCrl()`, `reissueIfDue()`, `crlReport()` shared by init, sign and export; CRL settings per CA (`lib/crl_policy.h`) |
 | export | `export.cpp` | single objects through `db_base::exportItems()` (BTD-34), the trust list and its format registry |
 | files | `output.cpp` | `OutputFiles`: staged before the commit, published by the runner after it (`lib/staged_file.h`); `--out`, `--layout`, the certstrap file names |
 
@@ -203,6 +204,8 @@ Design ideas (job validation, staged atomic output with owner-only key files, na
   a CRL whose nextUpdate is already past is `invalid_this_update` (exit code 2, also with
   `--plan`; BTD-211). `--allow-stale-crl` (only with `--this-update`) issues the last two
   anyway, for lab and test CRLs; a thisUpdate in the future is never accepted.
+- `ca-urls --ca <ca> [--crl-url ..] [--ca-issuers-url ..] [--ocsp-url ..] [--clear]`: see URLs of
+  a CA.
 - `export <object>... --format pem|der|pkcs8|p12|chain|trustlist --out <dir>`: see Export.
 - `--out <dir>` on init, request-cert, sign, crl and revoke: see Files.
 
@@ -295,6 +298,45 @@ released certificateHold may come back. Commands that only read write nothing an
   the row has the defaults with its `crlDays`. Per export target the same
   options plus `--trust-list-budget` and `--on-budget-exceeded` override them for one export
   and are not stored.
+
+### URLs of a CA (BTD-354)
+
+The CRL distribution point, the caIssuers and the OCSP URL that a CA puts into every certificate
+it issues (`lib/ca_urls.h`; `db_x509::issue()` does it, so it holds for every channel).
+
+- `ca-urls --ca <ca>` shows them, without a transaction. `--crl-url`, `--ca-issuers-url` and
+  `--ocsp-url` (repeatable, at most 4 of a kind) replace the URLs of their kind and leave the
+  others alone; an empty value (`--ocsp-url=`) removes that kind, `--clear` all. `init` takes the same three
+  options; for another certificate of an existing CA (`--use-key`, same name) a kind not given stays.
+  A change is one audit entry `ca.urls` with the old and the new values; the same values
+  again write nothing. Issued certificates keep theirs until they are renewed.
+- Only `http://`: `http://host[:port]/path/<name>.crl` for a CRL, `.cer` or `.crt` for the
+  certificate of the CA, `http://host[:port][/path]` for OCSP; no user, password, query, fragment
+  or `..`, at most 512 characters, else `invalid_ca_url`. The last part of the URL is the name of
+  the published file: at most 100 letters, digits, `.`, `_`, `-`, no device name of Windows.
+  Two CAs with the same file name (case ignored) are refused (`ca_url_in_use`): one file would
+  overwrite the other. Two hosts of one CA may serve the same name.
+- They belong to the issuer, i.e. name and key: every renewed or imported generation has them, and
+  they go with the last one (`object.delete` names them). A new key is a new issuer: it has none
+  (warning `ca_urls_not_inherited`), because the old URL serves the CRL of the old key.
+- Who wins: an extension of the template or the dialog, for that extension. A renewal takes the
+  CA's in place of the predecessor's, also where that one came from a template (warning
+  `ca_url_replaced` with the old and the new value); an extension the CA has no URL
+  for stays as the predecessor has it, also after the URL was removed from the CA (warning
+  `ca_url_kept` with the URL, and `kept_urls` of the audit entry); the AIA is one
+  extension and replaced as a whole. A request never: as soon as the CA has any URL,
+  CDP, authorityInfoAccess, noRevAvail, freshestCRL and the Netscape URLs of the CSR are not taken (warning
+  `csr_extensions_ignored`; `merge` of the audit entry). Without URLs everything is as before.
+- A certificate with noRevAvail gets neither CDP nor OCSP (RFC 9608), a self-signed one nothing.
+  `sign`, `renew` and `init --parent` warn with `no_cdp` when the certificate has no CDP.
+- Storage: one row of `settings`, key `caurl_` and the first 14 hex digits of the issuer id, value
+  `{"issuer_id", "crl", "ca_issuers", "ocsp"}`, read from the database for every certificate. A
+  damaged row is `ca_urls_invalid`, never "no URLs", and stops the issuance; `ca-urls` with new
+  values or `--clear` replaces it. As long as it is there, no other CA gets new file names (the
+  name check cannot read it); with several damaged rows clear them first, or run `bootstrap` with
+  a file that has the URLs of all of them. A build before BTD-354 that deletes a CA leaves the row; it
+  is ignored until the CA is imported again. Like the other settings the row is not signed: who can write
+  the database file can change it.
 
 ### Files (rules 7, 10, 11)
 
@@ -588,8 +630,11 @@ transaction (all or nothing) and is idempotent (bxc-pki PLAN.md 8.2).
   `dn` (RFC 4514 string or RDN list, order and multi-valued RDNs kept), `parent`, `hash`,
   `validity`/`not_before`/`not_after`, `path_len` (only when given, rule 1), `name_constraints`
   (critical by default; CIDR becomes address/mask), `key_usage` (`contentCommitment` is
-  `nonRepudiation`; default keyCertSign and cRLSign), and as CDP of an intermediate CA the
-  `crl.distribution_points` of its parent. The CRL settings (`crl`, with the defaults of
+  `nonRepudiation`; default keyCertSign and cRLSign). `crl.distribution_points`, `aia.ca_issuers`
+  and `aia.ocsp` are stored as the URLs of the CA (URLs of a CA above, the same rules; BTD-354; the names are checked for the state after the run, so
+  a file name can move from one CA of the file to another), so
+  its sub CAs and every later certificate have them; a kind the file does not name stays as it
+  is, `[]` removes it. The CRL settings (`crl`, with the defaults of
   `CrlPolicy` for missing values) are always stored through `CrlPolicy::store()` (settings
   row, crlDays, `ca.crl_settings`), and every CA issues its empty CRL (rule 7). `key_password`
   gives the CA key a password of its own (XCA "own password"); it also unlocks the key when the
@@ -603,10 +648,13 @@ transaction (all or nothing) and is idempotent (bxc-pki PLAN.md 8.2).
   of that definition; the row of a profile or policy its name and version. A second run keeps
   every object and writes only `bootstrap.apply`. A CA whose definition differs in `key`, `cn`,
   `subject`, `dn`, `parent`, `path_len`, `name_constraints`, `key_usage`, `hash`, `rsa_padding`,
-  `validity`, `not_before`, `not_after`, its parent's distribution points, `key_password` or
+  `validity`, `not_before`, `not_after`, `key_password` or
   `issued_with` is `bootstrap_conflict` naming the pointer, the bootstrap id and the member, and
-  nothing of the run is written; changed CRL settings (`CrlPolicy::store`) and changed
-  `profiles` or `policies` are updates. The row of a CA also lists the profiles and policies
+  nothing of the run is written; changed CRL settings (`CrlPolicy::store`), changed URLs and
+  changed `profiles` or `policies` are updates. A sub CA whose newest certificate has other URLs
+  than its parent gives now is kept and named by the warning `ca_url_outdated`, on every run until
+  it is renewed; one with a URL its parent has no value for by `ca_url_kept`, on every run, because a
+  renewal keeps it. The row of a CA also lists the profiles and policies
   the file assigns: an update assigns the ids the CA lacks and takes back (`unassign`) the ids
   an earlier run assigned and the file no longer lists; an assignment made outside bootstrap
   stays. A row whose CA is gone is `bootstrap_conflict` too.
@@ -663,7 +711,7 @@ transaction (all or nothing) and is idempotent (bxc-pki PLAN.md 8.2).
  "unchecked": [{"object": "ca:ot-rsa-root", "check": "..."}]}
 ```
 
-  `action` is create, keep, update (with `changed`: `crl`, `profiles`, `policies`, `document`,
+  `action` is create, keep, update (with `changed`: `crl`, `distribution_points`, `aia`, `profiles`, `policies`, `document`,
   `retired`),
   skip (with `reason`) or, with `--plan`, error (with `error`: `code`, `detail`; also entries of
   kind `secret` for an `op://` reference). With `--plan` a new CA has `id`, `serial`,
@@ -681,10 +729,12 @@ ca ot-p256-issuing: update, id 9 (changed: profiles, policies)
 skipped /server: the server TLS of xca-server comes in Phase 3 (BTD-160)
 unchecked database: '/data/lab.xdb' does not exist: every object would be created, ...
 ```
-- **Warning codes**: `issued_with_mismatch` (above), besides the warnings of every command.
+- **Warning codes**: `issued_with_mismatch`, `ca_url_outdated` and `ca_url_kept` (above), `no_cdp` for each CA
+  without `crl.distribution_points`, `ca_urls_invalid` for a damaged row that the values of the
+  file replace, besides the warnings of every command.
 - **Error codes**: `invalid_bootstrap_file`, `bootstrap_conflict`,
   `unresolved_secret_reference`; from the checks above `invalid_validity`, `invalid_value`,
-  `invalid_uri`, `invalid_subject`, `missing_password`, `unknown_reference`,
+  `invalid_subject`, `ca_url_in_use`, `ca_urls_invalid`, `missing_password`, `unknown_reference`,
   `document_retired`, `path_length_exceeded`, `not_supported`, `invalid_profile`, `invalid_policy`, and the codes of
   the services, each with the pointer of the object in front of the detail. A subject that
   `parseDn()` refuses names the pointer of its member (`/cas/2/dn`, `/cas/2/cn`, or
@@ -743,7 +793,7 @@ on is read: its signature, serial number, issuer and unread non-critical extensi
 scripts in `cli/test/` run the binary against fresh databases; each keeps a `transcript.log`
 of every call in its work directory under the build tree. `cli_fixture` is a test helper that
 creates what the command line cannot (templates with a custom EKU, a key with a password of
-its own, many revocations for a large CRL). Part 2: `cli_revoke`, `cli_crl`, `cli_export`, `cli_renew` (BTD-56),
+its own, many revocations for a large CRL). Part 2: `cli_revoke`, `cli_crl`, `cli_ca_urls` (BTD-354), `cli_export`, `cli_renew` (BTD-56),
 `cli_out` (certstrap layout and script), `cli_trustlist`, `cli_files`; the hardening of
 BTD-210: `cli_files_noreplace`, `cli_files_tempfiles`, `cli_files_dirswap`,
 `cli_files_longname`. `cli_files*` run `bxc-pki-faults`, the same command line built with
@@ -769,4 +819,4 @@ literal, unresolvable and `op://` secrets, conflicts, an error in the middle of 
 `issued_with`, `profiles` and `policies` of the wrong type or not unique, unknown ids as
 `unknown_reference`, DN errors with the pointer instead of `--subject`, `--text`),
 own key passwords, skipped offline roots and the link dependencies (`ldd`, no 1Password
-library).
+library); `cli_bootstrap_urls` the URLs of the CAs (BTD-354).

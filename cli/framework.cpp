@@ -204,7 +204,7 @@ QString ResultCollector::text() const
 	/* bootstrap reports its objects in its own member, not in objects:
 	 * the generic line would contradict that list (BTD-235) */
 	if (objects.isEmpty() && extra["files"].toArray().isEmpty() &&
-	    b.isEmpty() && query.isEmpty())
+	    b.isEmpty() && query.isEmpty() && !extra.contains("ca_urls"))
 		s += QObject::tr("nothing written") + "\n";
 	for (const QJsonValue &v : extra["files"].toArray()) {
 		QJsonObject f = v.toObject();
@@ -226,6 +226,23 @@ QString ResultCollector::text() const
 			.arg(c["next_update"].toString())
 			.arg(c["reissue_at"].toString())
 			.arg(c["remaining_validity"].toString());
+	}
+	/* ca-urls (BTD-354) */
+	QJsonObject cu = extra["ca_urls"].toObject();
+	if (!cu.isEmpty()) {
+		s += QObject::tr("URLs of CA %1 '%2'%3").arg(
+			cu["ca_id"].toVariant().toString(),
+			cu["ca_name"].toString(), !cu["changed"].toBool() ?
+			QString() : plan ? QObject::tr(" (would change)") :
+			QObject::tr(" (changed)")) + "\n";
+		for (enum CaUrls::kind k : CaUrls::kinds) {
+			QStringList l;
+			for (const QJsonValue &v :
+					cu[CaUrls::kindName(k)].toArray())
+				l << v.toString();
+			s += QString("  %1: %2\n").arg(CaUrls::kindName(k),
+				l.isEmpty() ? QString("-") : l.join(" "));
+		}
 	}
 	QJsonObject tl = extra["trust_list"].toObject();
 	if (!tl.isEmpty())
