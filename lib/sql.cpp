@@ -68,9 +68,19 @@ static bool beginOutermost(QSqlDatabase &db, bool read, QSqlError *e)
 			*e = db.lastError();
 			return false;
 		}
-		if (read)
-			return true;
 		XSqlQuery q;
+		if (read) {
+			/* PostgreSQL shows each statement the latest commits
+			 * otherwise (READ COMMITTED); it takes the level only
+			 * before the first query of the transaction */
+			if (db.driverName() != "QPSQL" || q.exec("SET TRANSACTION "
+					"ISOLATION LEVEL REPEATABLE READ"))
+				return true;
+			*e = q.lastError();
+			q.finish();
+			db.rollback();
+			return false;
+		}
 		/* not prepared: Qt prepares on the PostgreSQL server, and after
 		 * a failed PREPARE exec() reports only that there is none */
 		if (q.exec("UPDATE settings SET value=value WHERE key_='schema'"))
@@ -331,6 +341,17 @@ void execOrThrow(XSqlQuery &q, const QString &what)
 	if (!q.exec())
 		throwSqlError(q.lastError(), what.isEmpty() ?
 				QObject::tr("Database error") : what);
+}
+
+bool nextOrThrow(XSqlQuery &q, const QString &what)
+{
+	if (q.next())
+		return true;
+	QSqlError e = q.lastError();
+	if (e.isValid())
+		throwSqlError(e, what.isEmpty() ?
+				QObject::tr("Database error") : what);
+	return false;
 }
 
 QString XSqlQuery::table_prefix;

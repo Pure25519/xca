@@ -17,10 +17,9 @@ void DeniedLimit::end(const QString &peer, const Window &w, bool total,
 		*ended << Summary{ peer, w.startUtc, w.suppressed, total };
 }
 
-bool DeniedLimit::admit(const QString &peer, Clock::time_point now,
-		const QString &nowUtc, QList<Summary> *ended)
+void DeniedLimit::openAll(Clock::time_point now, const QString &nowUtc,
+		QList<Summary> *ended)
 {
-	/* the total window first: its minute may have ended */
 	if (allOpen && now - all.start >= window) {
 		end(anyPeer, all, true, ended);
 		allOpen = false;
@@ -29,6 +28,20 @@ bool DeniedLimit::admit(const QString &peer, Clock::time_point now,
 		all = Window{ now, nowUtc, 0, 0 };
 		allOpen = true;
 	}
+}
+
+void DeniedLimit::notQueued(Clock::time_point now, const QString &nowUtc,
+		QList<Summary> *ended)
+{
+	openAll(now, nowUtc, ended);
+	all.suppressed++;
+}
+
+bool DeniedLimit::admit(const QString &peer, Clock::time_point now,
+		const QString &nowUtc, QList<Summary> *ended, bool room)
+{
+	/* the total window first: its minute may have ended */
+	openAll(now, nowUtc, ended);
 
 	auto it = peers.find(peer);
 	if (it == peers.end() && full()) {
@@ -53,7 +66,7 @@ bool DeniedLimit::admit(const QString &peer, Clock::time_point now,
 		return false;
 	}
 	it->second.count++;
-	if (all.count >= totalPerMinute) {
+	if (!room || all.count >= totalPerMinute) {
 		all.suppressed++;
 		return false;
 	}

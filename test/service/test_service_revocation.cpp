@@ -85,6 +85,8 @@ class test_service_revocation : public ServiceTestCase
 	void passwordProtectedCaKey();
 	void reasonStates();
 	void invalidityDate();
+	void unreadableDate_data();
+	void unreadableDate();
 };
 
 pki_x509 *test_service_revocation::issue(const QString &cn, pki_key *key,
@@ -965,6 +967,49 @@ void test_service_revocation::reasonStates()
 	QCOMPARE(codes.value(seven->getSerial().toHex(), -2), 7);
 	AuditVerifyResult v = AuditLog::verify();
 	QVERIFY2(v.ok(), v.toJson().constData());
+}
+
+void test_service_revocation::unreadableDate_data()
+{
+	QTest::addColumn<QString>("date");
+	QTest::newRow("damaged") << "2026-damaged";
+	QTest::newRow("empty") << "";
+	QTest::newRow("undefined") << "99991231235959Z";
+}
+
+/* The row makes the revocation, not its date: with one that cannot be read
+ * the certificate was valid again (BTD-156) */
+void test_service_revocation::unreadableDate()
+{
+#ifndef OPENSSL_PROGRAM
+	QSKIP("openssl program not found");
+#else
+	QFETCH(QString, date);
+	pki_x509 *ca = rootCa("Date Root CA");
+	pki_x509 *ee = endEntity("no-date", ca);
+	QVERIFY(ca && ee);
+	QString serial = ee->getSerial().toHex();
+	QVariant caId = ca->getSqlItemId(), eeId = ee->getSqlItemId();
+	certs()->revoke(ctx, ee, reason("Key Compromise"));
+	XSqlQuery q;
+	SQL_PREPARE(q, "UPDATE revocations SET date=?");
+	q.bindValue(0, date);
+	QVERIFY(q.exec());
+	q.finish();
+	reopenDatabase();
+
+	ca = Store.lookupPki<pki_x509>(caId);
+	ee = Store.lookupPki<pki_x509>(eeId);
+	QVERIFY(ca && ee);
+	QVERIFY(ee->isRevoked());
+	QJsonObject r = JsonReport::certificate(ee).value("revocation").toObject();
+	QCOMPARE(r.value("reason").toString(), QString("keyCompromise"));
+	QCOMPARE(r.value("date").toString(), date.startsWith("9999") ?
+		QString("9999-12-31T23:59:59Z") : QString());
+
+	QString text = crlText(crl(ca), ca);
+	QVERIFY2(text.contains("Serial Number: " + serial), CCHAR(text));
+#endif
 }
 
 XCA_SERVICE_TEST_MAIN(test_service_revocation)

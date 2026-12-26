@@ -34,6 +34,7 @@
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
 
+#include "lib/test_seams.h"
 #include "lib/BioByteArray.h"
 #include "lib/PwDialogCore.h"
 #include "lib/audit.h"
@@ -95,6 +96,11 @@ class test_service_checkpoint : public ServiceTestCase
 	static QString errorText;
 	static int storedIterations();
 	QString writeFile(const QString &name, const QByteArray &data);
+	void changeFile(const QStringList &statements);
+	QStringList lyingIndex(const QString &name, const QString &content,
+			const QString &claimed,
+			const QString &table = "audit_log");
+	QStringList seqWithoutKey();
 	QString keyAtCheckpoint(int n, const QString &name);
 #ifdef OPENSSL_PROGRAM
 	QByteArray openssl(const QStringList &args, int *exitCode,
@@ -132,6 +138,19 @@ class test_service_checkpoint : public ServiceTestCase
 	void exportSignsCheckpoint();
 	void exportWithoutPassword();
 	void exportCountMatchesVerify();
+	void logReadInParts();
+	void writeDuringVerify();
+	void shortEndOfLog_data();
+	void shortEndOfLog();
+	void seqDoesNotGrow();
+	void rowsBetweenTheParts_data();
+	void rowsBetweenTheParts();
+	void numberThatIsRounded();
+	void revocationInTheIndex();
+	void readErrorDuringVerify_data();
+	void readErrorDuringVerify();
+	void tailGoneDuringVerify_data();
+	void tailGoneDuringVerify();
 	void exportWithWrongPassword();
 	void noPasswordKeepsEntry();
 	void checkpointFailureAfterWrite();
@@ -1572,6 +1591,345 @@ void test_service_checkpoint::exportCountMatchesVerify()
 	QVERIFY2(r.ok(), r.toJson().constData());
 	QCOMPARE(r.unanchoredEntries, qint64(3));
 	QCOMPARE(unsignedEntries, r.unanchoredEntries);
+}
+
+void test_service_checkpoint::logReadInParts()
+{
+	/* The log is read 1000 entries at a time: nothing is skipped or
+	 * counted twice where two parts meet (BTD-156) */
+	appendSample(2050);
+	QList<AuditEntry> list = AuditLog::entries();
+	QCOMPARE(list.size(), sqlValue("SELECT COUNT(*) FROM audit_log")
+				.toLongLong());
+	QCOMPARE(list.last().seq, qint64(list.size()));
+	AuditVerifyResult r = AuditLog::verify();
+	QVERIFY2(r.ok(), r.toJson().constData());
+	QCOMPARE(r.verifiedEntries, qint64(list.size()));
+
+	AuditRange all = AuditLog::exportRange(0, 0);
+	QCOMPARE(all.count, qint64(list.size()));
+	QCOMPARE(all.lines.count('\n'), list.size());
+	QVERIFY(!all.more);
+	AuditRange part = AuditLog::exportRange(999, 1001);
+	QCOMPARE(part.first, qint64(1000));
+	QCOMPARE(part.last, qint64(2000));
+	QVERIFY(part.more);
+	QVERIFY(!AuditLog::exportRange(1000, list.size() - 1000).more);
+
+	for (qint64 seq : { 1000, 1001, 2000, 2001 }) {
+		QString actor = list[seq - 1].actor;
+		sql(QString("UPDATE audit_log SET actor='os:mallory' "
+			"WHERE seq=%1").arg(seq));
+		r = AuditLog::verify();
+		QCOMPARE(r.firstBrokenSeq, seq);
+		QCOMPARE(r.reason, QString("hash"));
+		QCOMPARE(r.verifiedEntries, seq - 1);
+		QCOMPARE(r.entries, qint64(list.size()));
+		sql(QString("UPDATE audit_log SET actor='%1' WHERE seq=%2")
+			.arg(actor).arg(seq));
+	}
+}
+
+void test_service_checkpoint::writeDuringVerify()
+{
+	/* Another process revokes a certificate and rotates the audit key
+	 * after the entries were read and before the two tables are: the
+	 * check reads the new entries as well, with no unaudited revocation
+	 * and no missing checkpoint (BTD-156) */
+	appendSample(3);
+	AuditLog::checkpoint(ctx);
+	qint64 before = AuditLog::entries().size();
+	int runs = 0;
+	/* the log was read, the tables were not */
+	TestSeams::duringAuditCompute = [&]() {
+		runs++;
+		forgeEntry(AuditLog::actionRevocationBaseline, "1", {
+			{ "ca_id", 1 }, { "serial", "0345" },
+			{ "revocation_date", "2026-01-01T00:00:00Z" },
+			{ "reason_bit", 0 } });
+		sql("INSERT INTO revocations (caId, serial, date, reasonBit) "
+			"VALUES (1, '0345', '20260101000000Z', 0)");
+		AuditLog::rotateKey(ctx);
+	};
+	AuditVerifyResult r;
+	QString code = errorCode([&]() { r = AuditLog::verify(); });
+	TestSeams::duringAuditCompute = nullptr;
+	QCOMPARE(code, QString());
+	QCOMPARE(runs, 1);
+	QVERIFY2(r.ok(), r.toJson().constData());
+	QCOMPARE(r.unauditedRevocations, qint64(0));
+	QCOMPARE(int(r.auditKeys.size()), 2);
+	QCOMPARE(r.entries, qint64(AuditLog::entries().size()));
+	QVERIFY(r.entries > before);
+}
+
+/* What someone does to the file with another program. Only after the close:
+ * it ends with a VACUUM, which builds every index again from its text. */
+void test_service_checkpoint::changeFile(const QStringList &statements)
+{
+	Database.close();
+	{
+		QSqlDatabase db = QSqlDatabase::addDatabase("QSQLITE",
+							"changeFile");
+		db.setDatabaseName(dbFile);
+		QVERIFY(db.open());
+		QSqlQuery q(db);
+		for (const QString &statement : statements)
+			QVERIFY2(q.exec(statement), qPrintable(statement +
+				": " + q.lastError().text()));
+		q.finish();
+		db.close();
+	}
+	QSqlDatabase::removeDatabase("changeFile");
+	openDatabase();
+}
+
+/* An index with one content and the text of another */
+QStringList test_service_checkpoint::lyingIndex(const QString &name,
+		const QString &content, const QString &claimed,
+		const QString &table)
+{
+	QString create = QString("CREATE INDEX %1 ON " + table + " %2");
+	QString text = create.arg(name, claimed);
+
+	return QStringList { "DROP INDEX IF EXISTS " + name,
+		create.arg(name, content), "PRAGMA writable_schema=ON",
+		QString("UPDATE sqlite_master SET sql='%1' WHERE name='%2'")
+			.arg(text.replace("'", "''"), name),
+		"PRAGMA writable_schema=OFF" };
+}
+
+/* audit_log with a seq that is not the rowid: no query has to read the
+ * table itself any more */
+QStringList test_service_checkpoint::seqWithoutKey()
+{
+	QString ddl = sqlValue("SELECT sql FROM sqlite_master WHERE "
+			"name='audit_log' AND type='table'").toString();
+	return QStringList { "CREATE TEMP TABLE copy AS SELECT * FROM audit_log",
+		"DROP TABLE audit_log", ddl.replace(" PRIMARY KEY", ""),
+		"INSERT INTO audit_log SELECT * FROM copy", "DROP TABLE copy",
+		"CREATE INDEX i_b ON audit_log (seq)" };
+}
+
+void test_service_checkpoint::shortEndOfLog_data()
+{
+	QTest::addColumn<bool>("forged");
+	QTest::newRow("a deleted revocation") << false;
+	QTest::newRow("forged entries") << true;
+}
+
+/* An index of the file that gives a small number for the end of the log.
+ * The check reads all entries the export has: a number from another query
+ * must not end it (BTD-156) */
+void test_service_checkpoint::shortEndOfLog()
+{
+	QFETCH(bool, forged);
+
+	Settings["audit_checkpoint_interval"] = 5;
+	appendSample(5);
+	/* a log that ends here is valid */
+	qint64 end = AuditLog::entries().last().seq;
+	QCOMPARE(AuditLog::verify().lastCheckpointSeq, end);
+	forgeEntry(AuditLog::actionRevocationBaseline, "1", {
+		{ "ca_id", 1 }, { "serial", "0345" },
+		{ "revocation_date", "2026-01-01T00:00:00Z" },
+		{ "reason_bit", 0 } });
+	sql("INSERT INTO revocations (caId, serial, date, reasonBit) "
+		"VALUES (1, '0345', '20260101000000Z', 0)");
+	AuditLog::checkpoint(ctx);
+	if (forged)
+		for (int i = 0; i < 20; i++)
+			forgeEntry("key.generate", "1", {});
+	QStringList change = seqWithoutKey();
+	if (!forged)
+		change << "DELETE FROM revocations";
+	change << "CREATE INDEX i_all ON audit_log (seq, created, actor, "
+			"channel, action, object_type, object_id, params, "
+			"result, error_code, prev_hash, hash)"
+		<< lyingIndex("i_b", QString("(CASE seq WHEN 1 THEN '%1' "
+			"ELSE seq END)").arg(end), "(seq)");
+	changeFile(change);
+	QCOMPARE(sqlValue("SELECT MAX(seq) FROM audit_log").toLongLong(), end);
+
+	AuditVerifyResult r = AuditLog::verify();
+	QVERIFY2(!r.ok(), r.toJson().constData());
+	QCOMPARE(r.entries, qint64(AuditLog::entries().size()));
+	if (forged) {
+		QCOMPARE(r.reason, QString("checkpoint_missing"));
+	} else {
+		QCOMPARE(int(r.mismatches.size()), 1);
+		QCOMPARE(r.mismatches[0].serial, QString("0345"));
+		QCOMPARE(r.mismatches[0].actual, QString("absent"));
+	}
+}
+
+/* Rows with a number of another type stand behind all others. A full part
+ * of them ends with a smaller seq than it began: reading went back to that
+ * number and never ended (BTD-156) */
+void test_service_checkpoint::seqDoesNotGrow()
+{
+	appendSample(10);
+	qint64 count = AuditLog::entries().size();
+	changeFile(seqWithoutKey() << "WITH RECURSIVE n(i) AS (SELECT 1 UNION "
+		"ALL SELECT i + 1 FROM n WHERE i < 1500) INSERT INTO audit_log "
+		"SELECT x'35', created, actor, channel, action, object_type, "
+		"object_id, params, result, error_code, prev_hash, hash "
+		"FROM audit_log, n WHERE seq = 5");
+	QCOMPARE(sqlValue("SELECT COUNT(*) FROM audit_log").toLongLong(),
+		count + 1500);
+	/* 1000 rows from 1 on and 1001 from 5 on, both end with 5 */
+	QCOMPARE(errorCode([&]() { AuditLog::exportRange(0, 5000); }),
+		QString("audit_chain_broken"));
+	/* a page that names 5 as the place to go on */
+	QCOMPARE(errorCode([&]() { AuditLog::exportRange(count, 10); }),
+		QString("audit_chain_broken"));
+	/* the export for forensics has every row */
+	QCOMPARE(qint64(AuditLog::entries().size()), count + 1500);
+	AuditVerifyResult r = AuditLog::verify();
+	QCOMPARE(r.reason, QString("sequence"));
+	QCOMPARE(r.firstBrokenSeq, count + 1);
+	QCOMPARE(r.verifiedEntries, count);
+}
+
+void test_service_checkpoint::rowsBetweenTheParts_data()
+{
+	QTest::addColumn<QString>("seq");
+	QTest::addColumn<QString>("last");
+	QTest::addColumn<qint64>("broken");
+	QTest::newRow("the number again") << "1000" << "1000"
+		<< qint64(1001);
+	QTest::newRow("a number between two") << "1000.4" << "1000"
+		<< qint64(1001);
+	/* both read as 1000, but the next part asks for seq >= 1000 */
+	QTest::newRow("behind a smaller number") << "999.7" << "999.6"
+		<< qint64(1000);
+}
+
+/* Forged rows where two parts of the reading meet: behind the last entry of
+ * the one and before the first of the other (BTD-156) */
+void test_service_checkpoint::rowsBetweenTheParts()
+{
+	QFETCH(QString, seq);
+	QFETCH(QString, last);
+	QFETCH(qint64, broken);
+
+	appendSample(1200);
+	qint64 count = AuditLog::entries().size();
+	changeFile(seqWithoutKey() << QString("UPDATE audit_log SET seq = %1 "
+		"WHERE seq = 1000").arg(last) << QString("WITH RECURSIVE n(i) AS (SELECT 1 "
+		"UNION ALL SELECT i + 1 FROM n WHERE i < 30) INSERT INTO "
+		"audit_log SELECT %1, created, 'os:mallory', channel, action, "
+		"object_type, object_id, params, result, error_code, "
+		"prev_hash, hash FROM audit_log, n WHERE seq = 7").arg(seq));
+	AuditVerifyResult r = AuditLog::verify();
+	QCOMPARE(r.reason, QString("sequence"));
+	QCOMPARE(r.firstBrokenSeq, broken);
+	QCOMPARE(r.entries, count + 30);
+	/* the export shows them */
+	QCOMPARE(qint64(AuditLog::entries().size()), count + 30);
+	QCOMPARE(AuditLog::exportRange(500, 1000).lines
+			.count("os:mallory"), 30);
+}
+
+/* An entry stored as 7.6 reads as 8 with a hash that fits, but a page of the
+ * export that goes on behind 7 or 8 would leave it out (BTD-156) */
+void test_service_checkpoint::numberThatIsRounded()
+{
+	appendSample(20);
+	changeFile(seqWithoutKey() <<
+		"UPDATE audit_log SET seq = 7.6 WHERE seq = 8");
+	AuditVerifyResult r = AuditLog::verify();
+	QCOMPARE(r.reason, QString("sequence"));
+	QCOMPARE(r.firstBrokenSeq, qint64(8));
+}
+
+/* A deleted revocation that an index with all columns still has: the check
+ * reads the table (BTD-156) */
+void test_service_checkpoint::revocationInTheIndex()
+{
+	const QString columns = "caId, serial, date, invaldate, crlNo, "
+				"reasonBit";
+	appendSample(3);
+	forgeEntry(AuditLog::actionRevocationBaseline, "1", {
+		{ "ca_id", 1 }, { "serial", "0345" },
+		{ "revocation_date", "2026-01-01T00:00:00Z" },
+		{ "reason_bit", 0 } });
+	sql("INSERT INTO revocations (caId, serial, date, reasonBit) "
+		"VALUES (1, '0345', '20260101000000Z', 0)");
+	QVERIFY(AuditLog::verify().ok());
+	changeFile(QStringList {
+		"UPDATE revocations SET serial='0999'",
+		/* makes the index the cheaper way to read all rows */
+		"ALTER TABLE revocations ADD COLUMN pad CHAR(2000)" }
+		<< lyingIndex("i_rev", "(" + QString(columns).replace("serial",
+			"CASE serial WHEN '0999' THEN '0345' ELSE serial END")
+			+ ")", "(" + columns + ")", "revocations"));
+	/* what a query answers that is free to use the index */
+	{
+		QSqlQuery q(QSqlDatabase::database());
+		QVERIFY(q.exec("SELECT " + columns + " FROM revocations"));
+		QVERIFY(q.next());
+		QCOMPARE(q.value(1).toString(), QString("0345"));
+	}
+	AuditVerifyResult r = AuditLog::verify();
+	QVERIFY2(!r.ok(), r.toJson().constData());
+	QCOMPARE(int(r.mismatches.size()), 2);
+}
+
+void test_service_checkpoint::readErrorDuringVerify_data()
+{
+	QTest::addColumn<QString>("table");
+	QTest::addColumn<QString>("columns");
+	QTest::newRow("revocations") << "revocations" << "'0' || seq AS serial, "
+		"'' AS date, '' AS invaldate, 0 AS crlNo, 0 AS reasonBit, "
+		"%1 AS caId";
+	QTest::newRow("audit keys") << "audit_keys" << "%1 AS key_id";
+}
+
+void test_service_checkpoint::readErrorDuringVerify()
+{
+	/* An SQL error behind the first row, as a damaged page gives it, is
+	 * an error of the check and not the end of the table (BTD-156) */
+	QFETCH(QString, table);
+	QFETCH(QString, columns);
+	appendSample(3);
+	sql(QString("ALTER TABLE %1 RENAME TO %1_real").arg(table));
+	sql(QString("CREATE VIEW %1 AS SELECT %2 FROM audit_log").arg(table,
+		columns.arg("CASE WHEN seq = 2 THEN "
+			"abs(-9223372036854775807 - (seq > 0)) ELSE seq END")));
+	QCOMPARE(errorCode([&]() { AuditLog::verify(); }),
+		QString("database_error"));
+	sql(QString("DROP VIEW %1").arg(table));
+	sql(QString("ALTER TABLE %1_real RENAME TO %1").arg(table));
+	QVERIFY(AuditLog::verify().ok());
+}
+
+void test_service_checkpoint::tailGoneDuringVerify_data()
+{
+	QTest::addColumn<bool>("whileComputing");
+	QTest::newRow("while the entries are computed") << true;
+	QTest::newRow("after the entries") << false;
+}
+
+void test_service_checkpoint::tailGoneDuringVerify()
+{
+	/* Entries the check has read are deleted before it reads the two
+	 * tables. The next check cannot know of them any more */
+	QFETCH(bool, whileComputing);
+	appendSample(5);
+	qint64 last = AuditLog::entries().last().seq;
+	auto &seam = whileComputing ? TestSeams::duringAuditEntry :
+				TestSeams::duringAuditCompute;
+	seam = [&]() {
+		sql(QString("DELETE FROM audit_log WHERE seq > %1").arg(last - 2));
+	};
+	AuditVerifyResult r;
+	QString code = errorCode([&]() { r = AuditLog::verify(); });
+	seam = nullptr;
+	QCOMPARE(code, QString());
+	QCOMPARE(r.reason, QString("missing"));
+	QCOMPARE(r.firstBrokenSeq, last);
+	QVERIFY(!r.ok());
 }
 
 void test_service_checkpoint::exportWithWrongPassword()

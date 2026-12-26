@@ -122,7 +122,7 @@ QList<revocationRow> IssuerState::rows(const QVariant &caId)
 			"FROM revocations WHERE caId=?");
 	q.bindValue(0, caId);
 	execOrThrow(q);
-	while (q.next()) {
+	while (nextOrThrow(q)) {
 		revocationRow row;
 		row.serial = q.value(0).toString();
 		row.record = q.record();
@@ -156,7 +156,7 @@ static QString storedSerial(const QVariant &caId, const QString &hex)
 	SQL_PREPARE(q, "SELECT serial FROM revocations WHERE caId=?");
 	q.bindValue(0, caId);
 	execOrThrow(q);
-	while (q.next()) {
+	while (nextOrThrow(q)) {
 		if (normalized(q.value(0).toString()) == hex)
 			return q.value(0).toString();
 	}

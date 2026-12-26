@@ -129,13 +129,15 @@ class ServiceContext
 	ServiceContext(enum channel c, const QString &actor);
 	/* The operating system user running this process */
 	static ServiceContext localUser(enum channel c);
+	/* An authenticated caller of a server on this process' database */
+	static ServiceContext remoteUser(enum channel c, const QString &actor);
 	/* Channel of this process for entries without a caller, e.g. the
 	 * baseline written on a database upgrade. read_cmdline() sets cli. */
 	static enum channel processChannel;
 	/* Whether this process checked the database password against
 	 * pwhash when it opened the database: always in the GUI, in
 	 * xca --no-gui only with a password source (BTD-78). localUser()
-	 * copies it; append() records it as parameter "db_unlock_verified" */
+	 * and remoteUser() copy it; append() records it as parameter "db_unlock_verified" */
 	static bool processPasswordVerified;
 	static QString osUser();
 	static QString channelName(enum channel c);
@@ -257,6 +259,21 @@ class AuditStateMismatch
 	QVariantMap toMap() const;
 };
 
+/* A part of the log as JSON Lines, see AuditLog::exportRange() */
+class AuditRange
+{
+  public:
+	QByteArray lines{};
+	/* the sequence numbers of its ends, 0 without entries */
+	qint64 first{};
+	qint64 last{};
+	qint64 count{};
+	/* whether the log goes on after last */
+	bool more{};
+	/* of the whole log: like unanchored_entries of verify() */
+	qint64 unanchored{};
+};
+
 /* The checkpoint an export could not sign (BTD-112): the error code and
  * its text; an empty code if it signed one or none was due */
 class AuditSkippedCheckpoint {
@@ -349,6 +366,10 @@ class AuditLog
 	 * SIGTERM or SIGINT before it is closed (pid); channel rest */
 	static const char actionServerStart[];
 	static const char actionServerStop[];
+	/* xca-server GET /audit (BTD-156): after, first_seq, last_seq,
+	 * count and unanchored_entries of the exported range; object type
+	 * database, channel rest */
+	static const char actionExport[];
 	/* xca-server authentication (BTD-155), channel rest:
 	 * auth.login once per TLS connection and identity (actor_kind,
 	 * subject and issuer of a certificate or api_key_id, peer_address);
@@ -356,12 +377,15 @@ class AuditLog
 	 * tls_handshake_failed (peer_address, tls_alert, verify_error and
 	 * subject and issuer of a refused certificate), unauthenticated (401)
 	 * or forbidden (403) with operation_id, reason and ca_ref, or
+	 * for a read of an identity limited to some CAs item_id or name
+	 * (reason ca_scope, or unknown_reference for a missing one), or
 	 * rate_limited for the summary of the entries left out per peer and
 	 * minute (suppressed, window_start, denied_per_minute; peer_address
 	 * "*" for the peers beyond auth.denied_peers_max), or
-	 * rate_limited_total for those the cap over all peers left out
-	 * (peer_address "*", denied_per_minute the cap; BTD-314); never a
-	 * secret. config.reload: the result of POST /v1/reload (changed). */
+	 * rate_limited_total for those the cap over all peers left out, or
+	 * for which the job queue had no place (peer_address "*",
+	 * denied_per_minute the cap; BTD-314, BTD-156); never a secret.
+	 * config.reload: the result of POST /v1/reload (changed). */
 	static const char actionAuthLogin[];
 	static const char actionAuthDenied[];
 	static const char actionConfigReload[];
@@ -481,6 +505,10 @@ class AuditLog
 	static QByteArray exportJsonLines(const ServiceContext &ctx,
 			qint64 *unsignedEntries = nullptr,
 			AuditSkippedCheckpoint *skipped = nullptr);
+	/* The lines of at most limit (0: all) entries after the sequence
+	 * number after, as exportJsonLines() writes them: signs and writes
+	 * nothing (GET /v1/audit of xca-server, BTD-156) */
+	static AuditRange exportRange(qint64 after, qint64 limit);
 	/* The same for the local user on the channel of this process */
 	static QByteArray exportJsonLines(qint64 *unsignedEntries = nullptr,
 			AuditSkippedCheckpoint *skipped = nullptr);

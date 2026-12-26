@@ -242,7 +242,7 @@ int serve(const Config &config, const OperationTable &operations)
 			e.params["subject"] = r.subject;
 			e.params["issuer"] = r.issuer;
 		}
-		audit.denied(e);
+		audit.denied(e, false);
 	});
 
 	std::atomic<bool> listening{ true };

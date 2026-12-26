@@ -314,7 +314,11 @@ Config Config::load(const QString &file)
 	 * are required (8 and 64 are good values), connections_per_peer_max
 	 * is 32 if left out; behind a reverse proxy, where every client has
 	 * the proxy's address, set it to worker_threads + accept_queue_max.
-	 * All clients of one IPv6 subnet (/64) share it too */
+	 * All clients of one IPv6 subnet (/64) share it too. Requests
+	 * have worker_threads - 1 of the threads, those of one client half
+	 * of worker_threads; the others wait in the queue (connections.h).
+	 * A client is a certificate; those with only an API key are one
+	 * client per address, behind a reverse proxy all together */
 	c.limits.workerThreads = integer(limits, "worker_threads", "/limits",
 					1, 64);
 	c.limits.acceptQueueMax = integer(limits, "accept_queue_max",

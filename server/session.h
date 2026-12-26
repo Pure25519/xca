@@ -8,6 +8,7 @@
 #define __XCA_SERVER_SESSION_H
 
 #include <QJsonObject>
+#include <QList>
 #include <QJsonValue>
 #include <QString>
 #include <QStringList>
@@ -35,11 +36,17 @@ class CaScope
 	bool all{};
 	QStringList cas{};
 };
+/* The item ids of the CA certificates of the bootstrap CA ids (settings
+ * rows bootstrap_<hash> of kind ca). A CA is its name and key: every
+ * certificate of it counts, also a renewed one the row does not name. A CA
+ * whose certificate of the row was deleted has none. */
+QList<qint64> caItems(const QStringList &ids);
 /* GET /v1/status: database, schema versions, object counts, the CA scope
  * and whether it ran on the DB worker; actor is the caller. For a scope of
  * some CAs (BTD-311) the counts are those of their CA certificates, the
- * certificates they issued, the keys of these and their CRLs; requests,
- * templates and the audit log belong to no CA and are left out. */
+ * certificates they issued, the keys of these and their CRLs; requests
+ * are not counted (GET /v1/requests lists them), templates and the audit log
+ * belong to no CA. */
 QJsonObject statusJob(const QString &actor, const CaScope &scope);
 /* One audit entry of the server on the channel rest (BTD-155: auth.login,
  * auth.denied, config.reload); an empty actor is the server's user. The
@@ -52,8 +59,8 @@ QJsonObject appendEntry(const QString &actor, const QString &action,
  * is an item id (number, or a string of digits), the name of a
  * certificate or its SHA-256 fingerprint (hex, colons allowed); with
  * issuerOf its issuer is the CA. Answers {item, bootstrap_ids}: the item
- * id of the CA certificate and the bootstrap CA ids whose settings row
- * (bootstrap_<hash>, kind ca) has that item. Throws unknown_reference or
+ * id of the CA certificate and the bootstrap CA ids it belongs to
+ * (caItems()). Throws unknown_reference or
  * ambiguous_reference. */
 QJsonObject caScopeJob(const QJsonValue &reference, bool issuerOf);
 /* server.stop, then the database is closed, also when the entry fails;
