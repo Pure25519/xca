@@ -33,6 +33,7 @@
 #include <openssl/types.h>
 
 #include "lib/audit.h"
+#include "lib/ca_urls.h"
 #include "lib/crl_policy.h"
 #include "lib/digest.h"
 #include "lib/exception.h"
@@ -92,6 +93,7 @@ class OptionSpec
 	QString help{};
 	bool repeatable{};
 	bool required{};
+	bool emptyAllowed{};        // string: "" is a value (ca-urls)
 	/* Secret options: the purposes their source answers */
 	QList<enum pass_info::purpose> purposes{};
 	/* Reserved until a later ticket: accepted by the parser for the
@@ -397,6 +399,16 @@ QList<OptionSpec> crlOptions(const QString &scope);
 bool hasCrlOptions(const Options &o);
 /* The CA's stored setting with the options of the command over it */
 CrlPolicy crlPolicy(const Options &o, const pki_x509 *ca);
+/* --crl-url, --ca-issuers-url, --ocsp-url (BTD-354) */
+QList<OptionSpec> caUrlOptions(const QString &scope);
+bool hasCaUrlOptions(const Options &o);
+/* urls with the options of the command over them: a kind that is given
+ * is replaced, "" removes it, the others stay. Throws usageError */
+CaUrls caUrls(const Options &o, CaUrls urls);
+/* The warnings about the certificate name: no_cdp, ca_url_replaced, ca_url_kept,
+ * csr_extensions_ignored, ca_urls_not_inherited */
+void warnCaUrls(CommandContext &ctx, const CaUrlNotes &notes,
+		const QString &name);
 /* Issues a CRL of ca with policy (nextUpdate = thisUpdate + validity),
  * records it in the result (object and crls report) and returns it;
  * with --plan only the checks without signature and nullptr. allowStale
@@ -425,7 +437,7 @@ digest hashFrom(const Options &o, const pki_key *signKey);
 /* --plan: decrypts the key (checks its password), signs nothing */
 void unlockCheck(const pki_key *key);
 
-void registerLifecycleCommands(Registry &r);  // revoke, crl
+void registerLifecycleCommands(Registry &r);  // revoke, crl, ca-urls
 /* The certificate of revoke and renew: a reference, --serial with --ca
  * or --fingerprint. checkCertificateSelectors() throws the usage
  * errors (missing_argument, conflicting_options, missing_option);
@@ -451,11 +463,15 @@ class CaExtras
 	pki_x509 *parent{};         // nullptr: --parent, if given
 	QStringList keyUsage{};     // empty: keyCertSign, cRLSign
 	QString nameConstraints{};  // OpenSSL configuration value
-	QString crlDistPoints{};    // OpenSSL configuration value
 	/* the CRL settings, stored through CrlPolicy::store(); otherwise
 	 * the --crl-* options */
 	bool hasCrlPolicy{};
 	CrlPolicy crlPolicy{};
+	/* the URLs for the certificates of the new CA (BTD-354), otherwise
+	 * the options */
+	bool hasUrls{};
+	CaUrls urls{};
+	QList<pki_x509 *> sameRun{};    // CaUrls::checkNames()
 	/* Password sources (env:, file:) for the keys: with passwords on,
 	 * the new key gets a password of its own (XCA ptPrivate) from
 	 * keyPassword, unless it is empty; signerPassword unlocks the
@@ -470,11 +486,12 @@ class CaCreated
 	pki_key *key{};
 	pki_x509 *cert{};
 	pki_crl *crl{};             // nullptr when the CA is not valid now
+	CaUrlNotes notes{};         // what the parent's URLs did
 };
 
 /* init's CA: key, certificate (basicConstraints CA:TRUE critical, key
  * usage critical, SKI, AKI; pathLen only when given), the CRL settings
- * when given and the empty CRL (rule 7). With --plan only init's checks;
+ * and URLs when given and the empty CRL (rule 7). With --plan only init's checks;
  * the result then holds nullptr. */
 CaCreated createCa(CommandContext &ctx, const CaExtras &x = CaExtras());
 

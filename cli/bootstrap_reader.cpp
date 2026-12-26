@@ -120,13 +120,6 @@ const QRegularExpression &timestampRe()
 	return r;
 }
 
-const QRegularExpression &uriRe()
-{
-	static const QRegularExpression r =
-		pattern("^[A-Za-z][A-Za-z0-9+.-]*:[^\\s]+\\z");
-	return r;
-}
-
 const QStringList keyUsageNames {
 	"digitalSignature", "nonRepudiation", "contentCommitment",
 	"keyEncipherment", "dataEncipherment", "keyAgreement",
@@ -356,6 +349,32 @@ void readNameSet(const QJsonValue &v, const QString &ptr)
 	}
 }
 
+/* One kind of the URLs of a CA (BTD-354), with the rules of ca-urls */
+void readUrls(CaDef &c, enum CaUrls::kind kind, const QJsonObject &o,
+		const QString &ptr, const QString &member)
+{
+	if (!o.contains(member))
+		return;
+	QString lp = jsonMember(ptr, member);
+	QJsonArray a = asArray(o[member], lp, 0);
+	QStringList l;
+	for (int i = 0; i < a.size(); i++) {
+		QString ip = jsonItem(lp, i);
+		l << asString(a[i], ip);
+		try {
+			CaUrls::published(kind, l.last());
+		} catch (serviceError &err) {
+			bad(ip, err.getString());
+		}
+	}
+	try {
+		CaUrls().set(kind, l);
+	} catch (serviceError &err) {
+		bad(lp, err.getString());
+	}
+	c.urls[kind] = l;
+}
+
 void readCrl(CaDef &c, const QJsonValue &v, const QString &ptr)
 {
 	QJsonObject o = asObject(v, ptr);
@@ -385,22 +404,15 @@ void readCrl(CaDef &c, const QJsonValue &v, const QString &ptr)
 		c.crl.sizeBudget = asInteger(o["size_budget"],
 			jsonMember(ptr, "size_budget"), CrlPolicy::minSizeBudget,
 			(qint64)1 << 53);
-	if (o.contains("distribution_points")) {
-		QString dp = jsonMember(ptr, "distribution_points");
-		QJsonArray a = asArray(o["distribution_points"], dp, 0);
-		for (int i = 0; i < a.size(); i++) {
-			QString ip = jsonItem(dp, i);
-			QString uri = matching(a[i], ip, uriRe(),
-				tr("absolute URI"));
-			/* parsed strictly in addition (rule 4) */
-			try {
-				checkUri(uri);
-			} catch (errorEx &err) {
-				throw located(ip, err);
-			}
-			c.distributionPoints << uri;
-		}
-	}
+	readUrls(c, CaUrls::crl, o, ptr, "distribution_points");
+}
+
+void readAia(CaDef &c, const QJsonValue &v, const QString &ptr)
+{
+	QJsonObject o = asObject(v, ptr);
+	onlyMembers(o, ptr, { "ca_issuers", "ocsp" });
+	readUrls(c, CaUrls::caIssuers, o, ptr, "ca_issuers");
+	readUrls(c, CaUrls::ocsp, o, ptr, "ocsp");
 }
 
 void readKeyUsage(CaDef &c, const QJsonValue &v, const QString &ptr)
@@ -449,7 +461,7 @@ void readCa(FileDef &f, const QJsonValue &v, int index)
 		"key_password", "hash", "rsa_padding", "validity",
 		"not_before", "not_after", "path_len", "name_constraints",
 		"key_usage", "issued_with", "profiles", "policies", "crl",
-		"rollover" });
+		"aia", "rollover" });
 	requireMembers(o, ptr, { "id", "key" });
 	c.id = matching(o["id"], mp("id"), idRe(), tr("id (lower case "
 		"letters, digits and '-', at most 63 characters)"));
@@ -530,6 +542,8 @@ void readCa(FileDef &f, const QJsonValue &v, int index)
 	c.crl = CrlPolicy();
 	if (o.contains("crl"))
 		readCrl(c, o["crl"], mp("crl"));
+	if (o.contains("aia"))
+		readAia(c, o["aia"], mp("aia"));
 	if (o.contains("rollover")) {
 		QString rp = mp("rollover");
 		QJsonObject r = asObject(o["rollover"], rp);

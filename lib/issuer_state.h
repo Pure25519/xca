@@ -12,6 +12,7 @@
 #ifndef __ISSUER_STATE_H
 #define __ISSUER_STATE_H
 
+#include <openssl/types.h>
 #include <QList>
 #include <QSqlRecord>
 #include <QString>
@@ -26,6 +27,7 @@ class AuditBatch;
 class pki_base;
 class pki_crl;
 class pki_x509;
+class x509name;
 class ServiceContext;
 
 /* A row of the revocations table as stored. Parsed on demand: dates are
@@ -134,6 +136,7 @@ class IssuerState
 
 	/* Identifies an issuer beyond the items of the database */
 	static QString issuerId(const pki_x509 *ca);
+	static QString issuerId(const x509name &name, const EVP_PKEY *key);
 	/* The revocation state and CRL number of the objects in memory */
 	static void refresh(const pki_x509 *ca);
 

@@ -60,7 +60,9 @@ class CaDef
 	QStringList keyUsage{};         // contentCommitment normalised
 	SecretField keyPassword{};
 	CrlPolicy crl{};                // the defaults with the file's values
-	QStringList distributionPoints{};
+	/* crl.distribution_points, aia.ca_issuers and aia.ocsp: only the
+	 * kinds the file names (BTD-354) */
+	QMap<enum CaUrls::kind, QStringList> urls{};
 };
 
 /* One profile or policy: from a file, a directory or inline */

@@ -454,10 +454,15 @@ void IssuerState::refresh(const pki_x509 *ca)
 
 QString IssuerState::issuerId(const pki_x509 *ca)
 {
-	QByteArray data = ca->getSubject().rfc4514().simplified()
+	return issuerId(ca->getSubject(), X509_get0_pubkey(ca->getCert()));
+}
+
+QString IssuerState::issuerId(const x509name &name, const EVP_PKEY *key)
+{
+	QByteArray data = name.rfc4514().simplified()
 				.toCaseFolded().toUtf8() + '\0';
 	unsigned char *der = nullptr;
-	int len = i2d_PUBKEY(X509_get0_pubkey(ca->getCert()), &der);
+	int len = i2d_PUBKEY(key, &der);
 	if (len > 0)
 		data.append((const char *)der, len);
 	OPENSSL_free(der);

@@ -30,6 +30,7 @@
 #include "lib/saved_queries.h"
 #include "lib/issuance.h"
 #include "lib/issuance_checks.h"
+#include "lib/issuer_state.h"
 #include "lib/json_report.h"
 #include "lib/pkcs11_accept.h"
 #include "lib/pki_crl.h"
@@ -240,8 +241,9 @@ void unlockCheck(const pki_key *key)
  * private key of the signer, its unlock and the validity cap; the
  * extension checks run only when the certificate is built. Nothing is
  * signed, so the result has no document (review of xca#54). */
-static void planCertificate(CommandContext &ctx, IssuanceSpec &spec)
+static CaUrlNotes planCertificate(CommandContext &ctx, IssuanceSpec &spec)
 {
+	CaUrlNotes notes;
 	AuditParams params;
 	pki_key *signkey = spec.signer ? spec.signer->getRefKey() : spec.key;
 	if (spec.signer && (!signkey || signkey->isPubKey()))
@@ -260,11 +262,14 @@ static void planCertificate(CommandContext &ctx, IssuanceSpec &spec)
 	 * key or issuer to build them with yet */
 	if (spec.request) {
 		const extList built = Database.model<db_x509>()->
-					plannedExtensions(spec);
+					plannedExtensions(spec, &notes);
 		ctx.result->plannedCertificate(spec, &built);
 	} else {
 		ctx.result->plannedCertificate(spec);
+		notes.noCdp = spec.signer && CaUrls::of(spec.signer)
+					.urls(CaUrls::crl).isEmpty();
 	}
+	return notes;
 }
 
 static QList<OptionSpec> keyOptions(const QString &def, bool withFile)
@@ -359,19 +364,34 @@ CaCreated createCa(CommandContext &ctx, const CaExtras &x)
 		e.keyUsage = x.keyUsage;
 	e.keyUsageCritical = true;
 	e.nameConstraints = x.nameConstraints;
-	e.crlDistPoints = x.crlDistPoints;
 	e.netscape = false;
 
-	/* the CRL settings and --out before anything is generated */
+	/* the CRL settings, URLs and --out before anything is generated */
 	CrlPolicy policy = x.hasCrlPolicy ? x.crlPolicy : crlPolicy(o, nullptr);
+	CaUrls urls = x.hasUrls ? x.urls : caUrls(o, CaUrls());
+	bool givenKey = o.has("use-key") || o.has("key-file");
+	if (!givenKey)
+		urls.checkNames(nullptr, x.sameRun);
 	checkOutOptions(ctx, true);
 
 	pki_multi fileItems;
 	spec.key = obtainKey(ctx, spec.name, "ec-p384", &fileItems);
+	if (givenKey && hasCaUrlOptions(o)) {
+		/* another certificate of an issuer the database has shares
+		 * its URLs: a kind that is not given stays */
+		const pki_x509 *same = nullptr;
+		QString id = IssuerState::issuerId(spec.subject,
+						spec.key->getPubKey());
+		for (const pki_x509 *c : Store.getAll<pki_x509>())
+			if (c->countsAsCA() && IssuerState::issuerId(c) == id)
+				same = c;
+		urls = caUrls(o, CaUrls::of(same));
+		urls.checkNames(same);
+	}
 	spec.hashAlgo = hashFrom(o, parent ? parent->getRefKey() : spec.key);
 	ctx.step = QObject::tr("certificate '%1'").arg(spec.name);
 	if (ctx.plan) {
-		planCertificate(ctx, spec);
+		made.notes = planCertificate(ctx, spec);
 		/* rule 7: the empty CRL of the new CA */
 		ctx.result->planned("crl", spec.name);
 		writeOut(ctx, spec.key, "key", spec.name);
@@ -382,12 +402,20 @@ CaCreated createCa(CommandContext &ctx, const CaExtras &x)
 	made.key = spec.key;
 	ownPassword(x, spec.key);
 	keySource(x, parent ? x.signerPassword : x.keyPassword);
-	pki_x509 *cert = Database.model<db_x509>()->newCert(ctx.svc, spec);
+	pki_x509 *cert = Database.model<db_x509>()->newCert(ctx.svc, spec,
+							&made.notes);
 	made.cert = cert;
 	ctx.result->writtenCertificate(cert, spec);
 	if (x.hasCrlPolicy || hasCrlOptions(o)) {
 		ctx.step = QObject::tr("CRL settings of '%1'").arg(spec.name);
 		policy.store(ctx.svc, cert);
+	}
+	if (x.hasUrls || hasCaUrlOptions(o)) {
+		ctx.step = QObject::tr("URLs of '%1'").arg(spec.name);
+		/* again: another process may have added the issuer */
+		if (!x.hasUrls)
+			urls = caUrls(o, CaUrls::of(cert));
+		urls.store(ctx.svc, cert, x.sameRun);
 	}
 	/* rule 7: a new CA issues its empty CRL at once; a CA that is not
 	 * valid now (--not-before in the future, --not-after in the past)
@@ -416,7 +444,10 @@ CaCreated createCa(CommandContext &ctx, const CaExtras &x)
 
 static void cmdInit(CommandContext &ctx)
 {
-	createCa(ctx);
+	CaCreated made = createCa(ctx);
+	warnCaUrls(ctx, made.notes, ctx.opts.value("name",
+			made.cert ? made.cert->getIntName() :
+			ctx.opts.value("cn", ctx.opts.value("subject"))));
 }
 
 /* --- request-cert ----------------------------------------------------- */
@@ -529,13 +560,16 @@ static void cmdSign(CommandContext &ctx)
 	checkOutOptions(ctx, false);
 	ctx.step = QObject::tr("certificate '%1'").arg(spec.name);
 	if (ctx.plan) {
-		planCertificate(ctx, spec);
+		warnCaUrls(ctx, planCertificate(ctx, spec), spec.name);
 		writeOut(ctx, nullptr, "crt", spec.name);
 		reissueIfDue(ctx, ca, CrlPolicy::of(ca));
 		return;
 	}
-	pki_x509 *cert = Database.model<db_x509>()->newCert(ctx.svc, spec);
+	CaUrlNotes notes;
+	pki_x509 *cert = Database.model<db_x509>()->newCert(ctx.svc, spec,
+							&notes);
 	ctx.result->writtenCertificate(cert, spec);
+	warnCaUrls(ctx, notes, cert->getIntName());
 	writeOut(ctx, cert, "crt");
 	/* rule 7: a CRL of the CA past its re-issue point is renewed */
 	reissueIfDue(ctx, ca, CrlPolicy::of(ca));
@@ -617,6 +651,7 @@ static void cmdRenew(CommandContext &ctx)
 			r.newKey ? r.newKey : old->getRefKey());
 
 	QJsonObject renewal;
+	QList<CaUrlNotes> notes;
 	auto ref = [](const pki_x509 *c) {
 		QJsonObject j;
 		j["id"] = c->getSqlItemId().toLongLong();
@@ -639,7 +674,9 @@ static void cmdRenew(CommandContext &ctx)
 		 * carries no document */
 		IssuanceSpec spec = r.issuanceSpec();
 		warnLeftBehind(ctx, old,
-			Database.model<db_x509>()->renew(ctx.svc, { r })[0]);
+			Database.model<db_x509>()->renew(ctx.svc, { r },
+							&notes)[0]);
+		warnCaUrls(ctx, notes[0], r.name);
 		ctx.result->plannedCertificate(spec);
 		renewal["successor"] = QJsonValue();
 		ctx.result->set("renewal", renewal);
@@ -651,11 +688,13 @@ static void cmdRenew(CommandContext &ctx)
 					CrlPolicy::of(spec.signer));
 		return;
 	}
-	pki_x509 *cert = Database.model<db_x509>()->renew(ctx.svc, { r })[0];
+	pki_x509 *cert = Database.model<db_x509>()->renew(ctx.svc, { r },
+							&notes)[0];
 	/* the spec it was issued from, for the cap (validity_capped) */
 	IssuanceSpec spec = r.issuanceSpec();
 	ctx.result->writtenCertificate(cert, spec);
 	warnLeftBehind(ctx, old, cert);
+	warnCaUrls(ctx, notes[0], cert->getIntName());
 	renewal["successor"] = ref(cert);
 	ctx.result->set("renewal", renewal);
 	if (o.has("rekey"))
@@ -953,6 +992,7 @@ void registerCommands(Registry &r)
 			"basicConstraints pathLenConstraint; only when given")),
 	} + keyOptions("ec-p384", false) + validityOptions("P10Y") +
 		crlOptions(QObject::tr("; stored as the CA's setting")) +
+		caUrlOptions(QObject::tr("; stored for the CA, see ca-urls")) +
 		outOptions(true);
 	c.conflicts = QList<QPair<QString, QString> > {
 		{ "cn", "subject" }, { "key", "use-key" },

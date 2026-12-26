@@ -11,6 +11,7 @@
 #include "RevocationList.h"
 #include "lib/audit.h"
 #include "lib/base.h"
+#include "lib/ca_urls.h"
 #include "lib/db_x509.h"
 #include "lib/func.h"
 #include "lib/issuance.h"
@@ -212,10 +213,11 @@ void CertTreeView::renewal(QModelIndexList indexes)
 		/* the failure entries are rolled back with it */
 		AuditFailureCapture capture;
 		QList<pki_x509 *> renewed;
+		QList<CaUrlNotes> notes;
 		try {
 			Transaction;
 			TransThrow();
-			renewed = certs->renew(ctx, specs);
+			renewed = certs->renew(ctx, specs, &notes);
 			if (doRevoke) {
 				foreach(idx, indexes) {
 					oldcert = db_base::fromIndex<pki_x509>(idx);
@@ -241,6 +243,15 @@ void CertTreeView::renewal(QModelIndexList indexes)
 		}
 		for (pki_x509 *newcert : renewed)
 			certs->createSuccess(newcert);
+		/* the URLs of the CA are no silent change (BTD-354) */
+		QStringList replaced;
+		for (int i = 0; i < notes.size(); i++)
+			for (const CaUrlNotes::Replaced &u : notes[i].replaced)
+				replaced << tr("%1 of '%2' has the URLs of the CA now: %3 (before: %4)")
+					.arg(u.extension, renewed[i]->getIntName(),
+						u.now, u.before);
+		if (!replaced.isEmpty())
+			XCA_INFO(replaced.join("\n"));
 	}
 	catch (errorEx &err) {
 		XCA_ERROR(err);

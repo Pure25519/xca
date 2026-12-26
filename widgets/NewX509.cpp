@@ -31,6 +31,7 @@
 #include "Help.h"
 #include "AutomationId.h"
 #include "v3ext.h"
+#include "lib/ca_urls.h"
 #include "lib/x509name.h"
 #include "lib/db_key.h"
 #include "lib/db_x509req.h"
@@ -1161,6 +1162,43 @@ enum NewX509::extension_error NewX509::validateExtensions(QString &result)
 		result += tr("Advanced Tab") + "</center></h2><p>\n";
 		result += el.getHtml("<br>");
 	}
+	/* the URLs of the CA, as db_x509::issue() adds them (BTD-354) */
+	QList<int> fromCa;
+	pki_x509 *urlSigner = pt == x509 && foreignSignRB->isChecked() ?
+				getSelectedSigner() : nullptr;
+	/* another certificate of the signer itself is self-signed */
+	if (urlSigner && EVP_PKEY_eq(X509_get0_pubkey(ctx_cert->getCert()),
+			X509_get0_pubkey(urlSigner->getCert())) == 1 &&
+	    X509_NAME_cmp(X509_get_subject_name(ctx_cert->getCert()),
+			X509_get_subject_name(urlSigner->getCert())) == 0)
+		urlSigner = nullptr;
+	/* a request whose key is not in the database has none here */
+	ign_openssl_error();
+	if (urlSigner) {
+		extList added;
+		try {
+			CaUrls urls = CaUrls::of(urlSigner);
+			CaUrlNotes notes;
+			pki_x509 probe;
+			for (const x509v3ext &e : el_all)
+				probe.addV3ext(e);
+			fromCa = urls.notFromRequest();
+			urls.apply(&probe, false, notes);
+			for (const x509v3ext &e : probe.getV3ext())
+				if (el_all.idxByNid(e.nid()) < 0)
+					added << e;
+		} catch (errorEx &err) {
+			errors += err.getString();
+		}
+		el_all += added;
+		if (added.size() > 0) {
+			if (!result.isEmpty())
+				result += "\n<hr>\n";
+			result += "<h2><center>";
+			result += tr("From the CA") + "</center></h2><p>\n";
+			result += added.getHtml("<br>");
+		}
+	}
 	if (errors.size()) {
 		if (!result.isEmpty())
 			result += "\n<hr>\n";
@@ -1188,11 +1226,22 @@ enum NewX509::extension_error NewX509::validateExtensions(QString &result)
 				merged << m.first;
 		}
 		req_el = getSelectedReq()->getV3ext();
+		QStringList dropped;
 		for (int i=0; i<req_el.count(); i++) {
+			if (fromCa.contains(req_el[i].nid())) {
+				dropped << req_el[i].getObject();
+				continue;
+			}
 			if (merged.contains(req_el[i].nid()))
 				continue;
 			if (ctx_cert && ctx_cert->addV3ext(req_el[i], true))
 				el += req_el[i];
+		}
+		if (!dropped.isEmpty()) {
+			if (!result.isEmpty())
+				result += "\n<hr>\n";
+			result += tr("Not taken from the request, the CA decides: %1")
+				.arg(dropped.join(", ").toHtmlEscaped());
 		}
 	}
 	el_all += el;

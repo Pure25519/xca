@@ -25,6 +25,7 @@
 #include <openssl/objects.h>
 
 #include "lib/audit.h"
+#include "lib/issuer_state.h"
 #include "lib/database_model.h"
 #include "lib/json_report.h"
 #include "lib/pki_crl.h"
@@ -191,7 +192,7 @@ x509name subjectOf(const CaDef &c)
 
 /* What a certificate of the CA was made from; a stored CA whose
  * definition differs in one of conflictMembers needs a new certificate */
-QJsonObject definition(const CaDef &c, const FileDef &f)
+QJsonObject definition(const CaDef &c)
 {
 	QJsonObject d;
 	d["key"] = c.key;
@@ -219,10 +220,6 @@ QJsonObject definition(const CaDef &c, const FileDef &f)
 		d["not_before"] = c.notBefore;
 	if (!c.notAfter.isEmpty())
 		d["not_after"] = c.notAfter;
-	/* the CDP of the certificate: where its parent publishes its CRL */
-	const CaDef *p = f.ca(c.parent);
-	if (p && !p->distributionPoints.isEmpty())
-		d["cdp"] = QJsonArray::fromStringList(p->distributionPoints);
 	if (c.keyPassword.isSet())
 		d["own_password"] = true;
 	/* recorded, not applied: the certificate is made from the members
@@ -234,7 +231,7 @@ QJsonObject definition(const CaDef &c, const FileDef &f)
 
 const QStringList conflictMembers { "key", "cn", "subject", "dn", "parent",
 	"path_len", "name_constraints", "key_usage", "hash", "rsa_padding",
-	"validity", "not_before", "not_after", "cdp", "own_password",
+	"validity", "not_before", "not_after", "own_password",
 	"issued_with" };
 
 /* The assignments of a CA: the member of the file and the BTD-167 kind */
@@ -318,6 +315,8 @@ class Decision
 	 * taken back */
 	QMap<QString, QStringList> assign{}, unassign{};
 	ProfileStore::Document stored{};
+	CaUrls urls{};                  // after the run
+	bool newUrls{};                 // other than the stored ones
 	bool hasRow{};
 };
 
@@ -338,6 +337,9 @@ class Run
 	void issuedWithFits(const CaDef &c);
 	void evaluateDoc(Decision &d);
 	void evaluateCa(Decision &d);
+	void evaluateUrls(Decision &d);
+	void evaluateNames();
+	QList<pki_x509 *> existingCas() const;
 	void applyDoc(Decision &d);
 	void applyCa(Decision &d);
 	QJsonObject entry(const Decision &d) const;
@@ -401,6 +403,9 @@ void Run::record(Decision &d, const serviceError &err)
 	if (!ctx.plan)
 		throw err;
 	d.action = "error";
+	d.changed.clear();
+	d.assign.clear();
+	d.unassign.clear();
 	d.error = QJsonObject();
 	d.error["code"] = err.code;
 	d.error["detail"] = err.getString();
@@ -459,7 +464,11 @@ void Run::evaluate()
 			record(d, err);
 		}
 		decisions << d;
-		if (!ctx.plan || d.action == "skip" || d.action == "error")
+	}
+	evaluateNames();
+	for (const Decision &d : decisions) {
+		if (!ctx.plan || d.kind != "ca" || d.action == "skip" ||
+		    d.action == "error")
 			continue;
 		uncheckedList << unchecked("ca:" + d.id, d.action == "create" ?
 			tr("key generation, the signatures of the certificate "
@@ -476,6 +485,49 @@ void Run::evaluate()
 				"needs a signature for the key of the CA) runs "
 				"only in the real run").arg(d.assign
 				.value("profile").join(", ")));
+	}
+}
+
+QList<pki_x509 *> Run::existingCas() const
+{
+	QList<pki_x509 *> l;
+	for (const Decision &d : decisions)
+		if (d.existing && d.action != "error")
+			l << d.existing;
+	return l;
+}
+
+/* The published file names after the run: those of the CAs of the file among
+ * each other, so that a name can move from one to the other, and against the
+ * other CAs of the database (BTD-354) */
+void Run::evaluateNames()
+{
+	QMap<QString, QString> names;
+	const QList<pki_x509 *> cas = existingCas();
+	for (Decision &d : decisions) {
+		if (d.kind != "ca" || d.action == "skip" || d.action == "error")
+			continue;
+		try {
+			for (enum CaUrls::kind k : { CaUrls::crl, CaUrls::caIssuers }) {
+				for (const QString &u : d.urls.urls(k)) {
+					QString name = CaUrls::published(k, u).name;
+					QString &id = names[name.toLower()];
+					if (id.isEmpty())
+						id = d.id;
+					if (id == d.id)
+						continue;
+					throw serviceError("ca_url_in_use", tr(
+						"the file name %1 of '%2' is "
+						"also one of the CA '%3'")
+						.arg(name, u, id));
+				}
+			}
+			/* other changes of the CA have nothing to do with it */
+			if (d.newUrls)
+				d.urls.checkNames(d.existing, cas);
+		} catch (serviceError &err) {
+			record(d, located(d.pointer, err));
+		}
 	}
 }
 
@@ -521,7 +573,7 @@ void Run::evaluateCa(Decision &d)
 		return;
 	}
 	d.subject = subjectOf(c);
-	d.def = definition(c, f);
+	d.def = definition(c);
 	references(c);
 	issuedWithFits(c);
 	/* rule 1: a CA whose parent (or a CA above it) forbids it by its
@@ -554,6 +606,7 @@ void Run::evaluateCa(Decision &d)
 				tr("RSASSA-PSS signatures are not supported by "
 				"the signing service of this build; use "
 				"pkcs1v15"))), jsonMember(c.pointer, "rsa_padding"));
+		evaluateUrls(d);
 		return;
 	}
 	d.hasRow = true;
@@ -579,11 +632,6 @@ void Run::evaluateCa(Decision &d)
 		if (m == "own_password") {
 			ptr = jsonMember(c.pointer, "key_password");
 			what = "key_password";
-		} else if (m == "cdp") {
-			const CaDef *p = f.ca(c.parent);
-			ptr = jsonMember(jsonMember(p ? p->pointer : c.pointer,
-				"crl"), "distribution_points");
-			what = tr("cdp (crl.distribution_points of the parent)");
 		}
 		auto text = [](const QJsonValue &v) {
 			return v.isUndefined() ? tr("(none)") : compact(v)
@@ -608,6 +656,7 @@ void Run::evaluateCa(Decision &d)
 		/* an invalid stored setting is replaced (BTD-211) */
 		d.changed << "crl";
 	}
+	evaluateUrls(d);
 	/* Assigned is what the file lists and the CA lacks; taken back is
 	 * what an earlier run assigned (its row) and the file no longer
 	 * lists. An assignment made outside bootstrap stays. */
@@ -629,6 +678,87 @@ void Run::evaluateCa(Decision &d)
 		d.changed << k.first;
 	}
 	d.action = d.changed.isEmpty() ? "keep" : "update";
+}
+
+/* The URLs of the CA after the run (BTD-354): what the file names over
+ * what is stored; a kind it does not name stays, [] removes it. New URLs
+ * are an update, the certificates issued before keep the old ones: every
+ * run warns of a sub CA whose certificate differs from what its parent
+ * gives now, until it is renewed */
+void Run::evaluateUrls(Decision &d)
+{
+	const CaDef &c = f.cas[d.ca];
+	CaUrls old;
+	bool damaged = false;
+	try {
+		if (d.existing)
+			old = CaUrls::of(d.existing);
+	} catch (serviceError &err) {
+		/* the values of the file replace a damaged row */
+		if (err.code != "ca_urls_invalid" || c.urls.isEmpty())
+			throw located(c.pointer, err);
+		damaged = true;
+		warningList << qMakePair(err.code, QString("%1: %2").arg(
+				c.pointer, err.getString()));
+	}
+	d.urls = old;
+	for (auto u = c.urls.constBegin(); u != c.urls.constEnd(); ++u)
+		d.urls.set(u.key(), u.value());
+	if (damaged || d.urls.urls(CaUrls::crl) != old.urls(CaUrls::crl))
+		d.changed << "distribution_points";
+	if (damaged || d.urls.urls(CaUrls::caIssuers) !=
+			old.urls(CaUrls::caIssuers) ||
+	    d.urls.urls(CaUrls::ocsp) != old.urls(CaUrls::ocsp))
+		d.changed << "aia";
+	d.newUrls = damaged || d.urls != old;
+	if (!d.existing)
+		d.changed.clear();
+	if (d.urls.urls(CaUrls::crl).isEmpty())
+		warningList << qMakePair(QString("no_cdp"), tr("%1: the CA "
+			"'%2' has no crl.distribution_points, the certificates "
+			"it issues name no CRL").arg(c.pointer, c.id));
+	if (!d.existing || c.parent.isEmpty())
+		return;
+	/* parents come first */
+	for (const Decision &p : decisions) {
+		if (p.kind != "ca" || p.id != c.parent || !p.existing ||
+		    p.action == "error")
+			continue;
+		/* the newest certificate of the sub CA from this parent; a
+		 * cross certificate has the URLs of another CA */
+		const QString issuer = IssuerState::issuerId(p.existing);
+		const pki_x509 *cert = nullptr;
+		for (pki_x509 *g : IssuerState::generations(d.existing)) {
+			const pki_x509 *signer = g->getSigner();
+			if (!signer || IssuerState::issuerId(signer) != issuer)
+				continue;
+			if (!cert || cert->getNotBefore() < g->getNotBefore() ||
+			    (cert->getNotBefore() == g->getNotBefore() &&
+			     cert->getSqlItemId().toLongLong() <
+					g->getSqlItemId().toLongLong()))
+				cert = g;
+		}
+		if (!cert)
+			continue;
+		for (int nid : p.urls.differing(cert)) {
+			QString has = CaUrls::text(cert, nid);
+			warningList << qMakePair(QString("ca_url_outdated"),
+				tr("%1: %2 of the CA '%3' (certificate %4) is "
+				"still %5, its parent '%6' gives %7 now; renew "
+				"it with 'bxc-pki renew %4'").arg(c.pointer,
+				OBJ_nid2sn(nid), c.id,
+				cert->getSqlItemId().toString(),
+				has.isEmpty() ? tr("(none)") : has, c.parent,
+				p.urls.text(nid)));
+		}
+		for (int nid : p.urls.kept(cert))
+			warningList << qMakePair(QString("ca_url_kept"),
+				tr("%1: %2 of the CA '%3' (certificate %4) is "
+				"%5, its parent '%6' has no value; a renewal "
+				"keeps it").arg(c.pointer, OBJ_nid2sn(nid), c.id,
+				cert->getSqlItemId().toString(),
+				CaUrls::text(cert, nid), c.parent));
+	}
 }
 
 bool Run::inFile(const QString &kind, const QString &id) const
@@ -792,6 +922,17 @@ void Run::apply(const AuditParams &params)
 			}
 		}
 		ctx.step.clear();
+		/* the rows as they are now: a kind the file does not name may
+		 * have been changed by another process since evaluateNames() */
+		for (const Decision &d : decisions) {
+			if (!d.newUrls)
+				continue;
+			try {
+				CaUrls::of(d.existing).checkNames(d.existing);
+			} catch (serviceError &err) {
+				throw located(d.pointer, err);
+			}
+		}
 	} });
 }
 
@@ -845,6 +986,23 @@ void Run::applyCa(Decision &d)
 					.arg(ca->getIntName());
 			c.crl.store(ctx.svc, ca);
 		}
+		if (d.changed.contains("distribution_points") ||
+		    d.changed.contains("aia")) {
+			ctx.step = tr("URLs of '%1'").arg(ca->getIntName());
+			/* again in the transaction: another process may have
+			 * changed a kind the file does not name */
+			CaUrls urls;
+			try {
+				urls = CaUrls::of(ca);
+			} catch (serviceError &err) {
+				if (err.code != "ca_urls_invalid")
+					throw;
+			}
+			for (auto u = c.urls.constBegin();
+			     u != c.urls.constEnd(); ++u)
+				urls.set(u.key(), u.value());
+			urls.store(ctx.svc, ca, existingCas());
+		}
 		for (const auto &k : assignmentKinds) {
 			ctx.step = tr("%1 assignment of '%2'").arg(k.second,
 					ca->getIntName());
@@ -880,15 +1038,15 @@ void Run::applyCa(Decision &d)
 		if (!x.parent)
 			throw serviceError("internal_error", tr("the parent "
 				"'%1' was not set up before").arg(parent->id));
-		x.crlDistPoints = parent->distributionPoints.isEmpty() ?
-			QString() : "URI:" + parent->distributionPoints
-						.join(", URI:");
 		x.signerPassword = parent->keyPassword.value;
 	}
 	x.keyUsage = c.keyUsage;
 	x.nameConstraints = nameConstraintsConfig(c.nameConstraints);
 	x.hasCrlPolicy = true;
 	x.crlPolicy = c.crl;
+	x.hasUrls = true;
+	x.urls = d.urls;
+	x.sameRun = existingCas();
 	x.passwords = true;
 	x.keyPassword = c.keyPassword.value;
 	x.defaultPassword = defaultKeySource;
@@ -1106,7 +1264,7 @@ void registerBootstrapCommand(Registry &r)
 		"enrollment, ocsp, publishers, rollover and parent "
 		"\"external\" are\n  reported as skipped. Objects are found "
 		"by their bootstrap id: a second run\n  keeps them; changed "
-		"CRL settings, profiles, policies and the profiles and "
+		"CRL settings, URLs, profiles, policies and the profiles and "
 		"policies\n  assigned to a CA are updates, a change that "
 		"needs a new CA certificate\n  (issued_with included) is "
 		"bootstrap_conflict. One transaction: all or nothing.\n  "

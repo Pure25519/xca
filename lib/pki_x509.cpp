@@ -8,6 +8,7 @@
 
 #include "pki_x509.h"
 #include "issuer_state.h"
+#include "ca_urls.h"
 #include "cert_index.h"
 #include "pki_x509req.h"
 #include "pki_evp.h"
@@ -208,6 +209,17 @@ QSqlError pki_x509::deleteSqlData()
 			e = q.lastError();
 			if (e.isValid())
 				return e;
+		}
+	}
+	/* the URLs are the issuer's (BTD-354): they go with its last
+	 * generation */
+	if (!next.isValid() && countsAsCA()) {
+		try {
+			CaUrls::remove(this);
+		} catch (errorEx &) {
+			return QSqlError(QString(), QObject::tr(
+				"The URLs of the CA could not be deleted"),
+				QSqlError::StatementError);
 		}
 	}
 	SQL_PREPARE(q, "DELETE FROM assignments WHERE owner_type='ca' AND owner=?");

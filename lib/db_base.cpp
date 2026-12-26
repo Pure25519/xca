@@ -6,6 +6,7 @@
  */
 
 #include "db_base.h"
+#include "ca_urls.h"
 #include "issuer_state.h"
 #include "profile_store.h"
 
@@ -858,6 +859,10 @@ DeleteResult db_base::deleteItems(const ServiceContext &ctx,
 				if (heir.isValid() && !(profiles.isEmpty() &&
 							policies.isEmpty()))
 					params.set("ca_id", heir.toLongLong());
+				/* with the last generation the URLs go, too
+				 * (BTD-354) */
+				if (!heir.isValid())
+					CaUrls::deletionParams(ca, params);
 			}
 
 			QList<pki_base *> deps = dependentsOf(pki, &revocations);
