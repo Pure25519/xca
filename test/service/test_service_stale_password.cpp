@@ -87,7 +87,10 @@ class test_service_stale_password : public ServiceTestCase
 	void auditKeyWithStalePassword();
 	void unreadableHash();
 	void keyDuringDumpPrompt();
+	void clipboardAfterCancelledPrompt_data();
 	void clipboardAfterCancelledPrompt();
+	void clipboardEmptyPassword_data();
+	void clipboardEmptyPassword();
 };
 
 void test_service_stale_password::init()
@@ -591,14 +594,23 @@ void test_service_stale_password::keyDuringDumpPrompt()
 	checkDump(dir, 2, dbPassword);
 }
 
-/* PKCS#8 encrypted as clipboard format is written with the database
+/* A clipboard format that says "encrypted" is written with the database
  * password, never with an empty one */
+void test_service_stale_password::clipboardAfterCancelledPrompt_data()
+{
+	QTest::addColumn<int>("id");
+	QTest::newRow("PEM + PKCS#8") << 7;
+	QTest::newRow("PEM encrypted (legacy)") << 21;
+	QTest::newRow("PKCS#8 encrypted") << 28;
+}
+
 void test_service_stale_password::clipboardAfterCancelledPrompt()
 {
+	QFETCH(int, id);
 	reopen("", pw_cancel);
 	pki_evp *key = Store.getAll<pki_evp>().first();
-	const pki_export *format = pki_export::by_id(28);
-	QVERIFY(format && format->match_all(F_PKCS8 | F_PRIVATE | F_CRYPT));
+	const pki_export *format = pki_export::by_id(id);
+	QVERIFY(format && format->match_all(F_PRIVATE | F_CRYPT));
 	pwdialog->expect(dbPassword);    /* to decrypt */
 	pwdialog->expect(dbPassword);    /* to encrypt */
 	BioByteArray b;
@@ -608,6 +620,10 @@ void test_service_stale_password::clipboardAfterCancelledPrompt()
 		(void *)dbPassword);
 	QVERIFY2(pkey, "not encrypted with the database password");
 	EVP_PKEY_free(pkey);
+	QVERIFY2(b.byteArray().contains("ENCRYPTED"),
+		"the private key is not encrypted");
+	if (format->pki_type != asym_key)
+		return;
 
 	/* and its audit entry says so */
 	reopen(dbPassword, pw_ok);
@@ -615,13 +631,30 @@ void test_service_stale_password::clipboardAfterCancelledPrompt()
 	spec.items << Store.getAll<pki_evp>().first();
 	spec.clipboard = true;
 	QString before = Settings["KeyFormat"];
-	Settings["KeyFormat"] = QString::number(28);
+	Settings["KeyFormat"] = QString::number(id);
 	QByteArray text = Database.model<db_key>()->exportItems(ctx, spec);
 	Settings["KeyFormat"] = before;
-	QVERIFY(text.contains("ENCRYPTED PRIVATE KEY"));
+	QVERIFY(text.contains("ENCRYPTED"));
 	AuditEntry e = AuditLog::entries().last();
 	QCOMPARE(e.action, QString("key.export_private"));
 	QCOMPARE(e.params.value("encrypted").toBool(), true);
+}
+
+void test_service_stale_password::clipboardEmptyPassword_data()
+{
+	clipboardAfterCancelledPrompt_data();
+}
+
+void test_service_stale_password::clipboardEmptyPassword()
+{
+	QFETCH(int, id);
+	Database.model<db_key>()->changeDatabasePassword(Passwd(""));
+	pki_evp *key = Store.getAll<pki_evp>().first();
+	BioByteArray b;
+	QCOMPARE(code([&]() {
+		key->pem(b, pki_export::by_id(id), ExportOptions()); }),
+		QString("missing_password"));
+	QVERIFY(!b.byteArray().contains("PRIVATE KEY"));
 }
 
 XCA_SERVICE_TEST_MAIN(test_service_stale_password)

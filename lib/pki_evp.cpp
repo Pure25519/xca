@@ -1148,38 +1148,39 @@ Passwd pki_evp::dumpPassword()
 	return pass;
 }
 
+/* The clipboard text. A format with F_CRYPT, also the one with the
+ * certificate, is encrypted with the database password (BTD-349) */
 bool pki_evp::pem(BioByteArray &b, const pki_export *xport,
 			const ExportOptions &opts)
 {
-	EVP_PKEY *pkey;
+	bool pkcs8 = xport->match_all(F_PKCS8);
 
-	if (xport->match_all(F_PEM | F_PRIVATE)) {
-		pkey = decryptKeyForExport(opts);
-		int ok = PEM_write_bio_PrivateKey_traditional(b, pkey, nullptr,
-						nullptr, 0, nullptr, nullptr);
-		EVP_PKEY_free(pkey);
-		export_check(ok, "PEM_write_bio_PrivateKey_traditional", what());
-	} else if (xport->match_all(F_PKCS8 | F_PRIVATE)) {
-		const EVP_CIPHER *algo = xport->match_all(F_CRYPT) ?
-			EVP_aes_256_cbc() : NULL;
-		pkey = decryptKeyForExport(opts);
-		int ok;
-		try {
-			Passwd passwd;
-			if (algo)
-				passwd = dumpPassword();
-			ok = PEM_write_bio_PrivateKey(b, pkey, algo,
-					 passwd.constUchar(), passwd.size(),
-					 NULL, NULL);
-		} catch (...) {
-			EVP_PKEY_free(pkey);
-			throw;
-		}
-		EVP_PKEY_free(pkey);
-		export_check(ok, "PEM_write_bio_PrivateKey", what());
-	} else
+	if (!xport->match_all(F_PRIVATE) ||
+	    !(pkcs8 || xport->match_all(F_PEM)))
 		return pki_key::pem(b, xport, opts);
 
+	const EVP_CIPHER *algo = xport->match_all(F_CRYPT) ?
+		EVP_aes_256_cbc() : nullptr;
+	EVP_PKEY *pkey = decryptKeyForExport(opts);
+	int ok;
+	try {
+		Passwd passwd;
+		if (algo)
+			passwd = dumpPassword();
+		ok = pkcs8 ?
+			PEM_write_bio_PrivateKey(b, pkey, algo,
+				passwd.constUchar(), passwd.size(),
+				nullptr, nullptr) :
+			PEM_write_bio_PrivateKey_traditional(b, pkey, algo,
+				passwd.constUchar(), passwd.size(),
+				nullptr, nullptr);
+	} catch (...) {
+		EVP_PKEY_free(pkey);
+		throw;
+	}
+	EVP_PKEY_free(pkey);
+	export_check(ok, pkcs8 ? "PEM_write_bio_PrivateKey" :
+			"PEM_write_bio_PrivateKey_traditional", what());
 	return true;
 }
 

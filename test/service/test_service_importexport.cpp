@@ -743,12 +743,12 @@ void test_service_importexport::clipboardPrivateKey()
 }
 
 /* Regression (BTD-34, review of xca#17): key.export_private records
- * whether the private key left encrypted. The clipboard text of
- * CertFormat 7 ("PEM + PKCS#8") holds a traditional, unencrypted PEM key
- * (pki_evp::pem()), the entry said encrypted=true. privateExportAudit
+ * whether the private key left encrypted. privateExportAudit
  * checked the number, the parameter names and the absence of secrets of
  * the entries, not this value, and clipboardPrivateKey used only the key
- * format 20. Likewise a PKCS#12 file with an empty password (accepted
+ * format 20. The clipboard text of CertFormat 7 ("PEM + PKCS#8") held an
+ * unencrypted key although the format says encrypted, and this table took
+ * that for right until BTD-349. Likewise a PKCS#12 file with an empty password (accepted
  * from the password dialog, a password source is never empty) was
  * audited as encrypted=true, although anyone reads the key; no test
  * exported with an empty password.
@@ -758,19 +758,22 @@ void test_service_importexport::clipboardPrivateKey()
  *    4 OpenVPN                 file             no
  *    6 PEM + key               file, clipboard  no
  *    7 PEM + PKCS#8            file             yes (AES-256-CBC)
- *    7 PEM + PKCS#8            clipboard        no
+ *    7 PEM + PKCS#8            clipboard        yes, database password
  *   14 PKCS #12 chain          file             yes
  *   14 PKCS #12 chain          file, empty pw   no
  *   15 PKCS #12                file             yes
  *   15 PKCS #12                file, empty pw   no
  *   20 PEM private             file, clipboard  no
  *   21 PEM encrypted           file             yes (AES-256-CBC)
+ *   21 PEM encrypted           clipboard (*)    yes, database password
  *   22 SSH2 private            file             no
  *   25 DER private             file             no
  *   26 PVK private (RSA, DSA)  file             no
  *   28 PKCS #8 encrypted       file             yes (AES-256-CBC)
+ *   28 PKCS #8 encrypted       clipboard (*)    yes, database password
  *   29 PKCS #8                 file, clipboard  no
  *   50 JSON Web Key private    file             no
+ *  (*) not in the menu, only as a stored setting
  *  7, 21, 28 with an empty password: rejected (missing_password), no
  *   key.export_private
  * Checked with the openssl program: an encrypted key reads with the
@@ -789,16 +792,18 @@ void test_service_importexport::privateExportEncrypted_data()
 	QTest::newRow("6 PEM + key") << true << 6 << false << false << false;
 	QTest::newRow("6 PEM + key, clipboard") << true << 6 << true << false << false;
 	QTest::newRow("7 PEM + PKCS#8") << true << 7 << false << true << false;
-	QTest::newRow("7 PEM + PKCS#8, clipboard") << true << 7 << true << false << false;
+	QTest::newRow("7 PEM + PKCS#8, clipboard") << true << 7 << true << true << false;
 	QTest::newRow("14 PKCS#12 chain") << true << 14 << false << true << false;
 	QTest::newRow("15 PKCS#12") << true << 15 << false << true << false;
 	QTest::newRow("20 PEM private") << false << 20 << false << false << false;
 	QTest::newRow("20 PEM private, clipboard") << false << 20 << true << false << false;
 	QTest::newRow("21 PEM encrypted") << false << 21 << false << true << false;
+	QTest::newRow("21 PEM encrypted, clipboard") << false << 21 << true << true << false;
 	QTest::newRow("22 SSH2 private") << false << 22 << false << false << false;
 	QTest::newRow("25 DER private") << false << 25 << false << false << false;
 	QTest::newRow("26 PVK private") << false << 26 << false << false << false;
 	QTest::newRow("28 PKCS#8 encrypted") << false << 28 << false << true << false;
+	QTest::newRow("28 PKCS#8 encrypted, clipboard") << false << 28 << true << true << false;
 	QTest::newRow("29 PKCS#8") << false << 29 << false << false << false;
 	QTest::newRow("29 PKCS#8, clipboard") << false << 29 << true << false << false;
 	QTest::newRow("50 JWK private") << false << 50 << false << false << false;
@@ -824,7 +829,9 @@ void test_service_importexport::privateExportEncrypted()
 	QFETCH(bool, clipboard);
 	QFETCH(bool, encrypted);
 	QFETCH(bool, emptyPassword);
-	QString passin = QString("env:%1").arg(exportVar);
+	/* the clipboard text is encrypted with the database password */
+	QString passin = clipboard ? QString("pass:%1").arg(dbPassword) :
+				QString("env:%1").arg(exportVar);
 	const pki_export *xport = pki_export::by_id(format);
 
 	importChain();
