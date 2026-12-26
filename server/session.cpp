@@ -101,8 +101,8 @@ qint64 countItems(const QList<enum pki_type> &types)
 			"type IN (%1)").arg(t.join(",")));
 }
 
-/* The bootstrap settings rows of kind ca: bootstrap CA id -> item id of
- * the CA certificate (written by bxc-pki bootstrap) */
+}
+
 QMap<QString, qint64> bootstrapCas()
 {
 	QMap<QString, qint64> cas;
@@ -120,11 +120,13 @@ QMap<QString, qint64> bootstrapCas()
 	return cas;
 }
 
-}
-
 QList<qint64> caItems(const QStringList &ids)
 {
-	QMap<QString, qint64> cas = bootstrapCas();
+	return caItems(ids, bootstrapCas());
+}
+
+QList<qint64> caItems(const QStringList &ids, const QMap<QString, qint64> &cas)
+{
 	QList<qint64> items;
 	for (const QString &id : ids) {
 		pki_x509 *ca = dynamic_cast<pki_x509 *>(
@@ -248,6 +250,67 @@ QJsonObject statusJob(const QString &actor, const CaScope &scope)
 	return status;
 }
 
+/* Whether the last audit entry of the server was written (BTD-163); on the
+ * DB worker only */
+static bool auditWritten = true;
+
+/* A shorter wait for the lock of another process than the connection has. The
+ * pragma is SQLite's; the server opens only SQLite files */
+class ShortBusyTimeout
+{
+	static void set(int ms)
+	{
+		if (QSqlDatabase::database().driverName() != "QSQLITE")
+			return;
+		XSqlQuery q;
+		if (!q.exec(QString("PRAGMA busy_timeout = %1").arg(ms)))
+			qWarning() << "PRAGMA busy_timeout:"
+				<< q.lastError().text();
+	}
+
+  public:
+	explicit ShortBusyTimeout(int ms)
+	{
+		set(ms);
+	}
+	~ShortBusyTimeout()
+	{
+		set(DbTransaction::busyTimeoutMs);
+	}
+	ShortBusyTimeout(const ShortBusyTimeout &) = delete;
+	ShortBusyTimeout &operator=(const ShortBusyTimeout &) = delete;
+};
+
+QJsonObject readyJob()
+{
+	if (!Database.isOpen())
+		throw serviceError("no_database",
+			QObject::tr("No database is open"));
+	/* the probe has given up after two seconds; the requests behind it
+	 * need the worker. Declared first: restored after the transaction */
+	ShortBusyTimeout shortWait(1000);
+	/* the write lock an audit entry needs; waits at most the busy
+	 * timeout while another process holds it. A
+	 * read-only database gets no lock and no error here, read_only tells */
+	Transaction;
+	TransThrow();
+	if (auditWritten) {
+		TransRollback();
+	} else {
+		/* not only the lock: a real write, down to the file */
+		XSqlQuery q;
+		SQL_PREPARE(q, "INSERT INTO settings (key_, value) "
+			"VALUES ('xca_server_ready', '')");
+		execOrThrow(q, "readiness");
+		SQL_PREPARE(q, "DELETE FROM settings WHERE "
+			"key_='xca_server_ready'");
+		execOrThrow(q, "readiness");
+		TransCommitThrow();
+		auditWritten = true;
+	}
+	return QJsonObject{ { "read_only", database_model::read_only } };
+}
+
 QJsonObject appendEntry(const QString &actor, const QString &action,
 		const QString &objectType, const QString &objectId,
 		const QVariantMap &params, const QString &result,
@@ -258,9 +321,19 @@ QJsonObject appendEntry(const QString &actor, const QString &action,
 			QObject::tr("No database is open"));
 	ServiceContext ctx = actor.isEmpty() ? serverContext() :
 			ServiceContext::remoteUser(ServiceContext::rest, actor);
-	AuditEntry e = AuditLog::append(ctx, action, objectType, objectId,
-			AuditParams::fromMap(params), result, errorCode);
-	return QJsonObject{ { "seq", e.seq } };
+	try {
+		AuditEntry e = AuditLog::append(ctx, action, objectType,
+				objectId, AuditParams::fromMap(params), result,
+				errorCode);
+		/* inside the transaction of a caller the entry is written
+		 * with its COMMIT, or lost with it */
+		DbTransaction::onRollback([]() { auditWritten = false; });
+		DbTransaction::afterCommit([]() { auditWritten = true; });
+		return QJsonObject{ { "seq", e.seq } };
+	} catch (...) {
+		auditWritten = false;
+		throw;
+	}
 }
 
 QJsonObject caScopeJob(const QJsonValue &reference, bool issuerOf)

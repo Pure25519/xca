@@ -93,6 +93,18 @@ void DbWorker::run()
 	}
 }
 
+JobResult DbWorker::count(JobResult r)
+{
+	ended[r.state]++;
+	return r;
+}
+
+size_t DbWorker::queued()
+{
+	std::lock_guard<std::mutex> lock(mutex);
+	return queue.size();
+}
+
 void DbWorker::refuse(bool all)
 {
 	std::deque<Task> refused, kept;
@@ -136,15 +148,15 @@ JobResult DbWorker::call(Job job, qint64 timeoutS, bool beyondMax)
 		promise->set_value(done);
 	}, beyondMax);
 	if (r.state != JobResult::done)
-		return r;
+		return count(r);
 	if (timeoutS > 0 && result.wait_for(std::chrono::seconds(timeoutS)) !=
 				std::future_status::ready) {
 		/* the job finishes on the worker; its promise is kept alive
 		 * by the task */
 		r.state = JobResult::timedOut;
-		return r;
+		return count(r);
 	}
-	return result.get();
+	return count(result.get());
 }
 
 JobResult DbWorker::read(Job job, qint64 timeoutS,

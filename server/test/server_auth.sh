@@ -324,7 +324,8 @@ if start a "$WORK/a.json"; then
             case ",$roles," in
             *",$role,"*)
                 case "$op" in
-                getStatus|reloadConfiguration|listObjects|listProfiles|listPolicies|exportIndex|listTokens|exportAudit|verifyAudit)
+                # getHealth, getMetrics: BTD-163
+                getStatus|reloadConfiguration|getHealth|getMetrics|listObjects|listProfiles|listPolicies|exportIndex|listTokens|exportAudit|verifyAudit)
                     expect "$op as $role" "$out" 200 ;;
                 # BTD-156: object 1 of keys may exist or not; p1 does not
                 getObject)
@@ -338,8 +339,9 @@ if start a "$WORK/a.json"; then
             table=$((table + 1))
         done
         # BTD-311: the role limited to ca-a, every CA in the request is ca-b:
-        # only the operations that filter by CA pass (getStatus and the reads
-        # of BTD-156), an object of ca-b is unknown to it (404)
+        # only getHealth (no data) and the operations that filter by CA pass
+        # (getStatus and the reads of BTD-156), an object of ca-b is unknown
+        # to it (404)
         target=/v1$(printf '%s' "$path" | sed -e 's/{collection}/keys/' -e "s/{id}/$ID_B/" \
             -e 's/{profileId}/p1/' -e 's/{policyId}/p1/' -e 's/{slot}/0/' \
             -e 's/{tokenObjectId}/AB/' -e 's/{approvalId}/aaaaaaaaaaaaaaaaaaaaaaaaaa/')
@@ -347,7 +349,7 @@ if start a "$WORK/a.json"; then
         out="$R/t-$op-scoped"
         send "$out" scoped "$method" "$target" "$body" 'If-Match: "1"'
         case ",$roles,:$op" in
-        *",ca_admin,"*:getStatus|*",ca_admin,"*:listObjects|*",ca_admin,"*:listProfiles|*",ca_admin,"*:listPolicies|*",ca_admin,"*:exportIndex)
+        *",ca_admin,"*:getStatus|*",ca_admin,"*:getHealth|*",ca_admin,"*:listObjects|*",ca_admin,"*:listProfiles|*",ca_admin,"*:listPolicies|*",ca_admin,"*:exportIndex)
             expect "$op as ca_admin of ca-a" "$out" 200 ;;
         *",ca_admin,"*:getObject) expect "$op as ca_admin of ca-a" "$out" 404 unknown_reference ;;
         *",ca_admin,"*:getProfile|*",ca_admin,"*:getPolicy)

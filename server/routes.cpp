@@ -4,6 +4,7 @@
  */
 
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <exception>
 #include <functional>
@@ -27,6 +28,7 @@
 #include "connections.h"
 #include "read.h"
 #include "config.h"
+#include "metrics.h"
 #include "session.h"
 #include "tls.h"
 #include "worker.h"
@@ -143,6 +145,7 @@ class Context
 	std::shared_ptr<const ClientCas> cas;
 	RoleHolder &roles;
 	AuthAudit &audit;
+	Metrics &metrics;
 	qint64 timeout;
 	/* a verification of the whole log is queued or running */
 	std::shared_ptr<std::atomic<bool>> verifying{
@@ -577,15 +580,25 @@ void handle(Context &ctx, const Operation &op, const httplib::Request &req,
 	}
 	QMap<QString, QString> params = current.params;
 	current = Current();
-	for (int i = 0; i < 3; i++) {
+	/* the latency of the request per operation (BTD-163), one value also if
+	 * a reload makes it start again; not of one that is not authenticated */
+	const std::chrono::steady_clock::time_point t0 =
+				std::chrono::steady_clock::now();
+	bool old = true;
+	for (int i = 0; i < 3 && old; i++) {
 		Authorized authorized(ctx);
 		run(ctx, authorized, op, params, req, res);
-		if (!authorized.old)
-			return;
+		old = authorized.old;
 	}
-	res.set_header("Retry-After", "1");
-	problem(res, 503, "job_timeout", QObject::tr("The configuration was "
-		"reloaded several times meanwhile; try again later"));
+	if (old) {
+		res.set_header("Retry-After", "1");
+		problem(res, 503, "job_timeout", QObject::tr("The "
+			"configuration was reloaded several times meanwhile; "
+			"try again later"));
+	}
+	if (res.status != 401)
+		ctx.metrics.observe(op.id, std::chrono::duration<double>(
+			std::chrono::steady_clock::now() - t0).count());
 }
 
 void run(Context &ctx, Authorized &authorized, const Operation &op,
@@ -670,6 +683,23 @@ void run(Context &ctx, Authorized &authorized, const Operation &op,
 		answer(res, readFor(ctx, authorized, [=]() {
 			return statusJob(actor, scope);
 		}));
+		return;
+	}
+	if (op.id == "getMetrics") {
+		/* the values of the database on the worker, those of the
+		 * process here (BTD-163) */
+		Metrics *m = &ctx.metrics;
+		JobResult r = readFor(ctx, authorized, [m]() {
+			return QJsonObject{ { "text", m->databaseText() } };
+		});
+		if (r.state != JobResult::done) {
+			answer(res, r);
+			return;
+		}
+		res.status = 200;
+		res.set_content((r.body["text"].toString() +
+			ctx.metrics.processText(ctx.worker)).toStdString(),
+			"text/plain; version=0.0.4; charset=utf-8");
 		return;
 	}
 	if (op.id == "reloadConfiguration") {
@@ -768,17 +798,19 @@ JobResult reloadConfiguration(DbWorker &worker, const Config &config,
 void installRoutes(httplib::Server &srv, DbWorker &worker,
 		const Config &config, const OperationTable &operations,
 		std::shared_ptr<const ClientCas> cas, RoleHolder &roles,
-		AuthAudit &audit)
+		AuthAudit &audit, Metrics &metrics)
 {
 	const Limits limits = config.limits;
 	/* condition 5 of the architecture: every limit explicit */
 	srv.set_payload_max_length(size_t(limits.payloadMaxBytes));
+	srv.set_socket_options(exclusivePort);
 	srv.set_read_timeout(time_t(limits.readTimeoutS), 0);
 	srv.set_write_timeout(time_t(limits.writeTimeoutS), 0);
 	srv.set_keep_alive_max_count(size_t(limits.keepAliveMaxCount));
 
 	std::shared_ptr<Context> ctx(new Context{ worker, config,
-		operations, cas, roles, audit, limits.jobTimeoutS });
+		operations, cas, roles, audit, metrics,
+		limits.jobTimeoutS });
 
 	srv.set_pre_routing_handler([ctx, limits](const httplib::Request &req,
 					httplib::Response &res) {

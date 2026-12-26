@@ -366,17 +366,17 @@ JobResult AuthAudit::write(const QString &actor, const QString &action,
 		if (r.state != JobResult::queueFull ||
 		    action != AuditLog::actionAuthDenied)
 			lost(r);
-		return r;
+		return wait ? worker.count(r) : r;
 	}
 	if (!wait)
 		return r;
 	if (written.wait_for(std::chrono::seconds(timeoutS)) ==
 				std::future_status::ready)
-		return written.get();
+		return worker.count(written.get());
 	JsonReport::write(stderr, QJsonObject{
 		{ "event", "audit_entry_delayed" }, { "entry", entry } });
 	r.state = JobResult::timedOut;
-	return r;
+	return worker.count(r);
 }
 
 JobResult AuthAudit::login(const Identity &identity, const QString &peer)

@@ -65,6 +65,8 @@ class DbWorker: public QThread
 	bool stopping{};
 	/* the thread id of the worker, for on_worker */
 	static thread_local bool onWorker;
+	/* how the calls ended, per JobResult::state (BTD-163 metrics) */
+	std::atomic<qint64> ended[5]{};
 
 	void run() override;
 	/* Finishes the tasks of queue that keep is not set for, or all, as
@@ -100,6 +102,16 @@ class DbWorker: public QThread
 	 * to keep, lets the running job finish, runs these and last on the
 	 * worker and waits for the end of the thread. Returns the result of last. */
 	JobResult shutdown(Job last);
+	/* The jobs waiting in the queue (BTD-163 metrics) */
+	size_t queued();
+	/* Counts r as the result of a call and returns it; also for a caller
+	 * of submit() that waits for the result itself */
+	JobResult count(JobResult r);
+	/* The calls that ended in state (BTD-163 metrics) */
+	qint64 calls(enum JobResult::state state) const
+	{
+		return ended[state].load();
+	}
 	/* true on the worker thread */
 	static bool isWorkerThread()
 	{

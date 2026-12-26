@@ -9,6 +9,7 @@
 
 #include <QJsonObject>
 #include <QList>
+#include <QMap>
 #include <QJsonValue>
 #include <QString>
 #include <QStringList>
@@ -41,6 +42,8 @@ class CaScope
  * certificate of it counts, also a renewed one the row does not name. A CA
  * whose certificate of the row was deleted has none. */
 QList<qint64> caItems(const QStringList &ids);
+/* The same with cas, the bootstrapCas() the caller has already */
+QList<qint64> caItems(const QStringList &ids, const QMap<QString, qint64> &cas);
 /* GET /v1/status: database, schema versions, object counts, the CA scope
  * and whether it ran on the DB worker; actor is the caller. For a scope of
  * some CAs (BTD-311) the counts are those of their CA certificates, the
@@ -63,6 +66,15 @@ QJsonObject appendEntry(const QString &actor, const QString &action,
  * (caItems()). Throws unknown_reference or
  * ambiguous_reference. */
 QJsonObject caScopeJob(const QJsonValue &reference, bool issuerOf);
+/* The bootstrap settings rows of kind ca: bootstrap CA id -> item id of
+ * the CA certificate (written by bxc-pki bootstrap) */
+QMap<QString, qint64> bootstrapCas();
+/* GET /ready (BTD-163): takes and gives back the write lock an audit entry
+ * needs and answers {read_only}. If the last audit entry of the server
+ * (appendEntry) was lost, it also commits a write that leaves nothing
+ * behind. Throws when the database is not open, cannot be written, or
+ * another process holds its lock for more than a second */
+QJsonObject readyJob();
 /* server.stop, then the database is closed, also when the entry fails;
  * throws its error then. Nothing without an open database. */
 QJsonObject closeSession();

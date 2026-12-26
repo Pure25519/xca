@@ -868,8 +868,9 @@ QStringList IssuerState::sync(const ServiceContext &ctx, pki_x509 *ca,
 			QString object = itemId(certs.value(hex));
 			if (!have[i].contains(hex)) {
 				insertRow(caId, winner);
+				/* the rows after the first are copies of it */
 				auditRevoke(log, caId, hex, winner, object,
-					want[hex].from);
+					touched ? "sibling" : want[hex].from);
 				touched = true;
 			} else if (differ &&
 				   !have[i][hex].rev().identical(winner)) {
