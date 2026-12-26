@@ -150,6 +150,7 @@ class test_service_importexport : public ServiceTestCase
 	void pkcs7ChainRoundTrip();
 	void privateExportAudit();
 	void clipboardPrivateKey();
+	void clipboardEncryptedKeys();
 	void privateExportEncrypted_data();
 	void privateExportEncrypted();
 	void crlImportAuditsRevocations();
@@ -742,16 +743,71 @@ void test_service_importexport::clipboardPrivateKey()
 #endif
 }
 
+/* "PEM + PKCS#8" for several certificates (BTD-349): every key type, and
+ * a key with a password of its own, ends under the database password */
+void test_service_importexport::clipboardEncryptedKeys()
+{
+	db_key *model = Database.model<db_key>();
+	pki_x509 *ca = rsaCa();
+	QVERIFY(ca);
+	QList<pki_key *> keys;
+	for (const char *type : { "EC:prime256v1", "Ed25519", "ML-DSA-65" }) {
+		keys << newKey(type, type);
+		QVERIFY2(keys.last(), type);
+	}
+	pwdialog->expect("BTD349-own-pass");
+	model->setOwnPass(model->index(keys[0]), pki_key::ptPrivate);
+	QCOMPARE(keys[0]->getOwnPass(), pki_key::ptPrivate);
+
+	ExportSpec spec;
+	spec.clipboard = true;
+	for (pki_key *key : keys) {
+		spec.items << certFor(key, ca);
+		QVERIFY(spec.items.last());
+	}
+	Settings["CertFormat"] = QString::number(7);
+	pwdialog->expect("BTD349-own-pass");
+	QByteArray text = Database.model<db_x509>()->exportItems(ctx, spec);
+
+	QCOMPARE(text.count("-----BEGIN CERTIFICATE-----"), keys.size());
+	QCOMPARE(text.count("-----BEGIN ENCRYPTED PRIVATE KEY-----"),
+		keys.size());
+	QCOMPARE(text.count("PRIVATE KEY-----"), 2 * keys.size());
+	BIO *b = BIO_new_mem_buf(text.constData(), text.size());
+	QStringList read, expected;
+	for (pki_key *key : keys) {
+		expected << publicPem(key);
+		X509_SIG *sig = PEM_read_bio_PKCS8(b, nullptr, nullptr, nullptr);
+		PKCS8_PRIV_KEY_INFO *p8 = sig ? PKCS8_decrypt(sig, dbPassword,
+						strlen(dbPassword)) : nullptr;
+		EVP_PKEY *pkey = p8 ? EVP_PKCS82PKEY(p8) : nullptr;
+		BioByteArray pub;
+		if (pkey)
+			PEM_write_bio_PUBKEY(pub, pkey);
+		read << QString::fromLatin1(pub.byteArray());
+		EVP_PKEY_free(pkey);
+		PKCS8_PRIV_KEY_INFO_free(p8);
+		X509_SIG_free(sig);
+	}
+	BIO_free(b);
+	QCOMPARE(read, expected);
+
+	QList<AuditEntry> exported = entries("key.export_private");
+	QCOMPARE(exported.size(), keys.size());
+	for (const AuditEntry &e : exported)
+		QCOMPARE(e.params.value("encrypted").toBool(), true);
+}
+
 /* Regression (BTD-34, review of xca#17): key.export_private records
  * whether the private key left encrypted. privateExportAudit
  * checked the number, the parameter names and the absence of secrets of
  * the entries, not this value, and clipboardPrivateKey used only the key
  * format 20. The clipboard text of CertFormat 7 ("PEM + PKCS#8") held an
  * unencrypted key although the format says encrypted, and this table took
- * that for right until BTD-349. Likewise a PKCS#12 file with an empty password (accepted
- * from the password dialog, a password source is never empty) was
- * audited as encrypted=true, although anyone reads the key; no test
- * exported with an empty password.
+ * that for right until BTD-349. Likewise a PKCS#12 file with an empty
+ * password (accepted from the password dialog, a password source is never
+ * empty) was audited as encrypted=true, although anyone reads the key; no
+ * test exported with an empty password.
  *
  * Every private key format, as written and as audited:
  *   format                     target           encrypted

@@ -96,8 +96,8 @@ Certificate Export
 
 .. include:: export-x509-clp.rst
 
-  The private key of the format *PEM + PKCS#8* is encrypted with the
-  password of the database.
+The private key of the format *PEM + PKCS#8* is encrypted with the
+password of the database.
 
 - **File:** Export to external file.
   The filename can be selected in the export dialog and the Export format:
