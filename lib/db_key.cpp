@@ -75,14 +75,17 @@ pki_base *db_key::newPKI(enum pki_type type)
 
 QList<pki_key *> db_key::getAllKeys()
 {
-	return Store.sqlSELECTpki<pki_key>("SELECT item from public_keys");
+	return Store.sqlSELECTpki<pki_key>("SELECT item from public_keys" +
+			IndexCheck::avoidIndex());
 }
 
 QList<pki_key *> db_key::getUnusedKeys()
 {
+	QString raw = IndexCheck::avoidIndex();
 	return Store.sqlSELECTpki<pki_key>(
-		"SELECT public_keys.item FROM public_keys "
-		"LEFT OUTER JOIN x509super ON x509super.pkey= public_keys.item "
+		"SELECT public_keys.item FROM public_keys" + raw +
+		" LEFT OUTER JOIN x509super" + raw +
+		" ON x509super.pkey= public_keys.item "
 		"WHERE x509super.item IS NULL");
 }
 
@@ -110,7 +113,8 @@ void db_key::inToCont(pki_base *pki)
 	pki_key *key = static_cast<pki_key*>(pki);
 	unsigned hash = key->hash();
 	QList<pki_x509super*> items = Store.sqlSELECTpki<pki_x509super>(
-		"SELECT item FROM x509super WHERE pkey IS NULL AND key_hash=?",
+		"SELECT item FROM x509super" + IndexCheck::avoidIndex() +
+		" WHERE pkey IS NULL AND key_hash=?",
 		QList<QVariant>() << QVariant(hash));
 	XSqlQuery q;
 	SQL_PREPARE(q, "UPDATE x509super" + IndexCheck::avoidIndex() +
@@ -166,7 +170,7 @@ pki_key *db_key::insertKey(pki_key *lkey, pki_key *oldkey)
 		lkey->setIntName(oldkey->getIntName());
 		/* part of the import, which audits it (outcome completed).
 		 * A deletion, as deleteItems() (BTD-372) */
-		IndexCheck::refuse(XSqlQuery::programTables());
+		IndexCheck::gateDeletion();
 		removeItem(oldkey);
 	}
 	return dynamic_cast<pki_key *>(insertPKI(lkey));

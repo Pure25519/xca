@@ -285,7 +285,8 @@ report cannot tell the cause: a time without the password, deleted checkpoints, 
 before BTD-351 also a bulk writer or, before BTD-133, an interval above 100. Entries counted in
 `own_entries` are no gap.
 
-`--audit-verify` compares the audit log, the audit keys and the revocations only. Changed rows of
+`--audit-verify` compares the audit log, the audit keys and the revocations, and checks the tables
+for damaged indexes and triggers (see "Damaged indexes and triggers"). Changed rows of
 policies, profiles, assignments, settings and certificates are not reported.
 
 The revocations are read from the table itself, not through an index (BTD-371). A row that XCA cannot
@@ -333,25 +334,40 @@ While it stays:
 
 - no certificate, request or CRL is signed if the finding concerns a table that decides what is
   signed (`certs`, `x509super`, `authority`, `revocations`, `private_keys`, `tokens`, `settings`;
-  for certificates also `policies`, `profiles`, `issued_profiles`)
-- nothing can be deleted, no filter column, issuer state or key re-encryption is written, and the
-  file is not vacuumed
+  for certificates also `policies`, `profiles`, `issued_profiles`, `assignments`). A request is
+  refused only for `private_keys`, `tokens` and a finding of the whole file (a trigger). Damage in
+  another table only warns and refuses deletions
+- nothing can be deleted (objects, saved queries, profiles and policies), no filter column, issuer
+  state or key re-encryption is written, and the file is not vacuumed
 - `xca-server` does not start
 
-What another program commits while the database is open is checked before the next signature.
+What another program commits while the database is open is checked before the next signature or
+deletion. While a problem is known, XCA reads without the indexes.
 
-Repair by hand, with the database closed everywhere and a copy of the file:
+Repair by hand. Close the database everywhere and work on a copy of the file. The commands are
+for the `sqlite3` shell; its defensive mode has to be off for them.
 
-- a trigger: `sqlite3 pki.xdb 'DROP TRIGGER "name"'`, with the name of the warning
+- a trigger: `sqlite3 pki.xdb 'DROP TRIGGER "name"'`, with the name of the warning. If the finding
+  stays, the trigger is stored in a form that `DROP TRIGGER` leaves alone. This removes every
+  trigger (the program creates none):
+
+      sqlite3 pki.xdb ".dbconfig defensive off" "PRAGMA writable_schema=ON" "DELETE FROM sqlite_master WHERE lower(type)='trigger'"
+
 - a duplicate that `REINDEX` refuses (`UNIQUE constraint failed: <table>.<columns>`): list the rows
-  with `SELECT rowid, * FROM <table> NOT INDEXED ORDER BY <columns>`, delete the wrong one with
-  `DELETE FROM <table> NOT INDEXED WHERE rowid = <number>` and open the database with its password
-- anything else: restore a backup
+  with `sqlite3 pki.xdb "SELECT rowid, * FROM <table> NOT INDEXED ORDER BY <columns>"` and compare
+  both rows of the pair before you delete one. A finding `row N missing from index` names the row the
+  index does not know, which need not be the wrong one. Delete the wrong row with
+
+      sqlite3 pki.xdb ".dbconfig defensive off" "PRAGMA writable_schema=ON" "DELETE FROM <table> NOT INDEXED WHERE rowid = <number>"
+
+  and open the database with its password.
+- anything else: restore a backup. An index that another program added to a table of XCA and that
+  `REINDEX` cannot build has to be dropped.
 
 `--audit-verify` checks the tables, too, and repairs nothing: a finding makes the report not ok
 (`reason` `database_index` unless the log itself is broken), `index_findings` holds the first ten as
 `table: message` and `index_findings_total` their number. A check that cannot run is an error of the
-verification. An audit check writes nothing to the database.
+verification. `--audit-verify` writes nothing to the database.
 
 Not covered: what the indexes say is compared with the tables, not the tables with anything else. A
 deleted or changed row stays deleted or changed; the revocations are compared by `--audit-verify`.
@@ -408,8 +424,8 @@ database host, e.g. with the exports.
 **Extra > Verify audit log** (`act_extra_verifyAudit`) runs the same `AuditLog::verify()` as
 `--audit-verify` and shows its report: result, entries, first entry not anchored, reason, valid
 checkpoints with the last one and its hash, entries not signed in time (`checkpoint_gaps`),
-unanchored entries, audit keys, adopted entries, unaudited revocations and the revocation state
-mismatches. The fields "Pinned audit key ids" and "Minimum checkpoint" are the trust anchor of
+unanchored entries, audit keys, adopted entries, unaudited revocations, the findings of the table
+check (`index_findings`) and the revocation state mismatches. The fields "Pinned audit key ids" and "Minimum checkpoint" are the trust anchor of
 `--audit-key` and `--audit-min-checkpoint`; **Verify** runs the check again with them, and "Pinned
 checkpoint" says whether only the number was pinned. When verify reports `checkpoint_missing`,
 **Adopt unanchored entries** does what `--audit-adopt` does, after a question that names the number

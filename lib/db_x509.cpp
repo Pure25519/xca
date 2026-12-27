@@ -82,8 +82,8 @@ void db_x509::loadContainer()
 		if (!revoked.contains(key))
 			revoked.insert(key, x509rev(q.record(), 1));
 	}
-	SQL_PREPARE(q, "SELECT item, issuer FROM certs "
-			"WHERE issuer is NOT NULL");
+	SQL_PREPARE(q, "SELECT item, issuer FROM certs" +
+			IndexCheck::avoidIndex() + " WHERE issuer is NOT NULL");
 	execOrThrow(q);
 	while (nextOrThrow(q)) {
 		pki_base *root = treeItem;
@@ -167,16 +167,13 @@ pki_base *db_x509::newPKI(enum pki_type type)
 QList<pki_x509 *> db_x509::getAllIssuers()
 {
 	/* Select X509 CA certificates with available private key */
-	return Store.sqlSELECTpki<pki_x509>(
-		"SELECT x509super.item FROM x509super "
-		"JOIN private_keys ON x509super.pkey = private_keys.item "
-		"JOIN certs ON certs.item = x509super.item "
-		"WHERE certs.ca=1") +
-		Store.sqlSELECTpki<pki_x509>(
-		"SELECT x509super.item FROM x509super "
-		"JOIN tokens ON x509super.pkey = tokens.item "
-		"JOIN certs ON certs.item = x509super.item "
-		"WHERE certs.ca=1");
+	QString raw = IndexCheck::avoidIndex();
+	QString from = "SELECT x509super.item FROM x509super" + raw +
+		" JOIN %1" + raw + " ON x509super.pkey = %1.item "
+		"JOIN certs" + raw + " ON certs.item = x509super.item "
+		"WHERE certs.ca=1";
+	return Store.sqlSELECTpki<pki_x509>(from.arg("private_keys")) +
+		Store.sqlSELECTpki<pki_x509>(from.arg("tokens"));
 }
 
 void db_x509::remFromCont(pki_base *pki)
@@ -256,8 +253,9 @@ void db_x509::inToCont(pki_base *pki)
 	/* Search for another certificate (name and key)
 	 * and use its childs if we are newer */
 	items = Store.sqlSELECTpki<pki_x509>(
-		"SELECT x509super.item FROM x509super "
-		"JOIN certs ON certs.item = x509super.item "
+		"SELECT x509super.item FROM x509super" +
+		IndexCheck::avoidIndex() + " JOIN certs" +
+		IndexCheck::avoidIndex() + " ON certs.item = x509super.item "
 		"WHERE certs.ca=1 AND x509super.subj_hash=? "
 		"AND x509super.key_hash=?",
 			QList<QVariant>() << namehash << pubhash);
@@ -323,7 +321,8 @@ void db_x509::inToCont(pki_base *pki)
 
 	/* Update CRLs */
 	QList<pki_crl *> crls = Store.sqlSELECTpki<pki_crl>(
-			"SELECT item FROM crls WHERE iss_hash=?",
+			"SELECT item FROM crls" + IndexCheck::avoidIndex() +
+			" WHERE iss_hash=?",
 			QList<QVariant>() << namehash);
 	SQL_PREPARE(q, "UPDATE crls" + IndexCheck::avoidIndex() +
 			" SET issuer=? WHERE item=?");
@@ -367,10 +366,12 @@ void db_x509::writeIndex(const QString &fname, bool hierarchy) const
 				.arg(fname));
 		}
 		QList<pki_x509*> issuers = Store.sqlSELECTpki<pki_x509>(
-			"SELECT DISTINCT issuer FROM certs WHERE issuer != item");
+			"SELECT DISTINCT issuer FROM certs" +
+			IndexCheck::avoidIndex() + " WHERE issuer != item");
 		foreach(pki_x509 *ca, issuers) {
 			QList<pki_x509*> certs = Store.sqlSELECTpki<pki_x509>(
-				"SELECT item FROM certs WHERE issuer=?",
+				"SELECT item FROM certs" + IndexCheck::avoidIndex() +
+				" WHERE issuer=?",
 				QList<QVariant>()<<QVariant(ca->getSqlItemId()));
 			StagedFile::writeWith(dir + ca->getUnderlinedName() +
 				".txt", false, true, [&](QIODevice &file) {
@@ -379,7 +380,8 @@ void db_x509::writeIndex(const QString &fname, bool hierarchy) const
 		}
 	} else {
 		QList<pki_x509*> certs = Store.sqlSELECTpki<pki_x509>(
-					"SELECT item FROM certs");
+					"SELECT item FROM certs" +
+					IndexCheck::avoidIndex());
 		/* staged: a failed write keeps an old index (BTD-139) */
 		StagedFile::writeWith(fname, false, true,
 			[&](QIODevice &file) { writeIndex(file, certs); });
@@ -423,7 +425,8 @@ bool db_x509::serialInUse(pki_x509 *signer, const a1int &serial)
 		return true;
 
 	XSqlQuery q;
-	SQL_PREPARE(q, "SELECT COUNT(*) FROM certs WHERE issuer=? AND serial=?");
+	SQL_PREPARE(q, "SELECT COUNT(*) FROM certs" + IndexCheck::avoidIndex() +
+			" WHERE issuer=? AND serial=?");
 	q.bindValue(0, signer->getSqlItemId());
 	q.bindValue(1, serial.toHex());
 	q.exec();

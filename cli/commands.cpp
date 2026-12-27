@@ -233,6 +233,7 @@ void unlockCheck(const pki_key *key)
 {
 	/* the run refuses every signature then, and so does its plan */
 	database_model::refuseIncomplete();
+	IndexCheck::refuse({ "private_keys", "tokens" });
 	if (!key)
 		return;
 	EVP_PKEY *pkey = key->decryptKey();

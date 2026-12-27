@@ -621,8 +621,8 @@ static AuditEntry headEntry()
 	XSqlQuery q;
 	AuditEntry e;
 
-	SQL_PREPARE(q, "SELECT seq, hash FROM audit_log "
-			"ORDER BY seq DESC LIMIT 1");
+	SQL_PREPARE(q, "SELECT seq, hash FROM audit_log" + IndexCheck::avoidIndex() +
+			" ORDER BY seq DESC LIMIT 1");
 	q.exec();
 	throwOnError(q);
 	if (q.next()) {
@@ -867,8 +867,8 @@ static qint64 lastCheckpointSeq(qint64 head, int *interval = nullptr)
 {
 	XSqlQuery q;
 
-	SQL_PREPARE(q, "SELECT seq, params FROM audit_log WHERE action=? "
-			"AND seq<=? ORDER BY seq DESC LIMIT 1");
+	SQL_PREPARE(q, "SELECT seq, params FROM audit_log" + IndexCheck::avoidIndex() +
+			" WHERE action=? AND seq<=? ORDER BY seq DESC LIMIT 1");
 	q.bindValue(0, QString(AuditLog::actionCheckpoint));
 	q.bindValue(1, head);
 	q.exec();
@@ -1244,8 +1244,8 @@ QVariantMap AuditLog::lastParams(const QString &action)
 	XSqlQuery q;
 	QVariantMap params;
 
-	SQL_PREPARE(q, "SELECT params FROM audit_log WHERE action=? "
-			"ORDER BY seq DESC LIMIT 1");
+	SQL_PREPARE(q, "SELECT params FROM audit_log" + IndexCheck::avoidIndex() +
+			" WHERE action=? ORDER BY seq DESC LIMIT 1");
 	q.bindValue(0, action);
 	q.exec();
 	throwOnError(q);
@@ -1303,7 +1303,8 @@ static qint64 unanchoredTail(qint64 entries, qint64 anchored, qint64 baseline)
 static qint64 entryCount()
 {
 	XSqlQuery q;
-	SQL_PREPARE(q, "SELECT COUNT(*) FROM audit_log");
+	SQL_PREPARE(q, "SELECT COUNT(*) FROM audit_log" +
+			IndexCheck::avoidIndex());
 	q.exec();
 	throwOnError(q);
 	return q.next() ? q.value(0).toLongLong() : 0;
@@ -1597,7 +1598,8 @@ static bool anyAuditKey()
 {
 	XSqlQuery q;
 
-	SQL_PREPARE(q, "SELECT 1 FROM audit_keys LIMIT 1");
+	SQL_PREPARE(q, "SELECT 1 FROM audit_keys" + IndexCheck::avoidIndex() +
+			" LIMIT 1");
 	q.exec();
 	throwOnError(q);
 	return q.next();

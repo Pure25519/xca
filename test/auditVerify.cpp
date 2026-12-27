@@ -120,6 +120,26 @@ void test_main::auditVerifyIntactAndBroken()
 		cp->setText(seq + ":" + QString(64, '0'));
 		press(dlg, "btn_verify");
 		QCOMPARE(value(dlg, "reason"), QString("checkpoint_replaced"));
+
+		/* indexes and triggers (BTD-372) */
+		cp->clear();
+		QVERIFY(q.exec("CREATE TRIGGER btd372 AFTER DELETE ON items "
+			"BEGIN SELECT 1; END"));
+		press(dlg, "btn_verify");
+		QCOMPARE(value(dlg, "ok"), QString("Failed"));
+		QVERIFY2(value(dlg, "indexFindings").contains("btd372"),
+			CCHAR(value(dlg, "indexFindings")));
+		QVERIFY(q.exec("DROP TRIGGER btd372"));
+		press(dlg, "btn_verify");
+		QCOMPARE(value(dlg, "ok"), QString("OK"));
+		QCOMPARE(value(dlg, "indexFindings"), QString("none"));
+
+		/* a check that did not run shows no earlier result */
+		cp->setText("x");
+		press(dlg, "btn_verify");
+		QCOMPARE(value(dlg, "ok"), QString("Failed"));
+		QCOMPARE(value(dlg, "entries"), QString());
+		QCOMPARE(value(dlg, "indexFindings"), QString());
 		press(dlg, "btn_close");
 	} catch (errorEx &err) {
 		QVERIFY2(false, CCHAR(err.getString()));

@@ -430,7 +430,8 @@ QSqlError pki_key::insertSqlData()
 	XSqlQuery q;
 	QList<pki_x509super*> list;
 
-	SQL_PREPARE(q, "SELECT item FROM x509super WHERE key_hash=? AND "
+	SQL_PREPARE(q, "SELECT item FROM x509super" + IndexCheck::avoidIndex() +
+			" WHERE key_hash=? AND "
 			"pkey IS NULL");
 	q.bindValue(0, myhash);
 	q.exec();

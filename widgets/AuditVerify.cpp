@@ -174,6 +174,13 @@ void AuditVerify::verify()
 				"<seq> or <seq>:<hash>").arg(checkpoint));
 		display(AuditLog::verify(pins));
 	} catch (errorEx &err) {
+		/* not the result of the check before (BTD-372) */
+		result = AuditVerifyResult();
+		for (QLabel *value : values)
+			value->clear();
+		values["ok"]->setText(tr("Failed"));
+		mismatches->setRowCount(0);
+		adoptButton->setVisible(false);
 		XCA_ERROR(err);
 	}
 }

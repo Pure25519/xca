@@ -419,6 +419,13 @@ QSqlError database_model::initSqlDB()
 		}
 	}
 
+	/* an audit check writes nothing: the commit would stamp the rows
+	 * that have no stamp (BTD-372). An older schema is refused above */
+	if (existing && refuse_schema_upgrade) {
+		TransRollback();
+		return QSqlError();
+	}
+
 	for (;;) {
 		i = XSqlQuery::schemaVersion();
 		if (i >= ARRAY_SIZE(schemas))
@@ -906,7 +913,8 @@ void database_model::timerEvent(QTimerEvent *event)
 	if (event->timerId() != dbTimer)
 		return;
 	XSqlQuery q;
-	SQL_PREPARE(q, "SELECT MAX(stamp) from items");
+	SQL_PREPARE(q, "SELECT MAX(stamp) from items" +
+			IndexCheck::avoidIndex());
 	q.exec();
 	bool found = q.first();
 	/* a read that fails changes nothing: the next tick asks again
@@ -922,7 +930,8 @@ void database_model::timerEvent(QTimerEvent *event)
 	q.finish();
 
 	if (stamp > DbTransaction::DatabaseStamp) {
-		SQL_PREPARE(q, "SELECT DISTINCT type FROM items WHERE stamp=?");
+		SQL_PREPARE(q, "SELECT DISTINCT type FROM items" +
+				IndexCheck::avoidIndex() + " WHERE stamp=?");
 		q.bindValue(0, stamp);
 		q.exec();
 

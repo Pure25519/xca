@@ -111,8 +111,9 @@ void db_crl::inToCont(pki_base *pki)
 	QList<pki_x509 *> items;
 
 	items = Store.sqlSELECTpki<pki_x509>(
-		"SELECT x509super.item FROM x509super "
-		"JOIN certs ON certs.item = x509super.item "
+		"SELECT x509super.item FROM x509super" +
+		IndexCheck::avoidIndex() + " JOIN certs" +
+		IndexCheck::avoidIndex() + " ON certs.item = x509super.item "
 		"WHERE x509super.subj_hash=? AND certs.ca=1",
 			QList<QVariant>() << QVariant(hash));
 	foreach(pki_x509 *x, items) {

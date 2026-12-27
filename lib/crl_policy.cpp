@@ -16,6 +16,7 @@
 
 #include "audit.h"
 #include "exception.h"
+#include "index_check.h"
 #include "pki_crl.h"
 #include "pki_x509.h"
 #include "sql.h"
@@ -177,7 +178,8 @@ void CrlPolicy::storeIn(const ServiceContext &ctx, pki_x509 *ca) const
 	q.exec();
 	if (q.lastError().isValid())
 		throwSqlError(q.lastError(), what);
-	SQL_PREPARE(q, "UPDATE authority SET crlDays=? WHERE item=?");
+	SQL_PREPARE(q, "UPDATE authority" + IndexCheck::avoidIndex() +
+			" SET crlDays=? WHERE item=?");
 	q.bindValue(0, days);
 	q.bindValue(1, ca->getSqlItemId());
 	AffectedItems(ca->getSqlItemId());

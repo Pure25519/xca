@@ -79,7 +79,8 @@ QString pki_x509::getMsg(msg_type msg, int n) const
 void pki_x509::resetX509ReqCount() const
 {
 	QList<pki_x509req *> reqs = Store.sqlSELECTpki<pki_x509req>(
-		"SELECT item FROM x509super LEFT JOIN items ON items.id = x509super.item "
+		"SELECT item FROM x509super" + IndexCheck::avoidIndex() +
+		" LEFT JOIN items ON items.id = x509super.item "
 		"WHERE key_hash=? AND items.type=?",
 		QList<QVariant>() << QVariant(pubHash()) << QVariant(x509_req));
 
@@ -298,8 +299,9 @@ pki_x509 *pki_x509::searchIssuer() const
 
 	hash = getIssuerName().hashNum();
 	/* Select X509 CA certificates with subject-hash == hash */
-	SQL_PREPARE(q, "SELECT x509super.item from x509super "
-		"JOIN certs ON certs.item = x509super.item "
+	QString raw = IndexCheck::avoidIndex();
+	SQL_PREPARE(q, "SELECT x509super.item from x509super" + raw +
+		" JOIN certs" + raw + " ON certs.item = x509super.item "
 		"WHERE certs.ca=1 AND x509super.subj_hash=?");
 	q.bindValue(0, hash);
 	execOrThrow(q);
@@ -1270,7 +1272,8 @@ QList<pki_base *> pki_x509::vcalendarObjects() const
 	}
 
 	QList<pki_crl*> list = Store.sqlSELECTpki<pki_crl>(
-		"SELECT item FROM crls WHERE issuer = ?",
+		"SELECT item FROM crls" + IndexCheck::avoidIndex() +
+		" WHERE issuer = ?",
 		QList<QVariant>() << QVariant(sqlItemId));
 
 	/* Get latest CRL */

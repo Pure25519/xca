@@ -11,6 +11,7 @@
 
 #include "audit.h"
 #include "exception.h"
+#include "index_check.h"
 #include "issuer_state.h"
 #include "pki_lookup.h"
 #include "pki_x509.h"
@@ -159,6 +160,7 @@ Query remove(const ServiceContext &ctx, const QString &name)
 	Query old;
 	auditedTransaction(ctx, AuditLog::actionQueryDelete, "query", name,
 			params, []() {}, [&]() {
+		IndexCheck::gateDeletion();
 		XSqlQuery q = select(name);
 		old.name = name;
 		old.filter.collection = q.value(1).toString();

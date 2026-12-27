@@ -57,6 +57,8 @@ file(COPY_FILE "${WORK}/good.xdb" "${DB}")
 sql("trigger" "CREATE TRIGGER zz AFTER INSERT ON settings BEGIN DELETE FROM revocations; END")
 refused("crl with a trigger" crl --ca "Root")
 refused("sign with a trigger" sign bob --ca "Root")
+refused("request plan with a trigger" request-cert --cn dave --key ec-p256
+  --plan)
 bxc("list with a trigger" 0 list --db "${DB}" ${PW} --type certificate)
 
 # --audit-verify reports a lying index and writes nothing

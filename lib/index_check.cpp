@@ -249,7 +249,9 @@ IndexCheck::Repair IndexCheck::repair()
 					& 0xff;
 			/* the data, not a full disk or a busy file */
 			tried = native == 19 ||	/* SQLITE_CONSTRAINT */
-				native == 11;	/* SQLITE_CORRUPT */
+				native == 11 ||	/* SQLITE_CORRUPT */
+				/* SQLITE_ERROR: an index of another program */
+				native == 1;
 			qWarning() << "REINDEX of" << table << "failed:"
 				<< q.lastError().databaseText();
 			return failed;
@@ -376,8 +378,27 @@ void IndexCheck::refuse(const QStringList &tables)
 		    states.value(table).version != version)
 			stale << table;
 	}
-	if (!stale.isEmpty())
+	if (!stale.isEmpty()) {
+		QHash<QString, State> before = states;
 		check(existing(stale));
+		/* A deletion holds no lock while its tables are checked:
+		 * what was clean and could not be checked now is refused
+		 * this time and checked again the next */
+		Problem lost{};
+		for (const QString &table : QStringList(QString()) + stale) {
+			if (!before.value(table).problem.code.isEmpty() ||
+			    states.value(table).problem.code != unchecked)
+				continue;
+			if (lost.code.isEmpty())
+				lost = states.value(table).problem;
+			if (before.contains(table))
+				states[table] = before.value(table);
+			else
+				states.remove(table);
+		}
+		if (!lost.code.isEmpty())
+			throw serviceError(lost.code, describe(lost));
+	}
 	for (const QString &table : QStringList(QString()) + tables) {
 		Problem p = states.value(table).problem;
 		if (!p.code.isEmpty())
@@ -402,6 +423,10 @@ static QString repairedText()
 		"repaired: tables %1.").arg(lastRepaired.tables.join(", "));
 	/* a CRL signed while an index hid a revocation lacks it */
 	try {
+		/* half loaded: the CAs cannot be told */
+		if (database_model::load_incomplete)
+			text += " " + QObject::tr("The database was not loaded "
+				"completely: issue and publish every CRL again.");
 		QStringList cas = database_model::load_incomplete ?
 			QStringList() : IssuerState::casWithWrongCrl();
 		if (!cas.isEmpty())
@@ -470,5 +495,10 @@ void IndexCheck::gateCertificate()
 {
 	database_model::refuseIncomplete();
 	refuse(crlTables() + QStringList{ "policies", "profiles",
-		"issued_profiles" });
+		"issued_profiles", "assignments" });
+}
+
+void IndexCheck::gateDeletion()
+{
+	refuse(XSqlQuery::programTables());
 }

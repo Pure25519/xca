@@ -16,6 +16,7 @@
 
 #include "audit.h"
 #include "exception.h"
+#include "index_check.h"
 #include "func.h"
 #include "issuer_state.h"
 #include "name_form.h"
@@ -239,12 +240,13 @@ static QMap<QString, QPair<QString, QString> > issuersByKey()
 			add(c, c->getIntName());
 	QList<QVariant> missing;
 	XSqlQuery q;
-	SQL_PREPARE(q, "SELECT item FROM certs");
+	SQL_PREPARE(q, "SELECT item FROM certs" + IndexCheck::avoidIndex());
 	execOrThrow(q);
 	while (nextOrThrow(q))
 		if (!Store.find(q.value(0).toULongLong()))
 			missing << q.value(0);
-	SQL_PREPARE(q, "SELECT cert FROM certs WHERE item=?");
+	SQL_PREPARE(q, "SELECT cert FROM certs" + IndexCheck::avoidIndex() +
+			" WHERE item=?");
 	for (const QVariant &item : missing) {
 		q.bindValue(0, item);
 		execOrThrow(q);

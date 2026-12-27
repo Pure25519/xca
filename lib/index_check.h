@@ -73,6 +73,9 @@ namespace IndexCheck
 	 * only warn */
 	void gateCrl();
 	void gateCertificate();
+	/* The gate before every deletion of an object, a saved query, a
+	 * profile or a policy: any problem refuses */
+	void gateDeletion();
 }
 
 #endif

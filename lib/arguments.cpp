@@ -34,7 +34,7 @@ const QList<arg_option> arguments::opts = {
 	arg_option("audit-rotate-key", NULL, no_argument, true, true,
 		"Create a new audit key and hand over to it with a checkpoint signed by the old key, which is retired. Needs --password."),
 	arg_option("audit-verify", NULL, no_argument, true, true,
-		"Verify the hash chain of the audit log and the revocations against it. Prints a JSON report and exits with 1 if the check fails."),
+		"Verify the hash chain of the audit log, the revocations against it and the indexes and triggers of an SQLite database. Prints a JSON report and exits with 1 if the check fails."),
 	arg_option("confirm", "id-list", required_argument, false, false,
 		"Answer the questions in the comma separated id-list with 'yes' (e.g. key.size for an RSA or DSA key outside 1024..8192 bit; above 16384 bit, and DSA below 512 bit, the key is refused). Without GUI any other question ends the command with an error; the error names the id. An unknown id is an error and nothing is opened."),
 	arg_option("crlgen", "ca-identifier", required_argument, true, true,

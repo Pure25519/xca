@@ -255,7 +255,7 @@ released certificateHold may come back. Commands that only read write nothing an
   written `\00`.
 - The filters of certificates read columns that are written with the certificate. For
   certificates of an older build or upstream XCA the next command with the database password
-  writes them; until then `list` warns `filter_index_incomplete` with their ids on stderr.
+  writes them, unless the database has a problem (BTD-372); until then `list` warns `filter_index_incomplete` with their ids on stderr.
 - `--status` counts a revocation that stands under any generation of the issuer, also while the
   command warns `revocations_incomplete`.
 - A wrong value, or a filter that does not apply to the type, is `invalid_filter` (exit code 2);
@@ -521,9 +521,9 @@ export password, PKCS#12 included; `--interactive` asks for a new password twice
   with a new key the result carries the warning `predecessor_key_compromised`. While a row of the
   revocations table cannot be read no certificate is renewed with its own key (`database_damaged`,
   see `doc/audit-checkpoints.md`).
-- Every command that signs also needs undamaged indexes and no trigger in the database
-  (`database_index_damaged`, `database_index_unchecked`, BTD-372); the opening repairs a damaged
-  index where it can and warns `database_reindexed`. See `doc/audit-checkpoints.md`.
+- A command that signs is refused while a table it signs from is damaged or the database has a
+  trigger (`database_index_damaged`, `database_index_unchecked`, BTD-372); the opening repairs a
+  damaged index where it can and warns `database_reindexed`. See `doc/audit-checkpoints.md`.
 - Only a certificate whose signature verifies with the key of its issuer is renewed or re-keyed
   (`signature_not_verified`, BTD-344). One that cannot be checked (signature that is no valid
   encoding, algorithm this build has disabled or cannot compute) stays listed under the issuer it

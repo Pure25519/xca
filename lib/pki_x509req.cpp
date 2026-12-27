@@ -359,7 +359,8 @@ int pki_x509req::issuedCerts() const
 	/* read while a view paints: an error is logged and counted again */
 	try {
 		certs = Store.sqlSELECTpki<pki_x509>(
-			"SELECT item FROM x509super LEFT JOIN items "
+			"SELECT item FROM x509super" + IndexCheck::avoidIndex() +
+		" LEFT JOIN items "
 			"ON items.id = x509super.item "
 			"WHERE key_hash=? AND items.type=?",
 			QList<QVariant>() << QVariant(pubHash())

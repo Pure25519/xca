@@ -215,8 +215,8 @@ bool pki_evp::sqlUpdatePrivateKey()
 	Transaction;
 	TransThrow();
 	XSqlQuery q;
-	SQL_PREPARE(q, "UPDATE private_keys SET private=?, ownPass=? "
-		"WHERE item=?");
+	SQL_PREPARE(q, "UPDATE private_keys" + IndexCheck::avoidIndex() +
+		" SET private=?, ownPass=? WHERE item=?");
 	q.bindValue(0, encKey_b64());
 	q.bindValue(1, ownPass);
 	q.bindValue(2, sqlItemId);

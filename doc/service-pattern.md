@@ -6,6 +6,9 @@ Certificate issuance is the reference implementation.
 
 ## Shape
 
+Every deletion and every signature can also be refused with `database_index_damaged` or
+`database_index_unchecked` (BTD-372, `doc/audit-checkpoints.md`).
+
 | Part | Rule | Issuance (BTD-31) |
 |---|---|---|
 | Location | a member of the existing model class in `lib/db_*.cpp`, named as `service_function` in the parity matrix | `db_x509::newCert` in `lib/db_x509.cpp` |

@@ -53,8 +53,10 @@ QList<QVariant> IssuerState::ids(const pki_x509 *ca)
 		return list;
 	XSqlQuery q;
 	/* certs.ca is 0 for a CA with a damaged extension (BTD-345) */
+	QString raw = IndexCheck::avoidIndex();
 	SQL_PREPARE(q, "SELECT x509super.item, certs.ca, certs.cert "
-		"FROM x509super JOIN certs ON certs.item = x509super.item "
+		"FROM x509super" + raw + " JOIN certs" + raw +
+		" ON certs.item = x509super.item "
 		"WHERE x509super.subj_hash=? "
 		"AND x509super.key_hash=? ORDER BY x509super.item");
 	q.bindValue(0, QVariant(ca->getSubject().hashNum()));
@@ -87,7 +89,8 @@ QVariant IssuerState::heir(const pki_x509 *ca, bool *signs)
 	XSqlQuery q;
 	if (signs)
 		*signs = false;
-	SQL_PREPARE(q, "SELECT ca FROM certs WHERE item=?");
+	SQL_PREPARE(q, "SELECT ca FROM certs" + IndexCheck::avoidIndex() +
+			" WHERE item=?");
 	foreach(const QVariant &id, ids(ca)) {
 		if (id.toULongLong() == ca->getSqlItemId().toULongLong())
 			continue;
@@ -467,7 +470,8 @@ static qint64 storedNumber(const QVariant &caId)
 {
 	XSqlQuery q;
 
-	SQL_PREPARE(q, "SELECT crlNo FROM authority WHERE item=?");
+	SQL_PREPARE(q, "SELECT crlNo FROM authority" + IndexCheck::avoidIndex() +
+			" WHERE item=?");
 	q.bindValue(0, caId);
 	execOrThrow(q);
 	return q.first() ? q.value(0).toLongLong() : 0;
@@ -1079,7 +1083,8 @@ static QString caSet(const pki_x509 *without = nullptr)
 {
 	QByteArray ids;
 	XSqlQuery q;
-	SQL_PREPARE(q, "SELECT item FROM certs WHERE ca=1 ORDER BY item");
+	SQL_PREPARE(q, "SELECT item FROM certs" + IndexCheck::avoidIndex() +
+			" WHERE ca=1 ORDER BY item");
 	execOrThrow(q);
 	while (nextOrThrow(q)) {
 		if (!without || q.value(0).toULongLong() !=
@@ -1156,8 +1161,9 @@ bool IssuerState::incomplete()
 			continue;
 		for (const QVariant &id : members) {
 			XSqlQuery q;
-			SQL_PREPARE(q, "SELECT predecessor FROM renewals "
-				"WHERE item=? AND rekey=0");
+			SQL_PREPARE(q, "SELECT predecessor FROM renewals" +
+				IndexCheck::avoidIndex() +
+				" WHERE item=? AND rekey=0");
 			q.bindValue(0, id);
 			execOrThrow(q);
 			if (q.first())
@@ -1177,13 +1183,14 @@ QList<qint64> IssuerState::revokedElsewhere()
 		for (const QVariant &id : ids(issuer.first))
 			members << QString::number(id.toLongLong());
 		XSqlQuery q;
-		SQL_PREPARE(q, QString("SELECT c.item FROM certs c "
+		SQL_PREPARE(q, QString("SELECT c.item FROM certs c%4 "
 			"WHERE c.issuer IN (%1) AND c.serial IN "
 			"(SELECT serial FROM revocations%2 "
 			"WHERE caId IN (%1)) "
 			"AND NOT EXISTS (SELECT 1 FROM %3 r "
 			"WHERE r.caId = c.issuer AND r.serial = c.serial)")
-			.arg(members.join(","), noIndex(), searchableTable()));
+			.arg(members.join(","), noIndex(), searchableTable(),
+				IndexCheck::avoidIndex()));
 		execOrThrow(q);
 		while (nextOrThrow(q))
 			items << q.value(0).toLongLong();
@@ -1336,6 +1343,10 @@ QStringList IssuerState::casWithWrongCrl()
 	}
 	QStringList names;
 	for (const auto &issuer : issuers()) {
+		/* XCA signs no CRL without the key of the CA */
+		pki_key *key = issuer.first->getRefKey();
+		if (!key || key->isPubKey())
+			continue;
 		pki_crl *crl = CrlPolicy::latestCrl(issuer.first);
 		if (crl && (unreadable || lacksEntries(issuer.first, crl)))
 			names << issuer.first->getIntName();
