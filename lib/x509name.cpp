@@ -116,7 +116,9 @@ QString x509name::searchText() const
 
 QString x509name::idText() const
 {
-	QString text;
+	/* decoded as a whole, as in rfc4514(): fromUtf8() drops a byte order
+	 * mark at the start of its input, so it must not see single values */
+	QByteArray text;
 	int set = -1;
 	for (int i = X509_NAME_entry_count(get0()) - 1; i >= 0; i--) {
 		const X509_NAME_ENTRY *e = X509_NAME_get_entry(get0(), i);
@@ -136,10 +138,12 @@ QString x509name::idText() const
 		if (set >= 0)
 			text += X509_NAME_ENTRY_set(e) == set ? '+' : ',';
 		set = X509_NAME_ENTRY_set(e);
-		text += QString(type) + "=" + QString::fromUtf8(bba.byteArray());
+		text += type;
+		text += '=';
+		text += bba.byteArray();
 	}
 	ign_openssl_error();
-	return text;
+	return QString::fromUtf8(text);
 }
 
 QString x509name::getEntryByNid(int nid) const

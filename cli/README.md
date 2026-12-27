@@ -86,7 +86,7 @@ Members of part 2 (BTD-42), present only when a command sets them:
 | `ca_urls` | ca-urls (BTD-354) | `ca_id`, `ca_name`, `issuer_id`, the lists `crl_distribution_points`, `ca_issuers` and `ocsp` after the command (with `--plan`: as they would be), `changed` |
 | `crl_checks` | crl --if-due (BTD-355) | one entry per CA: `ca_id`, `ca_name`, `result`, `reason`, `crl_id`, `reissue_at`, `next_update`, `code`, `detail`; see crl --if-due |
 | `trust_list` | export trustlist | `target_format`, `size` (DER bytes of the CA certificates, CRLs and leaves), `budget`, `within_budget`, `on_budget_exceeded`, `ca_count`, `leaf_count` |
-| `warnings` | any | `code` and `detail` of what was accepted but must be seen: `budget_exceeded`, `crl_expired`, `crl_reissue_due`, `crl_missing` (trustlist with `--allow-stale-crl`, crl --if-due), `cleanup_incomplete` (trustlist), `crl_not_issued` (init of a CA not valid now, a CA that failed in crl --if-due), `predecessor_key_compromised` (renew --rekey of a certificate revoked for keyCompromise), `no_cdp`, `ca_url_replaced`, `ca_url_kept`, `csr_extensions_ignored`, `ca_urls_not_inherited`, `ca_urls_invalid` (see URLs of a CA), `revocations_restored` and `revocations_incomplete` (see Revocations of an issuer); also printed on stderr |
+| `warnings` | any | `code` and `detail` of what was accepted but must be seen: `budget_exceeded`, `crl_expired`, `crl_reissue_due`, `crl_missing` (trustlist with `--allow-stale-crl`, crl --if-due), `cleanup_incomplete` (trustlist), `crl_not_issued` (init of a CA not valid now, a CA that failed in crl --if-due), `predecessor_key_compromised` (renew --rekey of a certificate revoked for keyCompromise), `no_cdp`, `ca_url_replaced`, `ca_url_kept`, `csr_extensions_ignored`, `ca_urls_not_inherited`, `crl_settings_not_inherited`, `ca_urls_invalid` (see URLs of a CA), `revocations_restored` and `revocations_incomplete` (see Revocations of an issuer); also printed on stderr |
 
 `--plan` (writing commands): nothing is generated, signed or stored. The handlers run the checks
 that need no signature — key type, inputs, `IssuanceChecks::preflight()` (spec, issuer chain,
@@ -302,7 +302,8 @@ released certificateHold may come back. Commands that only read write nothing an
   taken over once, by the first program that opens the database with its password and may write:
   all or none, one `ca.crl_settings` entry per CA with `settings_from` (the item) and
   `discarded_settings`. Of several generations the newest one with a row wins, without a row the newest
-  one whose `crlDays` is not 7. If it fails, the old settings stay and are read by the same rule. A
+  one whose `crlDays` is not 7; a `crlDays` that differs from the row of the same certificate (the
+  dialogs used it) is named in `discarded_settings`, too. If it fails, the old settings stay and are read by the same rule. A
   damaged row of the newest one holds, too: nothing is taken over for that CA, every command that reads
   its settings ends with `crl_settings_invalid`, and an older generation's row is not used instead.
   Giving all three options replaces them; the entry names all of them in `discarded_settings`. An older
@@ -313,7 +314,8 @@ released certificateHold may come back. Commands that only read write nothing an
   would refuse, a fraction outside (0, 1/2) or a size budget below 512 or not whole is
   `crl_settings_invalid` (exit code 1), naming the CA, the row and the member, on every command
   that reads the setting (`crl`, `revoke`, `sign`, the trust list). Giving all three `--crl-*`
-  options does not read the row, so `crl` with all three replaces an invalid one. A CA without
+  options does not read the row, so `crl` with all three replaces an invalid one. A re-key is not
+  stopped: the new CA has the defaults, warning `crl_settings_not_inherited`. A CA without
   the row has the defaults. Per export target the same
   options plus `--trust-list-budget` and `--on-budget-exceeded` override them for one export
   and are not stored.
@@ -327,10 +329,13 @@ database, so the command then ends with `database_in_use`.
   (`incomplete`) or is past its re-issue point (`reissue_due`), the same rule as for `sign`. Of
   several certificates of one CA the one that ends last and may sign CRLs signs. Not together with
   `--this-update`, `--allow-stale-crl`, `--hash`, `--out` or the `--crl-*` settings.
+- Revocations that a faulty version lost are restored before the check, as by every command that writes
+  (see Revocations of an issuer); `--plan` warns with `revocations_incomplete` instead.
 - Each CA has a transaction of its own: one that fails leaves the others alone.
 - `crl_checks` of the result has one entry per CA: `ca_id`, `ca_name`, `result`, `reason`, for a CA with a
   CRL `crl_id`, `next_update` and `reissue_at` (of the new one, if issued), and `code` and `detail` where
-  something is wrong. `crls` and `objects` list the new CRLs as usual.
+  something is wrong. `already_issued` has none of the three, and `reissue_at` is only there when the check got as
+  far as comparing it (not with `skipped`, `clock_behind` or `crl_settings_invalid`). `crls` and `objects` list the new CRLs as usual.
 
 | `result` | Meaning |
 |---|---|
@@ -346,7 +351,8 @@ database, so the command then ends with `database_in_use`.
   clock. If the CRL was issued while the clock was ahead, `crl --ca <ca>` issues one of now; it has the
   higher number and counts from then on.
 - `--plan` shows the same list and writes nothing, not even the entry `cli.plan`. It asks for the
-  password of a key it would use.
+  password of a key it would use. Only the first opening of a database of an older build writes, as with
+  every command: it takes over the CRL settings.
 
 ### URLs of a CA (BTD-354)
 
@@ -845,7 +851,8 @@ creates what the command line cannot (templates with a custom EKU, a key with a 
 its own, many revocations for a large CRL). Part 2: `cli_revoke`, `cli_crl`, `cli_crl_if_due` (BTD-355), `cli_ca_urls` (BTD-354), `cli_export`, `cli_renew` (BTD-56),
 `cli_out` (certstrap layout and script), `cli_trustlist`, `cli_files`; the hardening of
 BTD-210: `cli_files_noreplace`, `cli_files_tempfiles`, `cli_files_dirswap`,
-`cli_files_longname`. `cli_files*` run `bxc-pki-faults`, the same command line built with
+`cli_files_longname`. `cli_crl_if_due` stops `bxc-pki-faults` between the check and the
+transaction with the file named in `BXC_PKI_DUE_WAIT`. `cli_files*` run `bxc-pki-faults`, the same command line built with
 `BXC_PKI_FAULTS`: `BXC_PKI_FAULT=<mode>:<step>:<text>` (several separated by `,`), step one
 of `create`, `owner_check`, `probe`, `write`, `sync`, `publish`, `noreplace`, `unlink`,
 `recheck`, `swap`, acts on every file or directory whose path contains the text: `fail` makes

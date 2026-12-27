@@ -1321,7 +1321,10 @@ pki_x509 *db_x509::issue(const IssuanceSpec &spec, AuditParams &params,
 	    EVP_PKEY_eq(X509_get0_pubkey(spec.predecessor->getCert()),
 			X509_get0_pubkey(stored->getCert())) != 1) {
 		ProfileStore::inherit(ctx, spec.predecessor, stored);
-		CrlPolicy::inherit(ctx, spec.predecessor, stored);
+		notes.crlSettingsLost = !CrlPolicy::inherit(ctx,
+						spec.predecessor, stored);
+		if (notes.crlSettingsLost)
+			params.warn("crl_settings_not_inherited");
 		/* the old URLs serve what the old key signed (BTD-354) */
 		notes.notInherited = CaUrls::stored(spec.predecessor);
 		if (notes.notInherited)

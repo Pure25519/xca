@@ -214,10 +214,11 @@ QSqlError pki_x509::deleteSqlData()
 	}
 	/* the URLs (BTD-354) and the CRL settings (BTD-355) are the
 	 * issuer's: they go with its last generation */
-	if (!next.isValid() && countsAsCA()) {
+	if (countsAsCA()) {
 		try {
-			CaUrls::remove(this);
-			CrlPolicy::remove(this);
+			if (!next.isValid())
+				CaUrls::remove(this);
+			CrlPolicy::remove(this, !next.isValid());
 		} catch (errorEx &) {
 			return QSqlError(QString(), QObject::tr(
 				"The URLs and CRL settings of the CA could "

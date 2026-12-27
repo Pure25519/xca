@@ -36,8 +36,8 @@ class PublishedFile
 	QString path{};             // below the directory asked for
 };
 
-/* What the URLs of the issuer did to one certificate, for the result of a
- * command and the audit entry */
+/* What the URLs of the issuer did to one certificate and what a re-keyed CA
+ * did not get, for the result of a command and the audit entry */
 class CaUrlNotes
 {
   public:
@@ -52,6 +52,7 @@ class CaUrlNotes
 	QStringList dropped{};      // extensions of the CSR not taken
 	bool noCdp{};               // signed by a CA and without CDP
 	bool notInherited{};        // re-key of a CA that has URLs
+	bool crlSettingsLost{};     // re-key of a CA with damaged CRL settings
 };
 
 class CaUrls

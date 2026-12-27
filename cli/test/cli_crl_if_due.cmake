@@ -2,8 +2,9 @@
 # each in a transaction of its own; crl_checks names every CA. Exit code 0
 # when nothing was due or all were issued, 1 when a CA got none; a CA that
 # never had a CRL is a warning, with --ca exit code 1. --plan says the same
-# and writes nothing. Two runs at a time issue one CRL. The CRL settings of
-# a database of an older build are taken over at the first command.
+# and writes nothing. Two runs at a time issue one CRL. Revocations a
+# faulty version lost are restored before the check. The CRL settings of a
+# database of an older build are taken over at the first command.
 
 include("${LIB}")
 
@@ -215,37 +216,136 @@ endif()
 bxc("Due again" 0 crl --ca Due --db "${DB}" ${PW} --this-update ${OLD}
     --allow-stale-crl)
 
-# --- two runs at a time ----------------------------------------------------------------
-# both load the database, then wait for the write lock of a third process. On
-# a busy host one may load it only after the other has written: not_due.
+# --- the commit fails ----------------------------------------------------------------------
+# a reader that comes after the check keeps its lock longer than the busy
+# timeout: the entry still describes the CRL that is there, not the one that was rolled back
 number(Due n1)
-set(cmd "'${BXC_PKI}' crl --if-due --db '${DB}' --password env:BXC_DB_PW")
-execute_process(COMMAND sh -c "'${SQL_EXEC}' '${DB}' -c 'BEGIN IMMEDIATE' --sleep 5 & sleep 1; ${cmd} >a.out 2>a.err & pa=$!; ${cmd} >b.out 2>b.err & pb=$!; wait $pa; echo a=$?; wait $pb; echo b=$?; wait"
+sql("latest" "SELECT MAX(crls.item) FROM crls JOIN items ON items.id=crls.issuer WHERE items.name='Due'")
+string(STRIP "${out}" latest)
+execute_process(COMMAND sh -c "BXC_PKI_DUE_WAIT='${WORK}/wait' '${BXC_PKI_FAULTS}' crl --if-due --db '${DB}' --password env:BXC_DB_PW >c.out 2>c.err & p=$!; i=0; while [ ! -e wait ] && [ $i -lt ${T60} ]; do sleep 1; i=$((i+1)); done; '${SQL_EXEC}' '${DB}' -c BEGIN -c 'SELECT COUNT(*) FROM items' --sleep ${T120} >/dev/null & r=$!; sleep 1; rm wait; wait $p; echo exit=$?; kill $r; wait"
   WORKING_DIRECTORY "${WORK}" OUTPUT_VARIABLE codes ERROR_VARIABLE e
   TIMEOUT ${T120})
-set(results "")
-foreach(side a b)
-  file(READ "${WORK}/${side}.out" o)
-  file(READ "${WORK}/${side}.err" e)
-  file(APPEND "${TRANSCRIPT}" "### parallel ${side} (${codes})\n${o}${e}\n")
-  one_doc("parallel ${side}" "${o}" cli-result r)
-  jlen(k "${r}" crl_checks)
-  math(EXPR last "${k} - 1")
-  foreach(i RANGE ${last})
-    jget(name "${r}" crl_checks ${i} ca_name)
-    if(name STREQUAL "Due")
-      jget(v "${r}" crl_checks ${i} result)
-      list(APPEND results "${v}")
-    endif()
-  endforeach()
+file(READ "${WORK}/c.out" o)
+file(READ "${WORK}/c.err" e)
+file(APPEND "${TRANSCRIPT}" "### failed commit (${codes})\n${o}${e}\n")
+one_doc("failed commit" "${o}" cli-result r)
+set(entry "")
+jlen(k "${r}" crl_checks)
+math(EXPR last "${k} - 1")
+foreach(i RANGE ${last})
+  jget(name "${r}" crl_checks ${i} ca_name)
+  if(name STREQUAL "Due")
+    jget(res "${r}" crl_checks ${i} result)
+    jget(cid "${r}" crl_checks ${i} crl_id)
+    jget(next "${r}" crl_checks ${i} next_update)
+    set(entry "${res}|${cid}")
+  endif()
 endforeach()
-list(SORT results)
+number(Due n)
+time_ago(limit 432000 +)    # the CRL of 57 h ago ends before, a new one after
+if(NOT codes MATCHES "exit=1" OR NOT entry STREQUAL "failed|${latest}" OR
+   NOT next STRLESS limit OR NOT n EQUAL n1)
+  fail("failed commit: ${codes} '${entry}' (latest ${latest}), next_update ${next}, number ${n1} -> ${n}")
+endif()
+
+# --- another process issues one after the check ------------------------------------------------
+# the first run has found Due due and stands before its transaction
+number(Due n1)
+execute_process(COMMAND sh -c "BXC_PKI_DUE_WAIT='${WORK}/wait' '${BXC_PKI_FAULTS}' crl --if-due --db '${DB}' --password env:BXC_DB_PW >a.out 2>a.err & p=$!; i=0; while [ ! -e wait ] && [ $i -lt ${T60} ]; do sleep 1; i=$((i+1)); done; '${BXC_PKI}' crl --if-due --db '${DB}' --password env:BXC_DB_PW >b.out 2>b.err; echo b=$?; rm wait; wait $p; echo a=$?"
+  WORKING_DIRECTORY "${WORK}" OUTPUT_VARIABLE codes ERROR_VARIABLE e
+  TIMEOUT ${T120})
+foreach(side a b)
+  file(READ "${WORK}/${side}.out" o${side})
+  file(READ "${WORK}/${side}.err" e)
+  file(APPEND "${TRANSCRIPT}" "### parallel ${side} (${codes})\n${o${side}}${e}\n")
+endforeach()
+one_doc("the second run" "${ob}" cli-result r)
+checks("the second run" "${r}" "Fresh|not_due||" "Due|issued|reissue_due|"
+       "First|not_due||")
+one_doc("the first run" "${oa}" cli-result r)
+checks("the first run" "${r}" "Fresh|not_due||"
+       "Due|already_issued|reissue_due|" "First|not_due||")
 number(Due n2)
 math(EXPR want "${n1} + 1")
-if(NOT codes MATCHES "a=0" OR NOT codes MATCHES "b=0" OR
-   NOT results MATCHES "^(already_issued;issued|issued;not_due)$" OR
-   NOT n2 EQUAL want)
-  fail("two runs: ${codes} results '${results}', number ${n1} -> ${n2}")
+if(NOT codes MATCHES "a=0" OR NOT codes MATCHES "b=0" OR NOT n2 EQUAL want)
+  fail("two runs: ${codes}, number ${n1} -> ${n2}")
+endif()
+
+# --- a CRL of the future -------------------------------------------------------------------------
+fixture("an hour ahead" guicrl First 3600)
+bxc("clock behind" 1 crl --if-due --db "${DB}" ${PW})
+one_doc("clock behind" "${out}" cli-result r)
+checks("clock behind" "${r}" "Fresh|not_due||" "Due|not_due||"
+       "First|failed||clock_behind")
+# the way out
+bxc("one of now" 0 crl --ca First --db "${DB}" ${PW})
+bxc("clock right" 0 crl --if-due --ca First --db "${DB}" ${PW})
+one_doc("clock right" "${out}" cli-result r)
+checks("clock right" "${r}" "First|not_due||")
+
+# --- an expired CA ---------------------------------------------------------------------------------
+time_ago(ENDED 3600)
+bxc("init Ended" 0 init --db "${DB}" ${PW} --cn Ended --key ec-p256
+    --not-before ${OLD} --not-after ${ENDED})
+bxc("expired, all" 0 crl --if-due --db "${DB}" ${PW})
+one_doc("expired, all" "${out}" cli-result r)
+checks("expired, all" "${r}" "Fresh|not_due||" "Due|not_due||"
+       "First|not_due||" "Ended|skipped||issuer_expired")
+bxc("expired, named" 1 crl --if-due --ca Ended --db "${DB}" ${PW})
+one_doc("expired, named" "${out}" cli-result r)
+checks("expired, named" "${r}" "Ended|skipped||issuer_expired")
+
+# --- revocations that only an old CRL has ------------------------------------------------------------
+# they are restored before the check, else the CRL looks complete (BTD-342)
+bxc("init Heal" 0 init --db "${DB}" ${PW} --cn Heal --key ec-p256)
+fixture("two revoked" revocations Heal 2)
+bxc("crl with both" 0 crl --ca Heal --db "${DB}" ${PW})
+sql("Heal" "SELECT id FROM items JOIN certs ON id=item WHERE name='Heal'")
+string(STRIP "${out}" hid)
+sql("lost" "DELETE FROM revocations WHERE caId=${hid}")
+bxc("crl without" 0 crl --ca Heal --db "${DB}" ${PW})
+one_doc("crl without" "${out}" cli-result r)
+crl_entry("${r}" 0 c)
+jget(cnt "${c}" revoked_count)
+if(NOT cnt EQUAL 0)
+  fail("crl without: ${cnt} entries, the test needs none")
+endif()
+# an older build that deletes a generation leaves its CRLs without a CA
+sql("of a deleted generation" "UPDATE crls SET issuer=NULL WHERE item=(SELECT MAX(item) FROM crls WHERE issuer=${hid} AND item<(SELECT MAX(item) FROM crls))")
+sql("not healed yet" "DELETE FROM settings WHERE key_='bxc_issuer_heal'")
+bxc("healed" 0 crl --if-due --ca Heal --db "${DB}" ${PW})
+one_doc("healed" "${out}" cli-result r)
+checks("healed" "${r}" "Heal|issued|incomplete|")
+warning_codes("${r}" w)
+crl_entry("${r}" 0 c)
+jget(cnt "${c}" revoked_count)
+if(NOT w MATCHES "revocations_restored" OR NOT cnt EQUAL 2)
+  fail("healed: warnings '${w}', ${cnt} entries, expected 2")
+endif()
+# --plan cannot restore them, it says so
+bxc("renew Heal" 0 renew ${hid} --db "${DB}" ${PW})
+sql("one generation" "DELETE FROM revocations WHERE caId=${hid}")
+state(before)
+bxc("plan, incomplete" 0 crl --if-due --plan --ca ${hid} --db "${DB}" ${PW})
+one_doc("plan, incomplete" "${out}" cli-result r)
+warning_codes("${r}" w)
+state(after)
+if(NOT w MATCHES "revocations_incomplete" OR NOT before STREQUAL after)
+  fail("plan, incomplete: warnings '${w}', ${before} -> ${after}")
+endif()
+
+# --- a key that --password does not unlock --------------------------------------------------------------
+bxc("Due once more" 0 crl --ca Due --db "${DB}" ${PW} --this-update ${OLD}
+    --allow-stale-crl)
+set(ENV{OTHER_KEY_PW} "Other-Key-Pw-42")
+fixture("own password" ownpass Due env:OTHER_KEY_PW)
+number(Due n1)
+bxc("wrong key password" 1 crl --if-due --ca Due --db "${DB}" ${PW})
+one_doc("wrong key password" "${out}" cli-result r)
+checks("wrong key password" "${r}" "Due|failed|reissue_due|password_rejected")
+number(Due n2)
+if(NOT n1 EQUAL n2)
+  fail("wrong key password: number ${n1} -> ${n2}")
 endif()
 
 # --- the settings of an older build ---------------------------------------------------

@@ -86,13 +86,18 @@ class CrlPolicy
 	 * its issuer */
 	static void certificateStored(pki_x509 *ca);
 	/* A re-key in the caller's transaction: the new issuer to gets the
-	 * setting of the old one, with an entry ca.crl_settings */
-	static void inherit(const ServiceContext &ctx, const pki_x509 *from,
+	 * setting of the old one, with an entry ca.crl_settings. False: that
+	 * one is damaged, the new issuer has the defaults */
+	static bool inherit(const ServiceContext &ctx, const pki_x509 *from,
 			pki_x509 *to);
-	/* As CaUrls: the row goes with the last generation */
-	static void remove(const pki_x509 *ca);
-	static void deletionParams(const pki_x509 *ca, AuditParams &params);
+	/* As CaUrls: the row goes with the last generation; what an older
+	 * build stored for ca goes with ca */
+	static void remove(const pki_x509 *ca, bool last);
+	static void deletionParams(const pki_x509 *ca, bool last,
+			AuditParams &params);
 
+	/* the validity as crlDays has it */
+	int wholeDays() const;
 	/* nextUpdate of a CRL issued at thisUpdate */
 	QDateTime nextUpdate(const QDateTime &thisUpdate) const;
 	/* thisUpdate + reissueFraction * (nextUpdate - thisUpdate) */
@@ -135,7 +140,6 @@ class CrlPolicy
 
   private:
 	void write(pki_x509 *ca) const;
-	int wholeDays() const;
 };
 
 class CrlCheck

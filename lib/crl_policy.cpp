@@ -173,7 +173,7 @@ class OldSetting
 	QVariant from{};            // the generation it is from; invalid: none
 	QString key{};              // its row, empty: crlDays
 	QString own{};              // as text, "<item>=<setting>"
-	QStringList discarded{};    // the others
+	QStringList discarded{};    // the others, and crlDays beside a row
 
 	OldSetting(const pki_x509 *ca)
 	{
@@ -183,7 +183,7 @@ class OldSetting
 				return a.toLongLong() > b.toLongLong();
 			});
 		QMap<qint64, QString> rows;
-		QMap<qint64, int> dayValues;
+		QMap<qint64, int> dayValues, allDays;
 		XSqlQuery q;
 		SQL_PREPARE(q, "SELECT crlDays FROM authority WHERE item=?");
 		for (const QVariant &id : ids) {
@@ -193,6 +193,8 @@ class OldSetting
 			q.bindValue(0, id);
 			execOrThrow(q);
 			int d = q.first() ? q.value(0).toInt() : 0;
+			if (d > 0)
+				allDays[id.toLongLong()] = d;
 			if (d > 0 && d != pki_x509::defaultCrlDays)
 				dayValues[id.toLongLong()] = d;
 		}
@@ -207,6 +209,8 @@ class OldSetting
 		for (const QVariant &id : ids) {
 			qint64 i = id.toLongLong();
 			QString text;
+			/* what the dialogs used beside the row */
+			int beside = 0;
 			if (rows.contains(i)) {
 				try {
 					CrlPolicy p = parseRow(ca, oldKey(id),
@@ -216,8 +220,11 @@ class OldSetting
 						CrlPolicy::fractionText(
 							p.reissueFraction),
 						QString::number(p.sizeBudget));
+					if (allDays.value(i) != p.wholeDays())
+						beside = allDays.value(i);
 				} catch (serviceError &) {
 					text = "invalid";
+					beside = dayValues.value(i);
 				}
 			} else if (dayValues.contains(i)) {
 				text = QString("P%1D").arg(dayValues[i]);
@@ -229,6 +236,9 @@ class OldSetting
 				own = text;
 			else
 				discarded << text;
+			if (beside)
+				discarded << QString("%1=P%2D").arg(i)
+							.arg(beside);
 		}
 	}
 	/* throws crl_settings_invalid */
@@ -457,28 +467,52 @@ void CrlPolicy::certificateStored(pki_x509 *ca)
 	}
 }
 
-void CrlPolicy::inherit(const ServiceContext &ctx, const pki_x509 *from,
+bool CrlPolicy::inherit(const ServiceContext &ctx, const pki_x509 *from,
 			pki_x509 *to)
 {
 	/* an issuer the database has already keeps its own */
 	if (hasRow(to) || (!hasRow(from) && !OldSetting(from).from.isValid()))
-		return;
-	CrlPolicy p = of(from);
+		return true;
+	CrlPolicy p;
+	try {
+		p = of(from);
+	} catch (serviceError &err) {
+		if (err.code != "crl_settings_invalid")
+			throw;
+		return false;
+	}
 	AuditParams params = p.auditParams(to);
 	params.set("predecessor_id", from->getSqlItemId().toLongLong());
 	p.write(to);
 	AuditLog::append(ctx, actionSettings, "certificate",
 			to->getSqlItemId().toString(), params);
+	return true;
 }
 
-void CrlPolicy::remove(const pki_x509 *ca)
+void CrlPolicy::remove(const pki_x509 *ca, bool last)
 {
-	deleteRow(keyOf(IssuerState::issuerId(ca)));
+	if (last)
+		deleteRow(keyOf(IssuerState::issuerId(ca)));
 	deleteRow(oldKey(ca->getSqlItemId()));
 }
 
-void CrlPolicy::deletionParams(const pki_x509 *ca, AuditParams &params)
+void CrlPolicy::deletionParams(const pki_x509 *ca, bool last,
+			AuditParams &params)
 {
+	if (!last) {
+		if (hasRow(ca))
+			return;
+		/* not taken over: what this generation had goes with it */
+		OldSetting old(ca);
+		QString item = ca->getSqlItemId().toString() + "=";
+		QStringList gone;
+		for (const QString &s : QStringList(old.own) + old.discarded)
+			if (s.startsWith(item))
+				gone << s;
+		if (!gone.isEmpty())
+			params.set("discarded_settings", gone.join(" "));
+		return;
+	}
 	try {
 		if (!hasRow(ca) && !OldSetting(ca).from.isValid())
 			return;

@@ -8,6 +8,10 @@
 
 #include <QJsonArray>
 #include <QRegularExpression>
+#ifdef BXC_PKI_FAULTS
+#include <QFile>
+#include <QThread>
+#endif
 
 #include <openssl/evp.h>
 
@@ -167,6 +171,11 @@ void warnCaUrls(CommandContext &ctx, const CaUrlNotes &notes,
 			"'%1' has a new key and no URLs: those of its "
 			"predecessor serve what the old key signed. Set new ones "
 			"with 'bxc-pki ca-urls'").arg(name));
+	if (notes.crlSettingsLost)
+		ctx.result->warning("crl_settings_not_inherited", QObject::tr(
+			"'%1' has a new key and the default CRL settings: those "
+			"of its predecessor are damaged. Set them with "
+			"'bxc-pki crl --ca'").arg(name));
 }
 
 static QJsonObject caUrlsReport(const pki_x509 *ca, const CaUrls &urls)
@@ -358,6 +367,23 @@ pki_crl *reissueIfDue(CommandContext &ctx, pki_x509 *ca,
 
 /* --- crl --if-due (BTD-355) ---------------------------------------------- */
 
+#ifdef BXC_PKI_FAULTS
+/* Test build only: the run stands here, with the CRL found due and without a
+ * lock, from the creation of the file BXC_PKI_DUE_WAIT until it is gone */
+static void waitBeforeIssue()
+{
+	QString name = qEnvironmentVariable("BXC_PKI_DUE_WAIT");
+	QFile f(name);
+	if (name.isEmpty() || !f.open(QIODevice::WriteOnly))
+		return;
+	f.close();
+	while (QFile::exists(name))
+		QThread::msleep(100);
+}
+#else
+static void waitBeforeIssue() { }
+#endif
+
 /* The CRL of one CA in a transaction of its own; the entry r gets result
  * and code. A failure leaves the other CAs alone */
 static void issueDue(CommandContext &ctx, const CrlCheck &c, QJsonObject &r)
@@ -370,22 +396,26 @@ static void issueDue(CommandContext &ctx, const CrlCheck &c, QJsonObject &r)
 			issueCrl(ctx, c.ca, c.policy, c.reason);
 			return;
 		}
+		/* r says the new state only once it is committed */
+		QJsonObject done = r;
+		waitBeforeIssue();
 		runInTransaction(ctx, { [&](CommandContext &) {
 			if (CrlPolicy::issuedElsewhere(c.ca)) {
-				r["result"] = "already_issued";
+				done["result"] = "already_issued";
 				/* the CRL this process knew is not the latest */
 				for (const char *m : { "crl_id", "reissue_at",
 						"next_update" })
-					r.remove(m);
+					done.remove(m);
 				return;
 			}
 			pki_crl *crl = issueCrl(ctx, c.ca, c.policy, c.reason);
-			r["crl_id"] = crl->getSqlItemId().toLongLong();
-			r["reissue_at"] = JsonReport::timestamp(a1time(
+			done["crl_id"] = crl->getSqlItemId().toLongLong();
+			done["reissue_at"] = JsonReport::timestamp(a1time(
 						c.policy.reissueAt(crl)));
-			r["next_update"] = JsonReport::timestamp(
+			done["next_update"] = JsonReport::timestamp(
 						crl->getNextUpdate());
 		} });
+		r = done;
 	} catch (errorEx &err) {
 		*ctx.result = before;
 		ctx.step.clear();
@@ -464,6 +494,13 @@ static void crlIfDue(CommandContext &ctx)
 	QList<CrlCheck> checks;
 	/* an empty list, too, says that every CA was looked at */
 	ctx.result->set("crl_checks", QJsonArray());
+	/* the check needs the revocations of every generation, as the other
+	 * commands do: complete them first (BTD-342) */
+	if (!ctx.plan)
+		runInTransaction(ctx, {});
+	else if (IssuerState::incomplete())
+		ctx.result->warning("revocations_incomplete",
+			incompleteText());
 	if (named) {
 		try {
 			checks << CrlPolicy::check(urlCa(o), nowSeconds());

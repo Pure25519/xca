@@ -862,10 +862,10 @@ DeleteResult db_base::deleteItems(const ServiceContext &ctx,
 					params.set("ca_id", heir.toLongLong());
 				/* with the last generation the URLs (BTD-354)
 				 * and the CRL settings go, too */
-				if (!heir.isValid()) {
+				if (!heir.isValid())
 					CaUrls::deletionParams(ca, params);
-					CrlPolicy::deletionParams(ca, params);
-				}
+				CrlPolicy::deletionParams(ca, !heir.isValid(),
+							params);
 			}
 
 			QList<pki_base *> deps = dependentsOf(pki, &revocations);

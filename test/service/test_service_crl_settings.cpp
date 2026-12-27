@@ -92,7 +92,9 @@ class test_service_crl_settings : public ServiceTestCase
 	void failureKeepsTheOldRows();
 	void writtenByAnOlderBuildAfterwards();
 	void goneWithTheLastGeneration();
+	void goneWithItsGeneration();
 	void rekeyCopiesThem();
+	void rekeyOfDamagedOnes();
 	void reasons();
 	void whoSigns();
 	void expiredCa();
@@ -362,6 +364,12 @@ void test_service_crl_settings::oldCrlDays()
 	oldSetting(ca, 21, 0, false);
 	oldSetting(mixed, 30, 8192);
 	oldSetting(mixedNu, 10, 0, false);
+	/* stock XCA changed the days beside the row of the command line */
+	pki_x509 *beside = issue("Beside CA");
+	QVERIFY(beside);
+	oldSetting(beside, 30, 8192);
+	sql("UPDATE authority SET crlDays=14 WHERE item=?",
+		{ beside->getSqlItemId() });
 	QCOMPARE(validity(nu), QString("P21D"));
 	QCOMPARE(validity(mixedNu), QString("P30D"));
 
@@ -373,13 +381,17 @@ void test_service_crl_settings::oldCrlDays()
 	QCOMPARE(storedDays(mixedNu), 30);
 	QVERIFY(issuerRow(plain).isEmpty());
 	QList<AuditEntry> l = settingEntries();
-	QCOMPARE(l.size(), 2);
+	QCOMPARE(l.size(), 3);
+	QCOMPARE(validity(beside), QString("P30D"));
+	QCOMPARE(storedDays(beside), 30);
 	QStringList discarded;
 	for (const AuditEntry &e : l)
 		discarded << e.params["discarded_settings"].toString();
 	discarded.sort();
-	QCOMPARE(discarded, QStringList({ "",
-		QString("%1=P10D").arg(id(mixedNu)) }));
+	QStringList want({ "", QString("%1=P10D").arg(id(mixedNu)),
+		QString("%1=P14D").arg(id(beside)) });
+	want.sort();
+	QCOMPARE(discarded, want);
 }
 
 /* never the defaults, and never the problem of another CA */
@@ -438,7 +450,7 @@ void test_service_crl_settings::damagedRowOfTheNewestGeneration()
 		QVERIFY(row(oldKey(c)).isEmpty());
 	}
 	QCOMPARE(settingEntries().last().params["discarded_settings"]
-		.toString(), QString("%1=invalid %2=P30D,0.25,8192")
+		.toString(), QString("%1=invalid %1=P14D %2=P30D,0.25,8192")
 		.arg(id(nu)).arg(id(ca)));
 	store(ca, "P4D");
 	QVERIFY(!settingEntries().last().params.contains(
@@ -451,24 +463,36 @@ void test_service_crl_settings::failureKeepsTheOldRows()
 {
 	pki_x509 *a = issue("First CA"), *b = issue("Second CA");
 	QVERIFY(a && b);
+	/* without a setting of their own: the days change in memory, too */
+	pki_x509 *aOld = a, *bOld = b;
+	a = renew(aOld);
+	b = renew(bOld);
+	QVERIFY(a && b);
 	oldSetting(a, 30, 8192);
 	oldSetting(b, 14, 8192);
+	oldSetting(aOld, 7, 0, false);
+	oldSetting(bOld, 7, 0, false);
 	int entries = AuditLog::entries().size();
-	sql(QString("CREATE TRIGGER btd355_fault BEFORE INSERT ON settings "
-		"WHEN NEW.key_='crlset_%1' BEGIN "
-		"SELECT RAISE(ABORT, 'fault'); END")
-		.arg(IssuerState::issuerId(b).left(13)));
+	/* the second one, whichever that is */
+	sql("CREATE TRIGGER btd355_fault BEFORE INSERT ON settings "
+		"WHEN NEW.key_ LIKE 'crlset%' AND EXISTS (SELECT 1 FROM "
+		"settings WHERE key_ LIKE 'crlset%') BEGIN "
+		"SELECT RAISE(ABORT, 'fault'); END");
 	CrlPolicy::adoptOld();
 	QVERIFY(issuerRow(a).isEmpty() && issuerRow(b).isEmpty());
 	QVERIFY(!row(oldKey(a)).isEmpty() && !row(oldKey(b)).isEmpty());
 	QCOMPARE(validity(a), QString("P30D"));
 	QCOMPARE(validity(b), QString("P14D"));
 	QCOMPARE(AuditLog::entries().size(), entries);
+	QCOMPARE(aOld->getCrlDays(), 7);
+	QCOMPARE(bOld->getCrlDays(), 7);
 	QVERIFY(!DbTransaction::active());
 
 	sql("DROP TRIGGER btd355_fault");
 	CrlPolicy::adoptOld();
 	QVERIFY(!issuerRow(a).isEmpty() && !issuerRow(b).isEmpty());
+	QCOMPARE(aOld->getCrlDays(), 30);
+	QCOMPARE(bOld->getCrlDays(), 14);
 	QCOMPARE(validity(a), QString("P30D"));
 	QCOMPARE(validity(b), QString("P14D"));
 	QVERIFY(AuditLog::verify().ok());
@@ -521,6 +545,50 @@ void test_service_crl_settings::goneWithTheLastGeneration()
 }
 
 /* a new key is a new issuer; its CRLs are to be issued like the old ones */
+/* Not taken over, because the newest one is damaged: it must not stay for the
+ * next CA with the item id, and the entry says what is gone */
+void test_service_crl_settings::goneWithItsGeneration()
+{
+	pki_x509 *ca = issue("Damaged CA");
+	QVERIFY(ca);
+	pki_x509 *nu = renew(ca);
+	QVERIFY(nu);
+	oldSetting(ca, 30, 8192);
+	oldSetting(nu, 14, 8192);
+	sql("UPDATE settings SET value='{' WHERE key_=?", { oldKey(nu) });
+	QString key = oldKey(nu);
+	qint64 item = id(nu);
+	certs()->deleteItems(ctx, { nu });
+	QVERIFY(row(key).isEmpty());
+	AuditEntry e = AuditLog::entries().last();
+	QCOMPARE(e.action, QString("object.delete"));
+	QCOMPARE(e.params["discarded_settings"].toString(),
+		QString("%1=invalid %1=P14D").arg(item));
+	QCOMPARE(validity(ca), QString("P30D"));
+}
+
+/* The re-key is the way out of a lost key: damaged settings do not stop it */
+void test_service_crl_settings::rekeyOfDamagedOnes()
+{
+	pki_x509 *ca = issue("Damaged CA");
+	QVERIFY(ca);
+	store(ca, "P30D", 8192);
+	sql("UPDATE settings SET value='{' WHERE key_=?",
+		{ "crlset_" + IssuerState::issuerId(ca).left(13) });
+	int entries = settingEntries().size();
+	pki_x509 *nu = renew(ca, "P1Y", Database.model<db_key>()->newKey(
+				keyjob("EC:prime256v1"), "new key"));
+	QVERIFY(nu);
+	QVERIFY(issuerRow(nu).isEmpty());
+	QCOMPARE(validity(nu), QString("P7D"));
+	QCOMPARE(settingEntries().size(), entries);
+	QCOMPARE(issuerRow(ca), QString("{"));
+	AuditEntry e = AuditLog::entries().last();
+	QCOMPARE(e.action, QString("certificate.renew"));
+	QVERIFY(e.params["warning"].toString().split(',').contains(
+			"crl_settings_not_inherited"));
+}
+
 void test_service_crl_settings::rekeyCopiesThem()
 {
 	pki_x509 *ca = issue("Rekey CA"), *plain = issue("Plain CA");
@@ -708,6 +776,19 @@ void test_service_crl_settings::issuerIdStays_data()
 			{ "O", "x" }, { "1.3.6.1.4.1.99999.7", "abc" } }
 		<< "1.3.6.1.4.1.99999.7=#0C03616263,O=x"
 		<< "6111f49063b785a4191f832c3d6bdc1b3da8095a6317100045d92483c4ffe001";
+	/* fromUtf8() drops it only at the start of the whole text */
+	QTest::newRow("byte order mark") << QList<NamePart>{
+			{ "O", "x" }, { "CN", "\xef\xbb\xbfRoot" } }
+		<< QString::fromUtf8("CN=\xef\xbb\xbfRoot,O=x")
+		<< "73c9180070ad1db40ecd13392df1bfc61d828f99bb35132df39e5e74d24bea7a";
+	/* X509_NAME_print_ex() cuts an OID after 79 characters */
+	QTest::newRow("long OID") << QList<NamePart>{
+			{ "O", "x" }, { "1.3.6.1.4.1.99999.1234567.1234567.1234567."
+			"1234567.1234567.1234567.1234567.1234567.1234567.1234567",
+			"abc" } }
+		<< "1.3.6.1.4.1.99999.1234567.1234567.1234567.1234567.1234567."
+			"1234567.1234567.12345=#0C03616263,O=x"
+		<< "07f5cffd7bb8f819fb016151d90104ce375dde0442651b814a5b13c4cb89541c";
 	/* the CA id of a Merkle Tree CA (BTD-338): 32473.1 as RELATIVE-OID */
 	QTest::newRow("RELATIVE-OID") << QList<NamePart>{
 			{ "1.3.6.1.5.5.7.25.3", QByteArray("\x81\xfd\x59\x01"), 13 } }
