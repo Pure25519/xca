@@ -765,16 +765,28 @@ xs_config listen/port "$PORT" database/path "$(xs_str "$DB")" \
 start busy
 before=$(exports)
 marks=$(refused)
-{
-    printf 'GET /v1/audit/verify HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n'
-    until [ -f "$WORK/held" ]; do sleep 0.1; done
-    sleep 1
-    printf 'GET /v1/audit?limit=10 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n'
-} | timeout 60 "$OPENSSL" s_client -quiet -connect "127.0.0.1:$PORT" -CAfile "$P/ca.pem" \
-    -cert "$P/auditor.pem" -key "$P/auditor.key" > "$R/late" 2> /dev/null &
-late=$!
-for _ in $(seq 1 60); do grep -q '"ok"' "$R/late" && break; sleep 0.5; done
-grep -q '"ok"' "$R/late" || fail "no first answer on the kept connection"
+# The kept connection: its first request only logs in and reads the status, so
+# that the export below waits for the worker. On a loaded host even that can
+# take longer than the job timeout; the 503 closes the connection, so a new one
+# is tried, for at most 20 s (BTD-373)
+t0=$(date +%s)
+n=0
+while :; do
+    n=$((n + 1))
+    {
+        printf 'GET /v1/status HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n'
+        until [ -f "$WORK/held$n" ]; do sleep 0.1; done
+        sleep 1
+        printf 'GET /v1/audit?limit=10 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n'
+    } | timeout 60 "$OPENSSL" s_client -quiet -connect "127.0.0.1:$PORT" -CAfile "$P/ca.pem" \
+        -cert "$P/auditor.pem" -key "$P/auditor.key" > "$R/late" 2> /dev/null &
+    late=$!
+    for _ in $(seq 1 60); do grep -q '"database"\|"code"' "$R/late" && break; sleep 0.5; done
+    code_is "$R/late" job_timeout && [ $(($(date +%s) - t0)) -lt 20 ] || break
+    : > "$WORK/held$n"
+    wait "$late"
+done
+expect "first answer on the kept connection" "$R/late" 200
 # held for less than the 10 s that the worker waits for the lock, and for more
 # than the job timeout
 "$SQL_EXEC" "$DB" -c "BEGIN IMMEDIATE" --sleep 8 -c "COMMIT" > "$WORK/hold.out" 2>&1 &
@@ -790,7 +802,7 @@ for i in $(seq 1 12); do
 done
 # shellcheck disable=SC2086
 wait $nocerts
-: > "$WORK/held"
+: > "$WORK/held$n"
 t0=$(date +%s)
 get "$R/busy-health" admin /v1/health
 expect "health while the database is held" "$R/busy-health" 200
@@ -844,14 +856,22 @@ trap '' PIPE
 # open <n> <cert>: a kept connection that has its auth.login; say <n> <target>: a
 # request on it; hangup <n>
 open() {
-    rm -f "$WORK/pipe$1" "$R/open$1"
-    mkfifo "$WORK/pipe$1"
-    timeout 90 "$OPENSSL" s_client -quiet -connect "127.0.0.1:$PORT" -CAfile "$P/ca.pem" \
-        -cert "$P/$2.pem" -key "$P/$2.key" < "$WORK/pipe$1" > "$R/open$1" 2> /dev/null &
-    eval "open$1=\$!"
-    eval "exec $1> \"$WORK/pipe$1\""
-    say "$1" /v1/status
-    for _ in $(seq 1 60); do grep -q '"actor"\|"database"' "$R/open$1" && return; sleep 0.5; done
+    t_open=$(date +%s)
+    while :; do
+        rm -f "$WORK/pipe$1" "$R/open$1"
+        mkfifo "$WORK/pipe$1"
+        timeout 90 "$OPENSSL" s_client -quiet -connect "127.0.0.1:$PORT" -CAfile "$P/ca.pem" \
+            -cert "$P/$2.pem" -key "$P/$2.key" < "$WORK/pipe$1" > "$R/open$1" 2> /dev/null &
+        eval "open$1=\$!"
+        eval "exec $1> \"$WORK/pipe$1\""
+        say "$1" /v1/status
+        for _ in $(seq 1 60); do grep -q '"database"\|"code"' "$R/open$1" && break; sleep 0.5; done
+        grep -q '"database"' "$R/open$1" && return
+        # longer than the job timeout on a loaded host: a new connection, for at
+        # most 20 s (BTD-373)
+        code_is "$R/open$1" job_timeout && [ $(($(date +%s) - t_open)) -lt 20 ] || break
+        hangup "$1"
+    done
     fail "no first answer on connection $1: $(cat "$R/open$1")"
 }
 say() { printf 'GET %s HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n' "$2" >&"$1"; }

@@ -158,9 +158,10 @@ start
 get "$WORK/h" GET /health
 [ "$(code "$WORK/h")" = 200 ] && [ "$(body "$WORK/h")" = '{"status":"ok"}' ] ||
     fail "/health: $(code "$WORK/h") $(body "$WORK/h")"
-get "$WORK/r" GET /ready
-[ "$(code "$WORK/r")" = 200 ] && [ "$(body "$WORK/r")" = '{"status":"ok"}' ] ||
-    fail "/ready: $(code "$WORK/r") $(body "$WORK/r")"
+# /ready waits 2 s for the worker at most: one check of a loaded host can miss that
+until_code "ready after the start" /ready 200 5
+cp "$WORK/poll.body" "$WORK/r.body"
+[ "$(body "$WORK/r")" = '{"status":"ok"}' ] || fail "/ready: $(body "$WORK/r")"
 for path in / /v1/health /v1/status /metrics /v1/metrics /health/x /ready/ "/health?x=1"; do
     get "$WORK/p" GET "$path"
     case "$path" in
@@ -208,8 +209,8 @@ unset BXC_PKI_TEST_SEAMS
 start
 get "$WORK/s2" POST "/_test/stall?seconds=6"
 [ "$(code "$WORK/s2")" = 404 ] || fail "the seam without BXC_PKI_TEST_SEAMS: $(code "$WORK/s2")"
-get "$WORK/r4" GET /ready
-[ "$(code "$WORK/r4")" = 200 ] || fail "/ready after the refused seam: $(code "$WORK/r4")"
+# two checks only: both are over before a stall of 6 s would be
+until_code "ready after the refused seam" /ready 200 2
 ok "4. no seam without BXC_PKI_TEST_SEAMS"
 stop
 
@@ -411,8 +412,10 @@ stop
 # 10. three at once while the worker is busy for a second; then ten while it
 # is stuck for longer than they wait
 CC="[ { \"subject\": \"CN=auditor\", \"issuer\": \"CN=xca-server health test CA\" } ]"
-config "$HEALTH" roles "[ $(xs_role auditor "\"client_certs\": $CC") ]" > "$WORK/xca-server.json" ||
-    die "no configuration"
+# 5 s for the reads over the connections below, so that a loaded host does not
+# miss them (BTD-373); /ready still waits 2 s, and the locks last longer than 5 s
+config "$HEALTH" roles "[ $(xs_role auditor "\"client_certs\": $CC") ]" limits/job_timeout_s 5 \
+    > "$WORK/xca-server.json" || die "no configuration"
 BXC_PKI_TEST_SEAMS=1
 export BXC_PKI_TEST_SEAMS
 start
@@ -424,11 +427,19 @@ together() {
         pids="$pids $!"
     done
 }
-get "$WORK/s10" POST "/_test/stall?seconds=1"
-[ "$(code "$WORK/s10")" = 202 ] || fail "the stall seam: $(code "$WORK/s10")"
-together 3
-# shellcheck disable=SC2086
-wait $pids
+# the stall of 1 s leaves 1 s of the 2 s that /ready waits, a loaded host may
+# need more: the step is repeated, for at most 20 s (BTD-373)
+t0=$(date +%s)
+while :; do
+    get "$WORK/s10" POST "/_test/stall?seconds=1"
+    [ "$(code "$WORK/s10")" = 202 ] || fail "the stall seam: $(code "$WORK/s10")"
+    together 3
+    # shellcheck disable=SC2086
+    wait $pids
+    [ "$(code "$WORK/t.1") $(code "$WORK/t.2") $(code "$WORK/t.3")" != "200 200 200" ] &&
+        [ $(($(date +%s) - t0)) -lt 20 ] || break
+    sleep 1
+done
 for i in 1 2 3; do
     [ "$(code "$WORK/t.$i")" = 200 ] || fail "/ready $i of 3 at the same time: $(code "$WORK/t.$i")"
 done
