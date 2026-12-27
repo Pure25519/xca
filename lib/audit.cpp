@@ -4,6 +4,7 @@
  */
 
 #include "audit.h"
+#include "index_check.h"
 #include "test_seams.h"
 #include "audit_key.h"
 #include "database_model.h"
@@ -42,6 +43,7 @@ const char AuditLog::actionKeyCreate[] = "audit.key_create";
 const char AuditLog::actionSettingsMigrate[] = "settings.migrate";
 const char AuditLog::actionSettingsUpdate[] = "settings.update";
 const char AuditLog::actionRowsSkipped[] = "database.rows_skipped";
+const char AuditLog::actionReindex[] = "database.reindex";
 const char AuditLog::actionServerStart[] = "server.start";
 const char AuditLog::actionServerStop[] = "server.stop";
 const char AuditLog::actionExport[] = "audit.export";
@@ -210,6 +212,8 @@ const QStringList &AuditParams::allowList()
 		/* the earliest nextUpdate of the client CRLs of xca-server
 		 * at its start and reload (BTD-313) */
 		"crl_next_update",
+		/* what database.reindex repaired (BTD-372) */
+		"tables", "findings",
 	};
 	/* Signed checkpoints and the audit keys (BTD-37) */
 	static const QStringList withCheckpoints = list + QStringList {
@@ -478,6 +482,8 @@ QVariantMap AuditVerifyResult::toMap() const
 	m["pin_warning"] = pins.minCheckpoint > 0 &&
 				pins.checkpointHash.isEmpty() ?
 		QVariant("checkpoint_number_only") : QVariant();
+	m["index_findings"] = indexFindings;
+	m["index_findings_total"] = indexFindingsTotal;
 	return m;
 }
 
@@ -618,8 +624,8 @@ static AuditEntry headEntry()
 	XSqlQuery q;
 	AuditEntry e;
 
-	SQL_PREPARE(q, "SELECT seq, hash FROM audit_log "
-			"ORDER BY seq DESC LIMIT 1");
+	SQL_PREPARE(q, "SELECT seq, hash FROM audit_log" + IndexCheck::avoidIndex() +
+			" ORDER BY seq DESC LIMIT 1");
 	q.exec();
 	throwOnError(q);
 	if (q.next()) {
@@ -864,8 +870,8 @@ static qint64 lastCheckpointSeq(qint64 head, int *interval = nullptr)
 {
 	XSqlQuery q;
 
-	SQL_PREPARE(q, "SELECT seq, params FROM audit_log WHERE action=? "
-			"AND seq<=? ORDER BY seq DESC LIMIT 1");
+	SQL_PREPARE(q, "SELECT seq, params FROM audit_log" + IndexCheck::avoidIndex() +
+			" WHERE action=? AND seq<=? ORDER BY seq DESC LIMIT 1");
 	q.bindValue(0, QString(AuditLog::actionCheckpoint));
 	q.bindValue(1, head);
 	q.exec();
@@ -1241,8 +1247,8 @@ QVariantMap AuditLog::lastParams(const QString &action)
 	XSqlQuery q;
 	QVariantMap params;
 
-	SQL_PREPARE(q, "SELECT params FROM audit_log WHERE action=? "
-			"ORDER BY seq DESC LIMIT 1");
+	SQL_PREPARE(q, "SELECT params FROM audit_log" + IndexCheck::avoidIndex() +
+			" WHERE action=? ORDER BY seq DESC LIMIT 1");
 	q.bindValue(0, action);
 	q.exec();
 	throwOnError(q);
@@ -1300,7 +1306,8 @@ static qint64 unanchoredTail(qint64 entries, qint64 anchored, qint64 baseline)
 static qint64 entryCount()
 {
 	XSqlQuery q;
-	SQL_PREPARE(q, "SELECT COUNT(*) FROM audit_log");
+	SQL_PREPARE(q, "SELECT COUNT(*) FROM audit_log" +
+			IndexCheck::avoidIndex());
 	q.exec();
 	throwOnError(q);
 	return q.next() ? q.value(0).toLongLong() : 0;
@@ -1582,7 +1589,8 @@ static QByteArray publicKey(const QString &id)
 {
 	XSqlQuery q;
 
-	SQL_PREPARE(q, "SELECT public_key FROM audit_keys WHERE key_id=?");
+	SQL_PREPARE(q, "SELECT public_key FROM audit_keys" + noIndex() +
+			" WHERE key_id=?");
 	q.bindValue(0, id);
 	q.exec();
 	throwOnError(q);
@@ -1593,7 +1601,8 @@ static bool anyAuditKey()
 {
 	XSqlQuery q;
 
-	SQL_PREPARE(q, "SELECT 1 FROM audit_keys LIMIT 1");
+	SQL_PREPARE(q, "SELECT 1 FROM audit_keys" + IndexCheck::avoidIndex() +
+			" LIMIT 1");
 	q.exec();
 	throwOnError(q);
 	return q.next();
@@ -2002,6 +2011,18 @@ class revocationState
 }
 
 AuditVerifyResult AuditLog::verify(const AuditVerifyPins &pins)
+{
+	AuditVerifyResult r = verifyEntries(pins);
+	/* outside of the read transaction: an I/O error would end it */
+	QStringList findings = IndexCheck::inspect();
+	r.indexFindingsTotal = findings.size();
+	r.indexFindings = findings.mid(0, 10);
+	if (!findings.isEmpty() && r.reason.isEmpty())
+		r.reason = "database_index";
+	return r;
+}
+
+AuditVerifyResult AuditLog::verifyEntries(const AuditVerifyPins &pins)
 {
 	typedef QPair<qint64, QString> revKey;
 	AuditVerifyResult r;

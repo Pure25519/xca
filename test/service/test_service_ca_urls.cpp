@@ -819,7 +819,7 @@ void test_service_ca_urls::damagedRowOfAnotherCa()
 }
 
 /* An issuance that fails after the URLs were read, and a store that fails
- * after the old row was deleted, leave the row as it was */
+ * while it replaces the row, leave the row as it was */
 void test_service_ca_urls::failureLeavesTheRow()
 {
 	pki_x509 *ca = root();
@@ -832,7 +832,7 @@ void test_service_ca_urls::failureLeavesTheRow()
 	QVERIFY(sql("DROP TRIGGER btd354_c"));
 	QCOMPARE(row(ca), before);
 
-	QVERIFY(sql("CREATE TRIGGER btd354_s BEFORE INSERT ON settings "
+	QVERIFY(sql("CREATE TRIGGER btd354_s BEFORE UPDATE ON settings "
 		"BEGIN SELECT RAISE(ABORT, 'no'); END"));
 	QCOMPARE(code([&]() { urls({ "http://x.lab/x.crl" }).store(ctx, ca); }),
 		QString("database_error"));

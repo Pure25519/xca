@@ -4,12 +4,15 @@
  */
 
 #include "issuer_state.h"
+#include "crl_policy.h"
 #include "audit.h"
 #include "database_model.h"
 #include "db_crl.h"
 #include "db_x509.h"
 #include "exception.h"
 #include "func.h"
+#include "index_check.h"
+#include "issuance.h"
 #include "pki_crl.h"
 #include "pki_x509.h"
 #include "sql.h"
@@ -50,8 +53,10 @@ QList<QVariant> IssuerState::ids(const pki_x509 *ca)
 		return list;
 	XSqlQuery q;
 	/* certs.ca is 0 for a CA with a damaged extension (BTD-345) */
+	QString raw = IndexCheck::avoidIndex();
 	SQL_PREPARE(q, "SELECT x509super.item, certs.ca, certs.cert "
-		"FROM x509super JOIN certs ON certs.item = x509super.item "
+		"FROM x509super" + raw + " JOIN certs" + raw +
+		" ON certs.item = x509super.item "
 		"WHERE x509super.subj_hash=? "
 		"AND x509super.key_hash=? ORDER BY x509super.item");
 	q.bindValue(0, QVariant(ca->getSubject().hashNum()));
@@ -84,7 +89,8 @@ QVariant IssuerState::heir(const pki_x509 *ca, bool *signs)
 	XSqlQuery q;
 	if (signs)
 		*signs = false;
-	SQL_PREPARE(q, "SELECT ca FROM certs WHERE item=?");
+	SQL_PREPARE(q, "SELECT ca FROM certs" + IndexCheck::avoidIndex() +
+			" WHERE item=?");
 	foreach(const QVariant &id, ids(ca)) {
 		if (id.toULongLong() == ca->getSqlItemId().toULongLong())
 			continue;
@@ -185,7 +191,7 @@ void IssuerState::refuseDamagedRows(const QVariant &caId)
 }
 
 /* as a1int::toHex() writes it: rows of older databases may differ */
-static QString normalized(const QString &stored)
+QString IssuerState::normalized(const QString &stored)
 {
 	a1int serial;
 	serial.setHex(stored);
@@ -212,7 +218,7 @@ static QString storedSerial(const QVariant &caId, const QString &hex)
 	while (nextOrThrow(q)) {
 		if (IssuerState::damagedRow(caId.toLongLong(), q.value(0)))
 			continue;
-		if (normalized(q.value(0).toString()) == hex)
+		if (IssuerState::normalized(q.value(0).toString()) == hex)
 			return q.value(0).toString();
 	}
 	return QString();
@@ -222,8 +228,12 @@ static QString storedSerial(const QVariant &caId, const QString &hex)
 static QHash<QString, revocationRow> rowMap(const QVariant &caId)
 {
 	QHash<QString, revocationRow> map;
-	for (const revocationRow &r : IssuerState::rows(caId))
-		map.insert(normalized(r.serial), r);
+	/* of two rows for one serial the first one, as in crlEntries() */
+	for (const revocationRow &r : IssuerState::rows(caId)) {
+		QString hex = IssuerState::normalized(r.serial);
+		if (!map.contains(hex))
+			map.insert(hex, r);
+	}
 	return map;
 }
 
@@ -321,6 +331,26 @@ bool IssuerState::isRevoked(const pki_x509 *ca, const a1int &serial)
 	for (const QVariant &id : ids(ca)) {
 		if (!storedSerial(id, serial.toHex()).isNull())
 			return true;
+	}
+	return false;
+}
+
+bool IssuerState::compromisesKey(int reason)
+{
+	return reason == CRL_REASON_KEY_COMPROMISE ||
+		reason == CRL_REASON_CA_COMPROMISE ||
+		reason == CRL_REASON_AA_COMPROMISE;
+}
+
+bool IssuerState::keyCompromised(const pki_x509 *ca, const a1int &serial)
+{
+	const QString hex = serial.toHex();
+	for (const QVariant &id : primaryFirst(ca)) {
+		for (const revocationRow &r : rows(id)) {
+			if (normalized(r.serial) == hex &&
+			    compromisesKey(r.record.value(4).toInt()))
+				return true;
+		}
 	}
 	return false;
 }
@@ -440,7 +470,8 @@ static qint64 storedNumber(const QVariant &caId)
 {
 	XSqlQuery q;
 
-	SQL_PREPARE(q, "SELECT crlNo FROM authority WHERE item=?");
+	SQL_PREPARE(q, "SELECT crlNo FROM authority" + IndexCheck::avoidIndex() +
+			" WHERE item=?");
 	q.bindValue(0, caId);
 	execOrThrow(q);
 	return q.first() ? q.value(0).toLongLong() : 0;
@@ -474,8 +505,8 @@ void IssuerState::storeCrlNumber(pki_x509 *ca, qint64 number,
 {
 	for (const QVariant &id : ids(ca)) {
 		XSqlQuery q;
-		SQL_PREPARE(q, "UPDATE authority set crlNo=?, crlExpire=? "
-				"WHERE item=?");
+		SQL_PREPARE(q, "UPDATE authority" + IndexCheck::avoidIndex() +
+				" set crlNo=?, crlExpire=? WHERE item=?");
 		q.bindValue(0, number);
 		q.bindValue(1, expire.toPlain());
 		q.bindValue(2, id);
@@ -484,21 +515,63 @@ void IssuerState::storeCrlNumber(pki_x509 *ca, qint64 number,
 	}
 }
 
+/* The state of cert from its row in own, else in all; undone by a
+ * rollback */
+static void show(pki_x509 *cert, const QHash<QString, revocationRow> &own,
+		const QHash<QString, revocationRow> &all)
+{
+	const QString hex = cert->getSerial().toHex();
+	const x509rev old = cert->getRevocation();
+	cert->setRevoked(own.contains(hex) ? own[hex].rev() :
+			all.contains(hex) ? all[hex].rev() : x509rev());
+	DbTransaction::onRollback([cert, old]() {
+		cert->setRevoked(old);
+	});
+}
+
 void IssuerState::refresh(const pki_x509 *ca)
 {
-	for (pki_x509 *g : generations(ca)) {
-		QHash<QString, revocationRow> map = rowMap(g->getSqlItemId());
+	/* as loadContainer(): a row of any generation in the database
+	 * counts, also of one that did not load */
+	QHash<QString, revocationRow> all;
+	QList<pki_x509 *> list;
+	QList<QHash<QString, revocationRow> > maps;
+	for (const QVariant &id : ids(ca)) {
+		const QHash<QString, revocationRow> map = rowMap(id);
+		for (auto i = map.cbegin(); i != map.cend(); ++i)
+			if (!all.contains(i.key()))
+				all.insert(i.key(), i.value());
+		pki_x509 *g = dynamic_cast<pki_x509 *>(
+				Store.find(id.toULongLong()));
+		if (g) {
+			list << g;
+			maps << map;
+		}
+	}
+	/* certificates whose issuer column is empty hang below no CA */
+	for (pki_x509 *cert : Store.getAll<pki_x509>()) {
+		if (cert->getSigner())
+			continue;
+		const QString hex = cert->getSerial().toHex();
+		const bool listed = all.contains(hex);
+		if (!cert->isRevoked() && !listed)
+			continue;
+		/* issuerOf() walks the store: only for a certificate of this
+		 * issuer whose state changes */
+		if (X509_NAME_cmp(X509_get_issuer_name(cert->getCert()),
+				X509_get_subject_name(ca->getCert())) != 0 ||
+		    (listed && cert->isRevoked() &&
+		     cert->getRevocation().identical(all[hex].rev().adopted())))
+			continue;
+		if (list.contains(RenewalSpec::issuerOf(cert)))
+			show(cert, all, all);
+	}
+	for (int k = 0; k < list.size(); k++) {
+		pki_x509 *g = list[k];
 		foreach(pki_base *p, g->getChildItems()) {
 			pki_x509 *cert = dynamic_cast<pki_x509 *>(p);
-			if (!cert)
-				continue;
-			QString hex = cert->getSerial().toHex();
-			x509rev old = cert->getRevocation();
-			cert->setRevoked(map.contains(hex) ? map[hex].rev() :
-							x509rev());
-			DbTransaction::onRollback([cert, old]() {
-				cert->setRevoked(old);
-			});
+			if (cert)
+				show(cert, maps[k], all);
 		}
 		qint64 n = storedNumber(g->getSqlItemId());
 		a1int num;
@@ -550,7 +623,7 @@ class History
 	bool sound(qint64 seq)
 	{
 		if (!verified) {
-			broken = AuditLog::verify().firstBrokenSeq;
+			broken = AuditLog::verifyEntries().firstBrokenSeq;
 			verified = true;
 		}
 		return !broken || seq < broken;
@@ -954,7 +1027,8 @@ QStringList IssuerState::sync(const ServiceContext &ctx, pki_x509 *ca,
 		if (storedNumber(id) >= number)
 			continue;
 		XSqlQuery q;
-		SQL_PREPARE(q, "UPDATE authority SET crlNo=? WHERE item=?");
+		SQL_PREPARE(q, "UPDATE authority" + IndexCheck::avoidIndex() +
+				" SET crlNo=? WHERE item=?");
 		q.bindValue(0, number);
 		q.bindValue(1, id);
 		AffectedItems(id);
@@ -1009,7 +1083,8 @@ static QString caSet(const pki_x509 *without = nullptr)
 {
 	QByteArray ids;
 	XSqlQuery q;
-	SQL_PREPARE(q, "SELECT item FROM certs WHERE ca=1 ORDER BY item");
+	SQL_PREPARE(q, "SELECT item FROM certs" + IndexCheck::avoidIndex() +
+			" WHERE ca=1 ORDER BY item");
 	execOrThrow(q);
 	while (nextOrThrow(q)) {
 		if (!without || q.value(0).toULongLong() !=
@@ -1023,7 +1098,8 @@ static QString caSet(const pki_x509 *without = nullptr)
 static QString marker()
 {
 	XSqlQuery q;
-	SQL_PREPARE(q, "SELECT value FROM settings WHERE key_=?");
+	SQL_PREPARE(q, "SELECT value FROM settings" + noIndex() +
+			" WHERE key_=?");
 	q.bindValue(0, markerKey);
 	execOrThrow(q);
 	return q.first() ? q.value(0).toString() : QString();
@@ -1033,8 +1109,9 @@ QStringList IssuerState::heal(const ServiceContext &ctx)
 {
 	QStringList restored;
 	/* nothing is written from a part of the items, and the database
-	 * stays usable for saving its keys (BTD-371) */
-	if (database_model::load_incomplete)
+	 * stays usable for saving its keys (BTD-371); a damaged database
+	 * is not written either (BTD-372) */
+	if (database_model::load_incomplete || IndexCheck::anyProblem())
 		return restored;
 	Transaction;
 	TransThrow();
@@ -1060,14 +1137,9 @@ bool IssuerState::markerCurrent(const pki_x509 *without)
 
 void IssuerState::saveMarker()
 {
-	XSqlQuery q;
-	SQL_PREPARE(q, "DELETE FROM settings WHERE key_=?");
-	q.bindValue(0, markerKey);
-	execOrThrow(q);
-	SQL_PREPARE(q, "INSERT INTO settings (key_, value) VALUES (?, ?)");
-	q.bindValue(0, markerKey);
-	q.bindValue(1, caSet());
-	execOrThrow(q);
+	QSqlError e = storeSettingsRow(markerKey, caSet());
+	if (e.isValid())
+		throwSqlError(e, QObject::tr("Database error"));
 }
 
 bool IssuerState::incomplete()
@@ -1089,8 +1161,9 @@ bool IssuerState::incomplete()
 			continue;
 		for (const QVariant &id : members) {
 			XSqlQuery q;
-			SQL_PREPARE(q, "SELECT predecessor FROM renewals "
-				"WHERE item=? AND rekey=0");
+			SQL_PREPARE(q, "SELECT predecessor FROM renewals" +
+				IndexCheck::avoidIndex() +
+				" WHERE item=? AND rekey=0");
 			q.bindValue(0, id);
 			execOrThrow(q);
 			if (q.first())
@@ -1110,13 +1183,14 @@ QList<qint64> IssuerState::revokedElsewhere()
 		for (const QVariant &id : ids(issuer.first))
 			members << QString::number(id.toLongLong());
 		XSqlQuery q;
-		SQL_PREPARE(q, QString("SELECT c.item FROM certs c "
+		SQL_PREPARE(q, QString("SELECT c.item FROM certs c%4 "
 			"WHERE c.issuer IN (%1) AND c.serial IN "
 			"(SELECT serial FROM revocations%2 "
 			"WHERE caId IN (%1)) "
 			"AND NOT EXISTS (SELECT 1 FROM %3 r "
 			"WHERE r.caId = c.issuer AND r.serial = c.serial)")
-			.arg(members.join(","), noIndex(), searchableTable()));
+			.arg(members.join(","), noIndex(), searchableTable(),
+				IndexCheck::avoidIndex()));
 		execOrThrow(q);
 		while (nextOrThrow(q))
 			items << q.value(0).toLongLong();
@@ -1256,6 +1330,28 @@ QList<x509rev> IssuerState::crlEntries(const pki_x509 *ca,
 			list << rev;
 	}
 	return list;
+}
+
+QStringList IssuerState::casWithWrongCrl()
+{
+	bool unreadable = false;
+	try {
+		refuseDamagedRows();
+	} catch (serviceError &) {
+		/* it may belong to any CA */
+		unreadable = true;
+	}
+	QStringList names;
+	for (const auto &issuer : issuers()) {
+		/* XCA signs no CRL without the key of the CA */
+		pki_key *key = issuer.first->getRefKey();
+		if (!key || key->isPubKey())
+			continue;
+		pki_crl *crl = CrlPolicy::latestCrl(issuer.first);
+		if (crl && (unreadable || lacksEntries(issuer.first, crl)))
+			names << issuer.first->getIntName();
+	}
+	return names;
 }
 
 bool IssuerState::lacksEntries(const pki_x509 *ca, pki_crl *crl)

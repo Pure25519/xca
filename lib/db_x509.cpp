@@ -6,6 +6,7 @@
  */
 
 #include "db_x509.h"
+#include "index_check.h"
 #include "issuer_state.h"
 #include "db_x509req.h"
 #include "db_crl.h"
@@ -56,13 +57,46 @@ void db_x509::loadContainer()
 
 	XSqlQuery q;
 	try {
-	SQL_PREPARE(q, "SELECT item, issuer FROM certs "
-			"WHERE issuer is NOT NULL");
+	/* The revocation shown: from the table itself and by the serial as
+	 * a number. view_certs joins the text of the serial, and a lookup
+	 * may go through a damaged index (BTD-372). "CA:serial" to row */
+	QHash<QString, x509rev> revoked;
+	QSet<QString> serials;
+	/* as in db_base::loadContainer(): the first row of an item counts */
+	QSet<qlonglong> seen;
+	SQL_PREPARE(q, "SELECT caId, serial, date, invaldate, crlNo, "
+			"reasonBit FROM revocations" + noIndex());
+	execOrThrow(q);
+	while (nextOrThrow(q)) {
+		if (IssuerState::damagedRow(q.value(0), q.value(1))) {
+			database_model::damagedRevocation(
+				q.value(0).toString(), q.value(1).toString());
+			continue;
+		}
+		/* of two rows the first one, as in crlEntries() */
+		const QString serial =
+			IssuerState::normalized(q.value(1).toString());
+		const QString key = QString::number(q.value(0).toLongLong()) +
+				":" + serial;
+		serials << serial;
+		if (!revoked.contains(key))
+			revoked.insert(key, x509rev(q.record(), 1));
+	}
+	SQL_PREPARE(q, "SELECT item, issuer FROM certs" +
+			IndexCheck::avoidIndex() + " WHERE issuer is NOT NULL");
 	execOrThrow(q);
 	while (nextOrThrow(q)) {
 		pki_base *root = treeItem;
 		pki_x509 *cert = Store.lookupPki<pki_x509>(q.value(0));
 		pki_x509 *issuer = Store.lookupPki<pki_x509>(q.value(1));
+		if (cert && seen.contains(q.value(0).toLongLong()))
+			continue;
+		if (cert) {
+			seen << q.value(0).toLongLong();
+			cert->setRevoked(revoked.value(
+				QString::number(q.value(1).toLongLong()) +
+				":" + cert->getSerial().toHex()));
+		}
 		if (cert && issuer) {
 			cert->setSigner(issuer);
 			if (cert != issuer)
@@ -74,6 +108,30 @@ void db_x509::loadContainer()
 				<< "to" << root->getIntName();
 			treeItem->takeChild(cert);
 			root->insert(cert);
+		}
+	}
+	/* A row under another generation of the issuer, and a certificate
+	 * whose issuer column is empty since its generation was deleted */
+	QHash<pki_x509 *, QList<QVariant> > generations;
+	for (pki_x509 *cert : Store.getAll<pki_x509>()) {
+		/* issuerOf() walks the store: only for a revoked serial */
+		if (cert->isRevoked() ||
+		    !serials.contains(cert->getSerial().toHex()))
+			continue;
+		pki_x509 *issuer = cert->getSigner();
+		if (!issuer)
+			issuer = RenewalSpec::issuerOf(cert);
+		if (!issuer || issuer == cert)
+			continue;
+		if (!generations.contains(issuer))
+			generations[issuer] = IssuerState::ids(issuer);
+		for (const QVariant &id : generations[issuer]) {
+			const QString key = QString::number(id.toLongLong()) +
+					":" + cert->getSerial().toHex();
+			if (revoked.contains(key)) {
+				cert->setRevoked(revoked[key]);
+				break;
+			}
 		}
 	}
 	} catch (errorEx &ex) {
@@ -109,16 +167,13 @@ pki_base *db_x509::newPKI(enum pki_type type)
 QList<pki_x509 *> db_x509::getAllIssuers()
 {
 	/* Select X509 CA certificates with available private key */
-	return Store.sqlSELECTpki<pki_x509>(
-		"SELECT x509super.item FROM x509super "
-		"JOIN private_keys ON x509super.pkey = private_keys.item "
-		"JOIN certs ON certs.item = x509super.item "
-		"WHERE certs.ca=1") +
-		Store.sqlSELECTpki<pki_x509>(
-		"SELECT x509super.item FROM x509super "
-		"JOIN tokens ON x509super.pkey = tokens.item "
-		"JOIN certs ON certs.item = x509super.item "
-		"WHERE certs.ca=1");
+	QString raw = IndexCheck::avoidIndex();
+	QString from = "SELECT x509super.item FROM x509super" + raw +
+		" JOIN %1" + raw + " ON x509super.pkey = %1.item "
+		"JOIN certs" + raw + " ON certs.item = x509super.item "
+		"WHERE certs.ca=1";
+	return Store.sqlSELECTpki<pki_x509>(from.arg("private_keys")) +
+		Store.sqlSELECTpki<pki_x509>(from.arg("tokens"));
 }
 
 void db_x509::remFromCont(pki_base *pki)
@@ -198,8 +253,9 @@ void db_x509::inToCont(pki_base *pki)
 	/* Search for another certificate (name and key)
 	 * and use its childs if we are newer */
 	items = Store.sqlSELECTpki<pki_x509>(
-		"SELECT x509super.item FROM x509super "
-		"JOIN certs ON certs.item = x509super.item "
+		"SELECT x509super.item FROM x509super" +
+		IndexCheck::avoidIndex() + " JOIN certs" +
+		IndexCheck::avoidIndex() + " ON certs.item = x509super.item "
 		"WHERE certs.ca=1 AND x509super.subj_hash=? "
 		"AND x509super.key_hash=?",
 			QList<QVariant>() << namehash << pubhash);
@@ -241,7 +297,8 @@ void db_x509::inToCont(pki_base *pki)
 	/* move collected childs to us */
 	XSqlQuery q;
 	x509revList revokedChilds;
-	SQL_PREPARE(q, "UPDATE certs SET issuer=? WHERE item=?");
+	SQL_PREPARE(q, "UPDATE certs" + IndexCheck::avoidIndex() +
+			" SET issuer=? WHERE item=?");
 	q.bindValue(0, cert->getSqlItemId());
 	foreach(pki_x509 *child, childs) {
 		if (recursiveSigning(cert, child))
@@ -264,9 +321,11 @@ void db_x509::inToCont(pki_base *pki)
 
 	/* Update CRLs */
 	QList<pki_crl *> crls = Store.sqlSELECTpki<pki_crl>(
-			"SELECT item FROM crls WHERE iss_hash=?",
+			"SELECT item FROM crls" + IndexCheck::avoidIndex() +
+			" WHERE iss_hash=?",
 			QList<QVariant>() << namehash);
-	SQL_PREPARE(q, "UPDATE crls SET issuer=? WHERE item=?");
+	SQL_PREPARE(q, "UPDATE crls" + IndexCheck::avoidIndex() +
+			" SET issuer=? WHERE item=?");
 	foreach(pki_crl *crl, crls) {
 		pki_x509 *old = crl->getIssuer();
 		crl->verify(cert);
@@ -297,6 +356,9 @@ QList<pki_x509*> db_x509::getCerts(bool unrevoked)
 
 void db_x509::writeIndex(const QString &fname, bool hierarchy) const
 {
+	/* an index would list the certificate of a damaged revocation row
+	 * as valid (BTD-372) */
+	IssuerState::refuseDamagedRows();
 	if (hierarchy) {
 		QString dir = fname + "/";
 		if (!QDir().mkpath(fname)) {
@@ -304,10 +366,12 @@ void db_x509::writeIndex(const QString &fname, bool hierarchy) const
 				.arg(fname));
 		}
 		QList<pki_x509*> issuers = Store.sqlSELECTpki<pki_x509>(
-			"SELECT DISTINCT issuer FROM certs WHERE issuer != item");
+			"SELECT DISTINCT issuer FROM certs" +
+			IndexCheck::avoidIndex() + " WHERE issuer != item");
 		foreach(pki_x509 *ca, issuers) {
 			QList<pki_x509*> certs = Store.sqlSELECTpki<pki_x509>(
-				"SELECT item FROM certs WHERE issuer=?",
+				"SELECT item FROM certs" + IndexCheck::avoidIndex() +
+				" WHERE issuer=?",
 				QList<QVariant>()<<QVariant(ca->getSqlItemId()));
 			StagedFile::writeWith(dir + ca->getUnderlinedName() +
 				".txt", false, true, [&](QIODevice &file) {
@@ -316,7 +380,8 @@ void db_x509::writeIndex(const QString &fname, bool hierarchy) const
 		}
 	} else {
 		QList<pki_x509*> certs = Store.sqlSELECTpki<pki_x509>(
-					"SELECT item FROM certs");
+					"SELECT item FROM certs" +
+					IndexCheck::avoidIndex());
 		/* staged: a failed write keeps an old index (BTD-139) */
 		StagedFile::writeWith(fname, false, true,
 			[&](QIODevice &file) { writeIndex(file, certs); });
@@ -360,7 +425,8 @@ bool db_x509::serialInUse(pki_x509 *signer, const a1int &serial)
 		return true;
 
 	XSqlQuery q;
-	SQL_PREPARE(q, "SELECT COUNT(*) FROM certs WHERE issuer=? AND serial=?");
+	SQL_PREPARE(q, "SELECT COUNT(*) FROM certs" + IndexCheck::avoidIndex() +
+			" WHERE issuer=? AND serial=?");
 	q.bindValue(0, signer->getSqlItemId());
 	q.bindValue(1, serial.toHex());
 	q.exec();
@@ -427,7 +493,8 @@ void db_x509::markRequestSigned(pki_x509req *req, pki_x509 *cert)
 		req->setComment(comment);
 	});
 	req->setDone();
-	SQL_PREPARE(q, "UPDATE requests SET signed=? WHERE item=?");
+	SQL_PREPARE(q, "UPDATE requests" + IndexCheck::avoidIndex() +
+			" SET signed=? WHERE item=?");
 	q.bindValue(0, 1);
 	q.bindValue(1, req->getSqlItemId());
 	AffectedItems(req->getSqlItemId());
@@ -439,7 +506,8 @@ void db_x509::markRequestSigned(pki_x509req *req, pki_x509 *cert)
 	a1time a;
 	req->selfComment(tr("Signed on %1 by '%2'").arg(a.toPretty())
 		.arg(issuer ? issuer->getIntName() : tr("Unknown")));
-	SQL_PREPARE(q, "UPDATE items SET comment=? WHERE id=?");
+	SQL_PREPARE(q, "UPDATE items" + IndexCheck::avoidIndex() +
+			" SET comment=? WHERE id=?");
 	q.bindValue(0, req->getComment());
 	q.bindValue(1, req->getSqlItemId());
 	execOrThrow(q, tr("The request '%1' could not be marked as signed")
@@ -494,9 +562,8 @@ static AuditParams issuanceParams(const IssuanceSpec &spec)
 		p.set("rekey", rekey);
 		if (spec.keepSerial)
 			p.set("serial_kept", true);
-		if (rekey && old->isRevoked() &&
-		    old->getRevocation().getReasonBit() ==
-				CRL_REASON_KEY_COMPROMISE)
+		if (rekey && old->isRevoked() && IssuerState::compromisesKey(
+				old->getRevocation().getReasonBit()))
 			p.warn("predecessor_key_compromised");
 	}
 	QStringList policies;
@@ -1097,6 +1164,7 @@ pki_x509 *db_x509::issue(const IssuanceSpec &spec, AuditParams &params,
 	 * other process stores one until this issuance commits (BTD-201) */
 	Transaction;
 	TransThrow();
+	IndexCheck::gateCertificate();
 
 	// Step 1 - Subject and key
 	if (spec.request) {
@@ -1677,6 +1745,7 @@ void db_x509::writeItems(const QList<pki_base *> &list,
 	} else if (xport->match_all(F_PKCS7)) {
 		writePKCS7(exportedObjects(list, xport), file);
 	} else if (xport->match_all(F_INDEX)) {
+		IssuerState::refuseDamagedRows();
 		writeIndex(file, certs);
 	} else if (xport->match_all(F_CAL)) {
 		QStringList vcal;
@@ -2027,7 +2096,8 @@ void db_x509::setCaProperties(const ServiceContext &ctx, pki_x509 *ca,
 		if (!templateChanged)
 			return;
 		XSqlQuery q;
-		SQL_PREPARE(q, "UPDATE authority SET template=? WHERE item=?");
+		SQL_PREPARE(q, "UPDATE authority" + IndexCheck::avoidIndex() +
+			" SET template=? WHERE item=?");
 		q.bindValue(0, templateId);
 		q.bindValue(1, ca->getSqlItemId());
 		AffectedItems(ca->getSqlItemId());

@@ -719,10 +719,11 @@ void test_service_export_defaults::keepLegacyIsAChoice()
 
 void test_service_export_defaults::migrationIsOneTransaction_data()
 {
-	QTest::addColumn<QString>("trigger");
-	QTest::newRow("marker") << "BEFORE INSERT ON settings "
-		"WHEN NEW.key_ = 'pkcs12_migrated'";
-	QTest::newRow("audit entry") << "BEFORE INSERT ON audit_log";
+	QTest::addColumn<QString>("table");
+	QTest::addColumn<QString>("check");
+	QTest::newRow("marker") << "settings" << "key_ <> 'pkcs12_migrated'";
+	/* %1: the number of the newest entry, no further one */
+	QTest::newRow("audit entry") << "audit_log" << "seq <= %1";
 }
 
 /* Algorithm, audit entry and marker are one transaction: when one write
@@ -730,10 +731,27 @@ void test_service_export_defaults::migrationIsOneTransaction_data()
  * on without a message, and the next open migrates */
 void test_service_export_defaults::migrationIsOneTransaction()
 {
-	QFETCH(QString, trigger);
+	QFETCH(QString, table);
+	QFETCH(QString, check);
 	QVERIFY(storeOldSettings(false));
-	QVERIFY(sqlExec("CREATE TRIGGER btd52_fault " + trigger +
-		" BEGIN SELECT RAISE(ABORT, 'BTD-52 injected'); END"));
+	if (check.contains("%1")) {
+		QSqlQuery q("SELECT MAX(seq) FROM audit_log");
+		QVERIFY(q.next());
+		check = check.arg(q.value(0).toLongLong());
+	}
+	/* a constraint that the stored rows meet; a trigger in the file
+	 * would be a finding (BTD-372) */
+	QString constraint = QString(", CONSTRAINT btd52_fault CHECK (%1))")
+			.arg(check);
+	auto change = [&table](const QString &sql, const QString &text) {
+		QString quoted = text;
+		return sqlExec("PRAGMA writable_schema=ON") &&
+			sqlExec(QString("UPDATE sqlite_master SET sql=%1 "
+				"WHERE name='%2'").arg(sql.arg(quoted
+				.replace("'", "''")), table)) &&
+			sqlExec("PRAGMA writable_schema=RESET");
+	};
+	QVERIFY(change("substr(sql, 1, length(sql) - 1) || '%1'", constraint));
 
 	reopenDatabase();
 	QVERIFY(encAlgo::getDefault().legacy());
@@ -743,7 +761,7 @@ void test_service_export_defaults::migrationIsOneTransaction()
 	QCOMPARE(migrationEntries().size(), 0);
 	QVERIFY(AuditLog::verify().ok());
 
-	QVERIFY(sqlExec("DROP TRIGGER btd52_fault"));
+	QVERIFY(change("replace(sql, '%1', ')')", constraint));
 	warning->expectMessage("PBE-SHA1-3DES");
 	reopenDatabase();
 	QCOMPARE(encAlgo::getDefault().getEncAlgoNid(), NID_aes_256_cbc);

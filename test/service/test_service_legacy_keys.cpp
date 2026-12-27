@@ -50,6 +50,7 @@ class test_service_legacy_keys : public ServiceTestCase
   private slots:
 	void fixtureMatchesReader();
 	void openConvertsLegacyKeys();
+	void findingStopsTheConversion();
 	void conversionCommitFails();
 	void damagedBlob_data();
 	void damagedBlob();
@@ -132,6 +133,20 @@ bool test_service_legacy_keys::isPkcs8(const QByteArray &blob)
 	X509_SIG *p8 = d2i_PKCS8_bio(BioByteArray(blob).ro(), nullptr);
 	X509_SIG_free(p8);
 	return p8 != nullptr;
+}
+
+/* While the database has a finding no private key is rewritten (BTD-372) */
+void test_service_legacy_keys::findingStopsTheConversion()
+{
+	openDump("schema8-legacy-keys.sql", true);
+	sql("DELETE FROM settings WHERE key_='legacy-keys-updated'");
+	sql("CREATE TRIGGER zz AFTER INSERT ON items BEGIN SELECT 1; END");
+	QMap<int, QByteArray> before = blobs();
+	reopenDatabase();
+	QCOMPARE(blobs(), before);
+	sql("DROP TRIGGER zz");
+	reopenDatabase();
+	QVERIFY(blobs() != before);
 }
 
 void test_service_legacy_keys::sql(const QString &statement)

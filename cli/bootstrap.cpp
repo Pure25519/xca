@@ -90,7 +90,8 @@ QJsonObject readRow(const QString &kind, const QString &id,
 		const QString &ptr)
 {
 	XSqlQuery q;
-	SQL_PREPARE(q, "SELECT value FROM settings WHERE key_=?");
+	SQL_PREPARE(q, "SELECT value FROM settings" + noIndex() +
+			" WHERE key_=?");
 	q.bindValue(0, rowKey(kind, id));
 	q.exec();
 	checkSql(q);
@@ -113,17 +114,11 @@ void writeRow(const QString &kind, const QString &id, QJsonObject row)
 {
 	row["kind"] = kind;
 	row["bootstrap_id"] = id;
-	XSqlQuery q;
-	SQL_PREPARE(q, "DELETE FROM settings WHERE key_=?");
-	q.bindValue(0, rowKey(kind, id));
-	q.exec();
-	checkSql(q);
-	SQL_PREPARE(q, "INSERT INTO settings (key_, value) VALUES (?, ?)");
-	q.bindValue(0, rowKey(kind, id));
-	q.bindValue(1, QString::fromUtf8(QJsonDocument(row)
-			.toJson(QJsonDocument::Compact)));
-	q.exec();
-	checkSql(q);
+	QSqlError e = storeSettingsRow(rowKey(kind, id), QString::fromUtf8(
+			QJsonDocument(row).toJson(QJsonDocument::Compact)));
+	if (e.isValid())
+		throwSqlError(e, QObject::tr("The bootstrap state could not be "
+			"read or written"));
 }
 
 /* --- CA definitions ------------------------------------------------------- */

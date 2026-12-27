@@ -486,9 +486,15 @@ void test_service_transaction::schemaUpdateFailureStopsOpen()
 			"DROP INDEX i_audit_log_action",
 			"DROP TABLE audit_keys",
 			"UPDATE settings SET value='1' WHERE key_='bxc_schema'",
-			"CREATE TRIGGER btd142_schema BEFORE UPDATE ON settings "
-			"WHEN NEW.key_='bxc_schema' BEGIN SELECT RAISE(ABORT, "
-			"'BTD-142 test: schema update refused'); END" })
+			/* not a trigger, which alone refuses the upgrade
+			 * (BTD-372); the stored row meets the constraint */
+			"PRAGMA writable_schema=ON",
+			"UPDATE sqlite_master SET sql=replace(sql, "
+			"'value TEXT', 'value TEXT CONSTRAINT "
+			"\"BTD-142 test: schema update refused\" CHECK "
+			"(key_<>''bxc_schema'' OR value=''1'')') "
+			"WHERE type='table' AND name='settings'",
+			"PRAGMA writable_schema=RESET" })
 			QVERIFY2(q.exec(statement), CCHAR(q.lastError().text()));
 		db.close();
 	}

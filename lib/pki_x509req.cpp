@@ -9,6 +9,7 @@
 #include <typeinfo>
 
 #include "pki_x509.h"
+#include "index_check.h"
 #include "pki_x509req.h"
 #include "pki_evp.h"
 #include "func.h"
@@ -70,7 +71,8 @@ void pki_x509req::markSigned(bool signe)
 	Transaction;
 	TransThrow();
 
-	SQL_PREPARE(q, "UPDATE requests SET signed=? WHERE item=?");
+	SQL_PREPARE(q, "UPDATE requests" + IndexCheck::avoidIndex() +
+			" SET signed=? WHERE item=?");
 	q.bindValue(0, signe ? 1 : 0);
 	q.bindValue(1, sqlItemId);
 	execOrThrow(q, tr("The request '%1' could not be marked")
@@ -114,6 +116,8 @@ void pki_x509req::createReq(pki_key *key, const x509name &dn,
 		return;
 	}
 	AuditKey::refuseSigning(key);
+	/* the key and the token data are read by item (BTD-372) */
+	IndexCheck::refuse({ "private_keys", "tokens" });
 
 	certBuild::check(X509_REQ_set_version(request, 0L), "request_version");
 	certBuild::check(X509_REQ_set_pubkey(request, key->getPubKey()),

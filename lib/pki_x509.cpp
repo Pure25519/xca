@@ -7,6 +7,7 @@
 
 
 #include "pki_x509.h"
+#include "index_check.h"
 #include "issuer_state.h"
 #include "ca_urls.h"
 #include "cert_index.h"
@@ -78,7 +79,8 @@ QString pki_x509::getMsg(msg_type msg, int n) const
 void pki_x509::resetX509ReqCount() const
 {
 	QList<pki_x509req *> reqs = Store.sqlSELECTpki<pki_x509req>(
-		"SELECT item FROM x509super LEFT JOIN items ON items.id = x509super.item "
+		"SELECT item FROM x509super" + IndexCheck::avoidIndex() +
+		" LEFT JOIN items ON items.id = x509super.item "
 		"WHERE key_hash=? AND items.type=?",
 		QList<QVariant>() << QVariant(pubHash()) << QVariant(x509_req));
 
@@ -199,6 +201,10 @@ QSqlError pki_x509::deleteSqlData()
 		while (q.next())
 			moved << qMakePair(q.value(0).toString(),
 					q.value(1).toString());
+		/* a part of them is not all of them (BTD-372) */
+		e = q.lastError();
+		if (e.isValid())
+			return e;
 		SQL_PREPARE(q, "INSERT INTO assignments (owner_type, owner, "
 			"kind, name) VALUES ('ca', ?, ?, ?)");
 		for (const auto &m : moved) {
@@ -228,7 +234,8 @@ QSqlError pki_x509::deleteSqlData()
 	e = q.lastError();
 	if (e.isValid())
 		return e;
-	SQL_PREPARE(q, "UPDATE crls SET issuer=? WHERE issuer=?");
+	SQL_PREPARE(q, "UPDATE crls" + IndexCheck::avoidIndex() +
+			" SET issuer=? WHERE issuer=?");
 	q.bindValue(0, signs ? next : QVariant());
 	q.bindValue(1, sqlItemId);
 	q.exec();
@@ -238,7 +245,8 @@ QSqlError pki_x509::deleteSqlData()
 	/* Another certificate with this name and key takes over the
 	 * childs, as db_x509::remFromCont() shows it after the commit
 	 * (BTD-130: memory changes only then) */
-	SQL_PREPARE(q, "UPDATE certs SET issuer=? WHERE item=?");
+	SQL_PREPARE(q, "UPDATE certs" + IndexCheck::avoidIndex() +
+			" SET issuer=? WHERE item=?");
 	foreach(pki_base *b, childItems) {
 		pki_x509 *child = dynamic_cast<pki_x509 *>(b);
 		pki_x509 *issuer = child ? child->searchIssuer() : nullptr;
@@ -291,8 +299,9 @@ pki_x509 *pki_x509::searchIssuer() const
 
 	hash = getIssuerName().hashNum();
 	/* Select X509 CA certificates with subject-hash == hash */
-	SQL_PREPARE(q, "SELECT x509super.item from x509super "
-		"JOIN certs ON certs.item = x509super.item "
+	QString raw = IndexCheck::avoidIndex();
+	SQL_PREPARE(q, "SELECT x509super.item from x509super" + raw +
+		" JOIN certs" + raw + " ON certs.item = x509super.item "
 		"WHERE certs.ca=1 AND x509super.subj_hash=?");
 	q.bindValue(0, hash);
 	execOrThrow(q);
@@ -404,7 +413,8 @@ QString pki_x509::getTaKey()
 		return owner->getTaKey();
 
 	auto load = [&]() {
-		SQL_PREPARE(q, "SELECT value FROM takeys WHERE item = ?");
+		SQL_PREPARE(q, "SELECT value FROM takeys" + noIndex() +
+				" WHERE item = ?");
 		q.bindValue(0, sqlItemId);
 		return q.exec() && q.next();
 	};
@@ -461,7 +471,8 @@ bool pki_x509::importTaKey(const QByteArray &takey)
 	if (!TransBegin())
 		return false;
 
-	SQL_PREPARE(q, "SELECT value FROM takeys WHERE item = ?");
+	SQL_PREPARE(q, "SELECT value FROM takeys" + noIndex() +
+			" WHERE item = ?");
 	q.bindValue(0, sqlItemId);
 	q.exec();
 	if (q.next()) {
@@ -476,7 +487,8 @@ bool pki_x509::importTaKey(const QByteArray &takey)
 		 * bindValue() calls put the item id into the key column and
 		 * searched for the row by the key data. */
 		if (existed) {
-			SQL_PREPARE(q, "UPDATE takeys SET value = ? WHERE item = ?");
+			SQL_PREPARE(q, "UPDATE takeys" + noIndex() +
+					" SET value = ? WHERE item = ?");
 			q.bindValue(0, data.toBase64());
 			q.bindValue(1, sqlItemId);
 		} else {
@@ -1260,7 +1272,8 @@ QList<pki_base *> pki_x509::vcalendarObjects() const
 	}
 
 	QList<pki_crl*> list = Store.sqlSELECTpki<pki_crl>(
-		"SELECT item FROM crls WHERE issuer = ?",
+		"SELECT item FROM crls" + IndexCheck::avoidIndex() +
+		" WHERE issuer = ?",
 		QList<QVariant>() << QVariant(sqlItemId));
 
 	/* Get latest CRL */

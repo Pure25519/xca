@@ -330,9 +330,11 @@ class RenewalSpec
 	/* The issuance of the renewal. Throws serviceError
 	 * missing_certificate, unknown_issuer (the issuer is not in the
 	 * database), signature_not_verified (the signature of the
-	 * predecessor does not verify with the key of its issuer) and
-	 * key_compromised (the predecessor is revoked with reason
-	 * keyCompromise and its key would be used again). */
+	 * predecessor does not verify with the key of its issuer), and, if
+	 * its key would be used again, key_compromised (the predecessor is
+	 * revoked with reason keyCompromise, cACompromise or
+	 * aACompromise) and database_damaged (a row of
+	 * the revocations table cannot be read; it may be that one). */
 	IssuanceSpec issuanceSpec() const;
 };
 

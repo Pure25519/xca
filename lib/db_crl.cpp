@@ -7,6 +7,7 @@
 
 
 #include "db_crl.h"
+#include "index_check.h"
 #include "issuer_state.h"
 #include "issuance_checks.h"
 #include "db_x509.h"
@@ -110,8 +111,9 @@ void db_crl::inToCont(pki_base *pki)
 	QList<pki_x509 *> items;
 
 	items = Store.sqlSELECTpki<pki_x509>(
-		"SELECT x509super.item FROM x509super "
-		"JOIN certs ON certs.item = x509super.item "
+		"SELECT x509super.item FROM x509super" +
+		IndexCheck::avoidIndex() + " JOIN certs" +
+		IndexCheck::avoidIndex() + " ON certs.item = x509super.item "
 		"WHERE x509super.subj_hash=? AND certs.ca=1",
 			QList<QVariant>() << QVariant(hash));
 	foreach(pki_x509 *x, items) {
@@ -259,6 +261,7 @@ pki_crl *db_crl::newCrl(const ServiceContext &ctx, const crljob &task,
 					QString(), params, [&]() {
 			unlock.add(cert ? cert->getRefKey() : nullptr);
 		}, [&]() {
+			IndexCheck::gateCrl();
 			pki_crl *crl = nullptr;
 			x509v3ext e;
 			X509V3_CTX ext_ctx;
