@@ -302,7 +302,10 @@ the CRL is due or lacks an entry) fails as a whole; otherwise certificates are s
 
 Repair: restore a backup. Without one, revoke the certificate again in XCA (this writes a new row)
 and then delete the damaged row. With `bxc-pki` only, delete the row and then revoke again before
-anything is renewed. A deleted row or a changed reason is found by `--audit-verify` only.
+anything is renewed. A deleted row, or one changed to another CA, serial or reason, is found by
+`--audit-verify` only. `list --status` compares the serial as text: a certificate whose serial is
+spelled differently in the table is shown as revoked but listed as `valid`, and so is the
+certificate of a damaged row.
 
 When a read of the items stops with an SQL error, XCA reports it and signs no certificate, request or
 CRL until the database is opened again; audit checkpoints are still signed. A row that only does not

@@ -204,8 +204,11 @@ void db_base::loadContainer()
 		/* the first row counts; a second one would take the object
 		 * of the first out of the tree (BTD-372) */
 		quint64 id = q.value(VIEW_item_id).toULongLong();
-		if (ids.contains(id))
+		if (ids.contains(id)) {
+			qWarning() << "Second row of item" << id << "in"
+				<< sqlHashTable << "ignored";
 			continue;
+		}
 		ids << id;
 
 		enum pki_type t;

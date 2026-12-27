@@ -60,6 +60,8 @@ class test_service_revoked_state : public ServiceTestCase
 	void sameKeyRenewalReadsTheTable_data();
 	void sameKeyRenewalReadsTheTable();
 	void shownStateReadsTheSerialAsNumber();
+	void rowUnderAnotherGeneration_data();
+	void rowUnderAnotherGeneration();
 	void damagedRowIsWarnedAtTheOpening();
 	void noIndexFileWithADamagedRow();
 	void uniquenessReadsTheSerialAsNumber_data();
@@ -177,6 +179,36 @@ void test_service_revoked_state::shownStateReadsTheSerialAsNumber()
 	QCOMPARE(cert("alice")->getRevocation().getReasonBit(), 1);
 	QVERIFY(!cert("bob")->isRevoked());
 	QVERIFY(warning->takeNotices().filter("database_damaged").isEmpty());
+}
+
+void test_service_revoked_state::rowUnderAnotherGeneration_data()
+{
+	QTest::addColumn<bool>("orphan");
+
+	QTest::newRow("issuer column names the generation without the row")
+			<< false;
+	QTest::newRow("issuer column empty") << true;
+}
+
+/* The CA is stored twice with one key; the revocation of alice stands under
+ * the generation that her issuer column does not name */
+void test_service_revoked_state::rowUnderAnotherGeneration()
+{
+	QFETCH(bool, orphan);
+	revokedAlice(1);
+	pki_x509 *old = cert("Root");
+	issue("Root", nullptr, old->getRefKey());
+	qlonglong alice = cert("alice")->getSqlItemId().toLongLong();
+	QVERIFY(sql(QString("DELETE FROM revocations WHERE caId="
+		"(SELECT issuer FROM certs WHERE item=%1)").arg(alice)));
+	if (orphan)
+		QVERIFY(sql(QString("UPDATE certs SET issuer=NULL "
+			"WHERE item=%1").arg(alice)));
+	reopenDatabase();
+	QVERIFY(cert("alice")->isRevoked());
+	QVERIFY(!cert("bob")->isRevoked());
+	cert("alice")->setRevoked(x509rev());
+	QCOMPARE(renewCode(cert("alice")), QString("key_compromised"));
 }
 
 void test_service_revoked_state::damagedRowIsWarnedAtTheOpening()

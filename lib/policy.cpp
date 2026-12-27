@@ -754,7 +754,7 @@ void Policy::check(const IssuanceSpec &spec, const pki_x509 *cert,
 	while (nextOrThrow(q)) {
 		if (IssuerState::damagedRow(q.value(0), q.value(1)))
 			continue;
-		revoked << q.value(0).toString() + ":" +
+		revoked << QString::number(q.value(0).toLongLong()) + ":" +
 			IssuerState::normalized(q.value(1).toString());
 	}
 	qlonglong predecessor = spec.predecessor ?
@@ -789,8 +789,9 @@ void Policy::check(const IssuanceSpec &spec, const pki_x509 *cert,
 		if (!o)
 			continue;
 		const QString serial = a1int(X509_get0_serialNumber(o)).toHex();
-		bool isRevoked = revoked.contains(q.value(1).toString() + ":" +
-						serial);
+		bool isRevoked = revoked.contains(
+			QString::number(q.value(1).toLongLong()) + ":" +
+			serial);
 		if (byIssuer && spec.signer && orphan) {
 			X509 *ca = spec.signer->getCert();
 			/* -1, cannot be checked, counts: the stricter way */

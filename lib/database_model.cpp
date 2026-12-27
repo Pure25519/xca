@@ -70,8 +70,16 @@ void database_model::damagedRevocation(const QString &caId,
 		const QString &serial)
 {
 	if (damagedRevocationRow.isEmpty())
-		damagedRevocationRow = tr("CA '%1', serial '%2'")
-			.arg(caId, serial);
+	{
+		/* both are whatever the file holds: no line breaks or escape
+		 * sequences on stderr */
+		QString row = tr("CA '%1', serial '%2'")
+				.arg(caId.left(40), serial.left(40));
+		for (QChar &c : row)
+			if (!c.isPrint())
+				c = '?';
+		damagedRevocationRow = row;
+	}
 }
 
 void database_model::loadFailed(const QString &reason)
@@ -88,12 +96,17 @@ void database_model::reportLoadFailure()
 	reason.swap(unreportedLoadFailure);
 	if (!damagedRevocationRow.isEmpty() && !damagedRevocationShown) {
 		damagedRevocationShown = true;
-		xcaWarning::codeWarning("database_damaged", tr(
+		QString text = tr(
 			"A row of the table revocations cannot be read (%1). A "
 			"certificate that this row revokes may be shown as not "
 			"revoked. Until the database is repaired no CRL is "
 			"created and no certificate is renewed with the same "
-			"key.").arg(damagedRevocationRow));
+			"key.").arg(damagedRevocationRow);
+		/* the status bar would cut it off */
+		if (IS_GUI_APP)
+			XCA_WARN(text);
+		else
+			xcaWarning::codeWarning("database_damaged", text);
 	}
 	if (load_incomplete && !reason.isEmpty())
 		XCA_WARN(tr("Items of the database could not be loaded: %1\n"

@@ -535,9 +535,9 @@ void test_service_remaining_reads::failingReads()
 		code = errorCode([this, ca] {
 			certs()->deleteItems(ctx, { ca });
 		});
-		QVERIFY2(code != "no error", "the CA was deleted with a part "
-			"of its assignments moved");
-		return;
+		QVERIFY(sql("DROP VIEW temp.assignments"));
+		QCOMPARE(number(QString("SELECT COUNT(*) FROM certs WHERE "
+			"item=%1").arg(id)), 1LL);
 	}
 	QCOMPARE(code, QString("database_error"));
 }

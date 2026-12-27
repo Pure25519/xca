@@ -60,6 +60,8 @@ void db_x509::loadContainer()
 	 * a number. view_certs joins the text of the serial, and a lookup
 	 * may go through a damaged index (BTD-372). "CA:serial" to row */
 	QHash<QString, x509rev> revoked;
+	/* as in db_base::loadContainer(): the first row of an item counts */
+	QSet<qlonglong> seen;
 	SQL_PREPARE(q, "SELECT caId, serial, date, invaldate, crlNo, "
 			"reasonBit FROM revocations" + noIndex());
 	execOrThrow(q);
@@ -69,7 +71,7 @@ void db_x509::loadContainer()
 				q.value(0).toString(), q.value(1).toString());
 			continue;
 		}
-		revoked[q.value(0).toString() + ":" +
+		revoked[QString::number(q.value(0).toLongLong()) + ":" +
 			IssuerState::normalized(q.value(1).toString())] =
 					x509rev(q.record(), 1);
 	}
@@ -80,9 +82,14 @@ void db_x509::loadContainer()
 		pki_base *root = treeItem;
 		pki_x509 *cert = Store.lookupPki<pki_x509>(q.value(0));
 		pki_x509 *issuer = Store.lookupPki<pki_x509>(q.value(1));
-		if (cert)
-			cert->setRevoked(revoked.value(q.value(1).toString() +
-					":" + cert->getSerial().toHex()));
+		if (cert && seen.contains(q.value(0).toLongLong()))
+			continue;
+		if (cert) {
+			seen << q.value(0).toLongLong();
+			cert->setRevoked(revoked.value(
+				QString::number(q.value(1).toLongLong()) +
+				":" + cert->getSerial().toHex()));
+		}
 		if (cert && issuer) {
 			cert->setSigner(issuer);
 			if (cert != issuer)
@@ -94,6 +101,30 @@ void db_x509::loadContainer()
 				<< "to" << root->getIntName();
 			treeItem->takeChild(cert);
 			root->insert(cert);
+		}
+	}
+	/* A row under another generation of the issuer, and a certificate
+	 * whose issuer column is empty since its generation was deleted */
+	QHash<pki_x509 *, QList<QVariant> > generations;
+	for (pki_x509 *cert : Store.getAll<pki_x509>()) {
+		if (revoked.isEmpty())
+			break;
+		if (cert->isRevoked())
+			continue;
+		pki_x509 *issuer = cert->getSigner();
+		if (!issuer)
+			issuer = RenewalSpec::issuerOf(cert);
+		if (!issuer || issuer == cert)
+			continue;
+		if (!generations.contains(issuer))
+			generations[issuer] = IssuerState::ids(issuer);
+		for (const QVariant &id : generations[issuer]) {
+			const QString key = QString::number(id.toLongLong()) +
+					":" + cert->getSerial().toHex();
+			if (revoked.contains(key)) {
+				cert->setRevoked(revoked[key]);
+				break;
+			}
 		}
 	}
 	} catch (errorEx &ex) {
