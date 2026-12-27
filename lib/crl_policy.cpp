@@ -608,7 +608,8 @@ static bool endsLater(pki_x509 *a, pki_x509 *b)
 	return (QDateTime)ea > (QDateTime)eb;
 }
 
-/* Code and text why newCrl() signs for no CA, or empty. The rule for a new
+/* Code and text why newCrl() signs for no CA, or empty (gateCrl() says which
+ * tables it looks at). The rule for a new
  * CRL passes over a damaged revocation row (BTD-371), and a trigger may have
  * deleted one (BTD-372): "not due" would hide a revocation */
 static QPair<QString, QString> refusedForAll()

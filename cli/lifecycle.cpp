@@ -412,7 +412,19 @@ static void issueDue(CommandContext &ctx, const CrlCheck &c, QJsonObject &r)
 				return;
 			}
 			/* another process may have changed or damaged it */
-			CrlPolicy policy = CrlPolicy::of(c.ca);
+			CrlPolicy policy;
+			try {
+				policy = CrlPolicy::of(c.ca);
+			} catch (errorEx &err) {
+				AuditParams params;
+				params.set("ca_id",
+					c.ca->getSqlItemId().toLongLong());
+				params.set("trigger", c.reason);
+				auditRefusal(ctx, ctx.auditAction, nullptr,
+					params, JsonReport::error(err)["code"]
+						.toString());
+				throw;
+			}
 			pki_crl *crl = issueCrl(ctx, c.ca, policy, c.reason);
 			done["crl_id"] = crl->getSqlItemId().toLongLong();
 			done["reissue_at"] = JsonReport::timestamp(a1time(
@@ -522,32 +534,45 @@ static void crlIfDue(CommandContext &ctx)
 	 * commands do: complete them first (BTD-342) */
 	if (!ctx.plan)
 		runInTransaction(ctx, {});
-	/* heal() restores nothing then, and "not due" would hide what the
-	 * latest CRL lacks */
+	/* where heal() restores nothing, "not due" would hide what the latest
+	 * CRL lacks. Only a full heal looks into old CRLs and the audit log,
+	 * so a CA set it has not seen says nothing about them */
 	bool restores = ServiceContext::processPasswordVerified &&
-			!IndexCheck::anyProblem();
-	if ((ctx.plan || !restores) && IssuerState::incomplete()) {
-		ctx.result->warning("revocations_incomplete", restores ?
-			incompleteText() : QObject::tr("The revocations of the "
-			"CAs are not complete and cannot be restored: a CRL "
-			"may be due that is not shown. Run the command with "
-			"the password of the database, and repair a damaged "
-			"database first"));
-		if (!restores)
-			ctx.status = exitFailure;
-	}
-	if (named) {
-		try {
-			checks << CrlPolicy::check(urlCa(o), nowSeconds());
-		} catch (errorEx &err) {
-			AuditParams params;
-			params.set("command", ctx.command);
-			auditRefusal(ctx, ctx.auditAction, nullptr, params,
-				JsonReport::error(err)["code"].toString());
-			throw;
+			!database_model::read_only && !IndexCheck::anyProblem();
+	try {
+		bool open = false;
+		if (ctx.plan || !restores) {
+			ReadTransaction;
+			TransThrow();
+			open = !IssuerState::markerCurrent() ||
+				IssuerState::incomplete();
+			TransRollback();
 		}
-	} else {
-		checks = CrlPolicy::checkAll(nowSeconds());
+		if (open) {
+			ctx.result->warning("revocations_incomplete", restores ?
+				QObject::tr("The revocations of the CAs may "
+				"not be complete; the run without --plan "
+				"completes them first and may find more CRLs "
+				"due") :
+				QObject::tr("The revocations of the CAs may "
+				"not be complete and cannot be completed now: "
+				"a CRL may be due that is not shown. Run the "
+				"command with the password of the database and "
+				"write access to it, and repair a damaged "
+				"database first"));
+			if (!restores)
+				ctx.status = exitFailure;
+		}
+		if (named)
+			checks << CrlPolicy::check(urlCa(o), nowSeconds());
+		else
+			checks = CrlPolicy::checkAll(nowSeconds());
+	} catch (errorEx &err) {
+		AuditParams params;
+		params.set("command", ctx.command);
+		auditRefusal(ctx, ctx.auditAction, nullptr, params,
+			JsonReport::error(err)["code"].toString());
+		throw;
 	}
 	bool audited = false;
 	for (const CrlCheck &c : checks)
@@ -926,9 +951,10 @@ void registerLifecycleCommands(Registry &r)
 		"CA (or --ca) whose\n  CRL lacks a revocation or is past its "
 		"re-issue point gets a new one, each in\n  a transaction of "
 		"its own; crl_checks of the result names every CA. Exit code\n"
-		"  0: nothing was due or all were issued; 1: a CA got none. A "
-		"CA without any CRL\n  is only a warning, with --ca exit "
-		"code 1. --plan shows what would happen.");
+		"  0: nothing was due or all were issued; 1: a CA got none, or\n  "
+		"revocations may be missing and cannot be restored (no "
+		"password). A CA without\n  any CRL is only a warning, with "
+		"--ca exit code 1. --plan shows what would\n  happen.");
 	c.options = QList<OptionSpec> {
 		opt("ca", OptionSpec::reference, "<ca>",
 			QObject::tr("the CA certificate"), false, true),

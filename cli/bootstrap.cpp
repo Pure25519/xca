@@ -649,9 +649,9 @@ void Run::evaluateCa(Decision &d)
 		if (!samePolicy(CrlPolicy::of(d.existing), c.crl))
 			d.changed << "crl";
 	} catch (serviceError &err) {
-		/* the values of the file replace an invalid stored setting
-		 * (BTD-211), but the defaults do not */
-		if (err.code != "crl_settings_invalid" || !c.crlGiven)
+		/* as with crl, only all three values together replace an
+		 * invalid setting: no default takes its place unsaid */
+		if (err.code != "crl_settings_invalid" || !c.crlComplete)
 			throw located(c.pointer, err);
 		d.changed << "crl";
 		warningList << qMakePair(err.code, QString("%1: %2").arg(

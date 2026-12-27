@@ -381,7 +381,7 @@ void readCrl(CaDef &c, const QJsonValue &v, const QString &ptr)
 	onlyMembers(o, ptr, { "validity", "reissue_fraction", "size_budget",
 			"distribution_points" });
 	c.crl = CrlPolicy();
-	c.crlGiven = o.contains("validity") || o.contains("size_budget") ||
+	c.crlComplete = o.contains("validity") && o.contains("size_budget") &&
 			o.contains("reissue_fraction");
 	if (o.contains("validity")) {
 		QString vp = jsonMember(ptr, "validity");

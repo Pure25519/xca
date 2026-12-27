@@ -356,8 +356,10 @@ stderr. The lists take `--text`. An unknown name is `document_not_found`.
 - The issuer id does not use the names of `oids.txt` (BTD-355). For a CA whose name has an attribute type that
   only `oids.txt` names, the id is another one than in earlier builds: set its URLs again with `ca-urls` (until
   then `sign` warns with `no_cdp`) and save saved queries with that CA again.
-- `bootstrap` replaces an invalid setting with the values of the file (warning `crl_settings_invalid`); a file
-  without `validity`, `reissue_fraction` and `size_budget` for that CA is refused.
+  Generations that an earlier build deleted are then found through the renewals of the audit log only.
+- `bootstrap` replaces an invalid setting only with a file that names all of `validity`, `reissue_fraction` and
+  `size_budget` for that CA (warning `crl_settings_invalid`); any other file is refused. Valid settings become
+  those of the file, and the defaults for what it does not name (see bootstrap).
 - The row is read fail-closed
   (BTD-211): broken JSON, no object, an unknown or missing member, another issuer, a validity that the option
   would refuse, a fraction outside (0, 1/2) or a size budget below 512 or not whole is
@@ -383,8 +385,11 @@ database, so the command then ends with `database_in_use`.
   `--this-update`, `--allow-stale-crl`, `--hash`, `--out` or the `--crl-*` settings.
 - Revocations that a faulty version lost are restored before the check, as by every command that writes
   (see Revocations of an issuer); `--plan` warns with `revocations_incomplete` instead. Without the password
-  of the database, or while it is damaged, they cannot be restored: the same warning and exit code 1, because
-  a CA shown as `not_due` may lack a revocation. Give a scheduled job the password.
+  of the database, without write access, or while it is damaged, they cannot be restored. When generations
+  differ, or another build has added or removed a CA certificate since the last full check, the command then
+  gives the same warning and exit code 1, because a CA shown as `not_due` may lack a revocation. This looks at
+  every CA, also with `--ca`, and writes no audit entry. Give a scheduled job the password. `database_index_unchecked`
+  may only mean that another program held the database: run the command again.
 - Each CA has a transaction of its own: one that fails leaves the others alone.
 - `crl_checks` of the result has one entry per CA: `ca_id`, `ca_name`, `result`, `reason`, for a CA with a
   CRL `crl_id`, `next_update` and `reissue_at` (of the new one, if issued), and `code` and `detail` where
@@ -400,14 +405,15 @@ database, so the command then ends with `database_in_use`.
 | `failed` | `code` says why, e.g. `clock_behind`, `crl_settings_invalid`, `database_damaged`, `database_index_damaged` or a wrong key password; warning `crl_not_issued` and a failure entry `crl.generate` (one for all CAs when a damaged row of the revocations or a damaged index is the reason, none for a certificate that does not decode when no other one of the CA can be read: the opening writes `database.rows_skipped`) |
 
 - A damaged row in the table of revocations (`database_damaged`), a trigger or an index that the opening could
-  not repair (`database_index_damaged`, `database_index_unchecked`) fails every CA that has a CRL and a key,
+  not repair (`database_index_damaged`, `database_index_unchecked`; the tables that refuse a CRL, see
+  `doc/audit-checkpoints.md`, "Damaged indexes and triggers") fails every CA that has a CRL and a key,
   due or not: no CRL can be issued, and the row may be the revocation that the latest one lacks. A CA whose
   key, only CRL or only certificate is in the database but does not decode fails with the same code. (One
   whose readable certificates are all expired counts as such a CA while another one of it does not decode; an
   expired one, or one without a private key, whose CRL does not decode stays `skipped`.) When reading the items stopped with an error of the database the command ends with that error
   before it looks at any CA. Repair the database or restore a backup.
 - Exit code 0: nothing was due, or every due CRL was issued. 1: at least one CA `failed`, or the revocations
-  are incomplete and cannot be restored; with `--ca`
+  may be incomplete and cannot be restored; with `--ca`
   also when that CA was `skipped`. The result document is printed in both cases.
 - `clock_behind`: the latest CRL is dated more than 5 minutes after the clock of this computer. Correct the
   clock. If the CRL was issued while the clock was ahead, `crl --ca <ca>` issues one of now; it has the
@@ -863,11 +869,11 @@ skipped /server: the server TLS of xca-server comes in Phase 3 (BTD-160)
 unchecked database: '/data/lab.xdb' does not exist: every object would be created, ...
 ```
 - **Warning codes**: `issued_with_mismatch`, `ca_url_outdated` and `ca_url_kept` (above), `no_cdp` for each CA
-  without `crl.distribution_points`, `ca_urls_invalid` for a damaged row that the values of the
+  without `crl.distribution_points`, `ca_urls_invalid` and `crl_settings_invalid` for a damaged row that the values of the
   file replace, besides the warnings of every command.
 - **Error codes**: `invalid_bootstrap_file`, `bootstrap_conflict`,
   `unresolved_secret_reference`; from the checks above `invalid_validity`, `invalid_value`,
-  `invalid_subject`, `ca_url_in_use`, `ca_urls_invalid`, `missing_password`, `unknown_reference`,
+  `invalid_subject`, `ca_url_in_use`, `ca_urls_invalid`, `crl_settings_invalid`, `missing_password`, `unknown_reference`,
   `document_retired`, `path_length_exceeded`, `not_supported`, `invalid_profile`, `invalid_policy`, and the codes of
   the services, each with the pointer of the object in front of the detail. A subject that
   `parseDn()` refuses names the pointer of its member (`/cas/2/dn`, `/cas/2/cn`, or
