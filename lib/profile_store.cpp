@@ -647,7 +647,8 @@ pki_x509 *ProfileStore::issue(const ServiceContext &ctx, pki_x509 *ca,
 	};
 	try {
 		Issuance i = specFor(ca, profile, request, key, reg);
-		IssuanceChecks::spec(i.spec);
+		params.set("profile_version", i.spec.profileVersion);
+		IssuanceChecks::preflight(i.spec, params);
 		/* no prompt while the database is locked (BTD-273) */
 		KeyUnlock unlock;
 		unlock.add(ca->getRefKey());

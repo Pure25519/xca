@@ -1,6 +1,7 @@
 # bxc-pki sign --profile, profile-list, profile-show, policy-list and
 # policy-show (BTD-353): each OT profile that signs a request gives the
-# certificate of its golden file, with a chain openssl verifies; what the
+# extensions of its golden file, by name, order and criticality (their values:
+# test_service_profiles), with a chain openssl verifies, CRL included; what the
 # registration, the profile or a policy does not allow is refused with
 # nothing written and one failure entry that names profile and CA; --plan
 # says the same as the real run.
@@ -155,6 +156,10 @@ foreach(type ec-p256 rsa-2048)
   bxc("show CA ${ca}" 0 show "CA ${ca}" --db "${DB}" ${PW} --type certificate)
   string(STRIP "${out}" doc)
   pem_file("${doc}" "${WORK}/${ca}.pem")
+  bxc("crl ${ca}" 0 crl --db "${DB}" ${PW} --ca "CA ${ca}")
+  one_doc("crl ${ca}" "${out}" cli-result r)
+  object_doc("${r}" crl c)
+  pem_file("${c}" "${WORK}/${ca}.crl")
   foreach(p IN LISTS OT)
     set(n ${p}-${type})
     set(names --cn plc10.example --dns plc10.example)
@@ -191,10 +196,11 @@ foreach(type ec-p256 rsa-2048)
     field("plan ${n}" "${planned}" 1 profile_version)
     jget(want "${cert}" subject rfc4514)
     field("plan ${n}" "${planned}" "${want}" subject rfc4514)
-    jlen(count "${cert}" extensions)
-    jlen(pcount "${planned}" extensions)
-    if(NOT count EQUAL pcount)
-      fail("${n}: ${count} extensions, ${pcount} planned")
+    jget(real "${cert}" extensions)
+    jget(plan_ext "${planned}" extensions)
+    string(JSON same EQUAL "${real}" "${plan_ext}")
+    if(NOT same)
+      fail("${n}: extensions ${real}\nplanned: ${plan_ext}")
     endif()
     warning_codes("${r}" w)
     warning_codes("${plan}" pw)
@@ -209,7 +215,8 @@ foreach(type ec-p256 rsa-2048)
       fail("${n}: no warning no_cdp: '${w}'")
     endif()
     pem_file("${cert}" "${WORK}/${n}.pem")
-    openssl_run(o verify -x509_strict -CAfile ${ca}.pem ${n}.pem)
+    openssl_run(o verify -x509_strict -crl_check -CAfile ${ca}.pem
+                -CRLfile ${ca}.crl ${n}.pem)
   endforeach()
 endforeach()
 
@@ -246,6 +253,9 @@ endfunction()
 refusal("no URI" profile_registration_uri --application-uri web opcua-server)
 refusal("no user" profile_registration_missing --user user opcua-user ${O})
 refusal("no host" profile_registration_missing --https-host web opcua-https ${O})
+refusal("no O" profile_registration_missing --organization webo opcua-https ${H})
+refusal("two spaces in the O" profile_registration_invalid --organization web opcua-https
+        ${H} --organization "BxC  Security")
 refusal("unused URI" profile_option_unused --application-uri web tls-server-web
         --application-uri ${uri})
 refusal("unused O" profile_option_unused --organization web tls-server-web ${O})

@@ -140,9 +140,10 @@ namespace ProfileStore
 			pki_x509req *request, pki_key *key,
 			const Registration &reg);
 	/* The one way to a certificate under a stored profile, for every
-	 * channel. The checks run before the password or PIN of the CA key
-	 * is asked for, and again under the write lock: a profile retired or
-	 * changed by another process meanwhile counts (BTD-353). Every
+	 * channel. The profile, the issuer chain and the request are checked
+	 * before the password or PIN of the CA key is asked for, and again
+	 * under the write lock, where the name policies follow: a profile
+	 * retired or changed by another process meanwhile counts (BTD-353). Every
 	 * failure is one entry certificate.issue with profile, ca_id, name
 	 * and subject. info: what was issued and what to tell the user */
 	pki_x509 *issue(const ServiceContext &ctx, pki_x509 *ca,

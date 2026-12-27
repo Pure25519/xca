@@ -17,6 +17,7 @@
 #include "exception.h"
 #include "issuance_checks.h"
 #include "key_types.h"
+#include "name_form.h"
 #include "pki_key.h"
 #include "pki_x509.h"
 #include "pki_x509req.h"
@@ -437,6 +438,18 @@ QStringList Profile::unusedValues(const Registration &reg) const
 	return unused;
 }
 
+/* A registered value that goes into the subject has a normal form, as a
+ * name policy wants it: no invisible character, no NUL that would cut it */
+static void checkRegistered(const QString &value, const char *field,
+			const QString &label)
+{
+	NameForm f = NameForm::ofDn(value);
+	if (!f.ok())
+		throw serviceError("profile_registration_invalid",
+			tr("%1 '%2' cannot be used: %3")
+			.arg(label, value, f.why)).with("field", field);
+}
+
 IssuanceSpec Profile::apply(pki_x509req *request, pki_key *key,
 			const Registration &reg, pki_x509 *signer) const
 {
@@ -487,6 +500,18 @@ IssuanceSpec Profile::apply(pki_x509req *request, pki_key *key,
 			tr("The profile '%1' needs the registered user").arg(id) :
 			tr("The profile '%1' needs the registered HTTPS host").arg(id))
 			.with("field", cnSource == "user" ? "user" : "https_host");
+	bool addO = subj["add_missing_o"].toBool();
+	QStringList required = strings(subj["required_attributes"]);
+	/* nor the O of the CSR, for the same reason */
+	if (addO && required.contains("O") && reg.organization.isEmpty())
+		throw serviceError("profile_registration_missing",
+			tr("The profile '%1' needs the registered organization").arg(id))
+			.with("field", "organization");
+	if (cnSource == "user")
+		checkRegistered(cn, "user", tr("The registered user"));
+	if (addO)
+		checkRegistered(reg.organization, "organization",
+				tr("The registered organization"));
 	if (cnSource == "https-host")
 		policy.registeredHost = dntext::checkDns(cn,
 					tr("The registered HTTPS host"));
@@ -501,15 +526,10 @@ IssuanceSpec Profile::apply(pki_x509req *request, pki_key *key,
 		if (!o.isEmpty())
 			n.addEntryByNid(NID_organizationName, o);
 		subject = n;
-	} else if (request) {
+	} else {
 		policy.registeredCn = cn;
-	} else if (cnSource != "csr" &&
-		   entry(subject, NID_commonName) != cn) {
-		throw serviceError("csr_cn_mismatch",
-			tr("The common name '%1' is not the registered '%2'")
-			.arg(entry(subject, NID_commonName), cn));
 	}
-	if (subj["add_missing_o"].toBool())
+	if (addO)
 		policy.missingO = reg.organization;
 	static const QMap<QString, int> attributes {
 		{ "CN", NID_commonName }, { "O", NID_organizationName },
@@ -517,7 +537,7 @@ IssuanceSpec Profile::apply(pki_x509req *request, pki_key *key,
 		{ "C", NID_countryName }, { "L", NID_localityName },
 		{ "ST", NID_stateOrProvinceName },
 	};
-	for (const QString &a : strings(subj["required_attributes"])) {
+	for (const QString &a : required) {
 		bool added = a == "O" && !policy.missingO.isEmpty();
 		if (entry(subject, attributes.value(a)).isEmpty() && !added)
 			throw serviceError("csr_subject_missing_attribute",

@@ -286,8 +286,9 @@ user. Without `--profile` they are `conflicting_options`:
 | `--organization <name>` | `add_missing_o` (opcua-https, opcua-user) | every O is this one (`csr_o_mismatch`); a missing one is added |
 
 - A value the profile needs and nobody gave is `profile_registration_missing` or
-  `profile_registration_uri`, one it has no use for `profile_option_unused`; `field` names the
-  option. CN and O are compared in the normal form of the name policies; the case counts.
+  `profile_registration_uri`, one it has no use for `profile_option_unused`, a user or O with an
+  invisible character or surplus spaces `profile_registration_invalid`; `field` names the
+  option. opcua-https and opcua-user need `--organization` also when the request has an O. CN and O are compared in the normal form of the name policies; the case counts.
 - `--validity` is the requested validity; above `validity.max` of the profile it is capped, and an
   end after 9999 is `invalid_validity`.
 - The SAN of the request is copied as it is, so it must be DER: other bytes are

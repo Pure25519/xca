@@ -79,7 +79,11 @@ namespace IssuanceChecks
 	/* The CSR (BTD-65): its signature digest (never MD5, SHA-1 by
 	 * CsrPolicy::csrSha1), the proof of possession, keyCertSign or
 	 * cA=TRUE in a leaf request, forbidden subject characters and the
-	 * SAN rules of the profile. Writes csr_signature_algorithm and, for
+	 * SAN rules of the profile, under a profile also: the SAN is DER
+	 * (csr_san_invalid), the registered host is one of its dNSNames
+	 * (csr_host_mismatch), every CN and O is the registered one
+	 * (csr_cn_mismatch, csr_o_mismatch; BTD-353), in the subject given
+	 * for a server-side key too. Writes csr_signature_algorithm and, for
 	 * an accepted SHA-1 signature, warning=csr_sha1_accepted. Without a
 	 * CSR, under a profile: DNS:copycn in the registration is refused
 	 * unless the profile takes the dNSName from the CN (BTD-191). */

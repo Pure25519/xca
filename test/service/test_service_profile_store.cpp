@@ -91,6 +91,7 @@ class test_service_profile_store : public ServiceTestCase
 	void updateChecksAssignedCas();
 	void oneFailureEntry_data();
 	void oneFailureEntry();
+	void failureNamesSubjectOfRequest();
 	void failedCommitIsAudited();
 	void wrongKeyPassword();
 	void retiredWhileAskingForPassword();
@@ -166,10 +167,38 @@ void test_service_profile_store::oneFailureEntry()
 	QCOMPARE(e[0].params["ca_id"].toLongLong(),
 		c->getSqlItemId().toLongLong());
 	QCOMPARE(e[0].params["name"].toString(), r.name);
+	/* found after the profile was read: by which version of it */
+	if (code.startsWith("csr_") || code.startsWith("policy_"))
+		QCOMPARE(e[0].params["profile_version"].toInt(), 1);
 	QCOMPARE(e[0].params["subject"].toString(),
 		req->getSubject().rfc4514());
 	QCOMPARE(Store.getAll<pki_x509>().size(), certs);
 	QVERIFY(AuditLog::verify().ok());
+}
+
+/* opcua-user replaces the CN: the failure entry of a policy, found by
+ * newCert(), still has the subject of the request */
+void test_service_profile_store::failureNamesSubjectOfRequest()
+{
+	pki_x509 *c = ca("EC:prime256v1");
+	ProfileStore::importFile(ctx, "policy",
+		SERVICE_TEST_DATA "/policies/ot-lab-names.json");
+	ProfileStore::assign(ctx, c, "policy", "ot-lab-names");
+	ProfileStore::importFile(ctx, "profile",
+		SERVICE_TEST_DATA "/profiles/opcua-user.json");
+	ProfileStore::assign(ctx, c, "profile", "opcua-user");
+	pki_x509req *req = csr("/CN=whoever", QString());
+	QVERIFY(req);
+	Registration r;
+	r.userName = "operator";
+	r.organization = "Nobody";
+	int before = AuditLog::entries().size();
+	QCOMPARE(code([&]() { ProfileStore::issue(ctx, c, "opcua-user", req,
+				nullptr, r); }),
+		QString("policy_name_not_allowed"));
+	QList<AuditEntry> e = AuditLog::entries().mid(before);
+	QCOMPARE(e.size(), 1);
+	QCOMPARE(e[0].params["subject"].toString(), QString("CN=whoever"));
 }
 
 /* The COMMIT of issue() fails: the success entry of newCert() is gone with
@@ -230,6 +259,10 @@ void test_service_profile_store::wrongKeyPassword()
 	QCOMPARE(code([&]() { ProfileStore::issue(ctx, c, "tls-server-web",
 				evil, nullptr, r); }),
 		QString("profile_option_unused"));
+	/* nor for a request the profile refuses */
+	QCOMPARE(code([&]() { ProfileStore::issue(ctx, c, "tls-server-web",
+				evil, nullptr, Registration()); }),
+		QString("csr_uri_not_allowed"));
 	QCOMPARE(hook.prompts, 0);
 
 	pki_x509req *req = csr("/CN=plc10", "DNS:plc10");
@@ -243,8 +276,10 @@ void test_service_profile_store::wrongKeyPassword()
 	QVERIFY(thrown);
 	QVERIFY(hook.prompts > 0);
 	QList<AuditEntry> e = AuditLog::entries().mid(before);
-	QCOMPARE(e.size(), 2);
+	QCOMPARE(e.size(), 3);
+	e.removeFirst();
 	QCOMPARE(e[1].result, QString("failure"));
+	QCOMPARE(e[1].errorCode, QString("internal_error"));
 	QCOMPARE(e[1].params["profile"].toString(), QString("tls-server-web"));
 	QCOMPARE(e[1].params["name"].toString(), req->getIntName());
 	pwdialog->reset();
@@ -275,9 +310,17 @@ void test_service_profile_store::retiredWhileAskingForPassword()
 	};
 	pwdialog->delegateTo(&hook);
 	int certs = Store.getAll<pki_x509>().size();
+	int before = AuditLog::entries().size();
 	QCOMPARE(code([&]() { ProfileStore::issue(ctx, c, "tls-server-web",
 				req, nullptr, Registration()); }),
 		QString("profile_not_assigned"));
+	int failures = 0;
+	for (const AuditEntry &e : AuditLog::entries().mid(before))
+		failures += e.action == "certificate.issue" &&
+			e.result == "failure" &&
+			e.errorCode == "profile_not_assigned";
+	QCOMPARE(failures, 1);
+	QCOMPARE(AuditLog::entries().size(), before + 2);   // and the retirement
 	QCOMPARE(hook.prompts, 1);
 	QVERIFY(!inTransaction);
 	QCOMPARE(Store.getAll<pki_x509>().size(), certs);

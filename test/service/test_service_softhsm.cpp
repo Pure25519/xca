@@ -675,12 +675,10 @@ void test_service_softhsm::deleteCertificateOnToken()
 	QCOMPARE(e.params.value("on_token").toBool(), true);
 }
 
-/* A wrong PIN: token_error, the label and the name stay, and the
- * failure is audited */
 /* The CA key on the token, issuing under a stored profile (BTD-353): a wrong
  * PIN is found before anything is written, and every failure is one entry
  * that names the profile and the CA. The signature itself needs the PKCS#11
- * provider of BTD-17; then the last part issues. */
+ * provider: until BTD-17 the right PIN ends in signing_failed. */
 void test_service_softhsm::profileWithTokenCa()
 {
 	emptyToken();
@@ -759,6 +757,8 @@ void test_service_softhsm::profileWithTokenCa()
 	}
 }
 
+/* A wrong PIN: token_error, the label and the name stay, and the
+ * failure is audited */
 void test_service_softhsm::wrongPinIsTokenError()
 {
 	pki_key *key = tokenKey("BTD-126 kept");

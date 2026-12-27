@@ -1359,15 +1359,24 @@ pki_x509 *db_x509::issueAudited(const ServiceContext &ctx,
 			CaUrlNotes *notes)
 {
 	AuditParams params = issuanceParams(spec);
+	/* a profile may have replaced the subject: a failure is found by the
+	 * one of the request (BTD-353) */
+	auto failed = [&]() {
+		if (spec.csrPolicy.profile && spec.request)
+			params.set("subject",
+				spec.request->getSubject().rfc4514());
+	};
 	try {
 		return issue(spec, params, ctx, action, nullptr, notes);
 	} catch (serviceError &err) {
+		failed();
 		/* after the rollback, so the entry is kept (lib/audit.h) */
 		AuditLog::appendFailure(ctx, action, "certificate",
 				QString(), params, err.code);
 		throw;
 	} catch (...) {
 		/* errorEx (database, OpenSSL, key decryption) and anything else */
+		failed();
 		AuditLog::appendFailure(ctx, action, "certificate",
 				QString(), params, "internal_error");
 		throw;

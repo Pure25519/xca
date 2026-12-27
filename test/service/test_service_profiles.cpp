@@ -62,6 +62,8 @@ class test_service_profiles : public ServiceTestCase
 	void registration();
 	void registeredValueBytes_data();
 	void registeredValueBytes();
+	void serverKeyRegistration_data();
+	void serverKeyRegistration();
 	void sanBytes_data();
 	void sanBytes();
 	void requestedValidity_data();
@@ -322,7 +324,7 @@ void test_service_profiles::corpus()
 		reg.applicationUri = "urn:bxc-pki:test:" + csr;
 	reg.organization = "BxC";
 	reg.userName = req->getSubject().getEntryByNid(NID_commonName);
-	reg.httpsHost = "plc.bxc-technology.de";
+	reg.httpsHost = "plc.example.org";
 
 	pki_x509 *cert = nullptr;
 	QString got = issue(p, req, nullptr, reg, ca, &cert);
@@ -449,7 +451,29 @@ void test_service_profiles::registration_data()
 	row("second O of a user", user, "/CN=operator/O=BxC/O=Evil", none,
 		{ "user=operator", "o=BxC" }, "csr_o_mismatch");
 	row("no O at all", https, "/CN=plc10.example", san,
-		{ "host=" + host }, "csr_subject_missing_attribute");
+		{ "host=" + host }, "profile_registration_missing",
+		"organization");
+	row("O only in the CSR", https, "/CN=plc10.example/O=Evil", san,
+		{ "host=" + host }, "profile_registration_missing",
+		"organization");
+	row("O of a user only in the CSR", user, "/CN=operator/O=Evil", none,
+		{ "user=operator" }, "profile_registration_missing",
+		"organization");
+	/* a value without a normal form, also when the CSR has none to
+	 * compare it with */
+	const QString zwsp(QChar(0x200b));
+	row("invisible character in the O", https, "/CN=plc10.example", san,
+		{ "host=" + host, "o=BxC" + zwsp },
+		"profile_registration_invalid", "organization");
+	row("two spaces in the O", https, "/CN=plc10.example", san,
+		{ "host=" + host, "o=BxC  Security" },
+		"profile_registration_invalid", "organization");
+	row("invisible character in the user", user, "/CN=x", none,
+		{ "user=operator" + zwsp, "o=BxC" },
+		"profile_registration_invalid", "user");
+	row("NUL in the user", user, "/CN=x", none,
+		{ "user=admin" + QString(QChar(0)) + "x", "o=BxC" },
+		"profile_registration_invalid", "user");
 	row("O of a profile that adds none", server, "/CN=plc10/O=Siemens",
 		"URI:urn:bxc:plc10,DNS:plc10", { "uri=urn:bxc:plc10", "o=BxC" });
 }
@@ -1118,6 +1142,61 @@ void test_service_profiles::pssPaddingRefused()
 		QString("profile_signature_padding"));
 	QVERIFY(!cert);
 #endif
+}
+
+/* The rules of the registration hold for a server-side key too: every CN
+ * and O of the subject given for it, and the host in the SAN although the
+ * profile takes dNSNames from the CN (BTD-353) */
+void test_service_profiles::serverKeyRegistration_data()
+{
+	QTest::addColumn<QStringList>("cn");
+	QTest::addColumn<QStringList>("o");
+	QTest::addColumn<QString>("san");
+	QTest::addColumn<QString>("code");
+	const QStringList host { "plc.example" }, o { "BxC" };
+	QTest::newRow("valid") << host << o << "DNS:plc.example" << "";
+	QTest::newRow("DNS:copycn") << host << o << "DNS:copycn" << "";
+	QTest::newRow("another CN") << QStringList("evil.example") << o
+		<< "DNS:plc.example" << "csr_cn_mismatch";
+	QTest::newRow("second CN") << QStringList({ "plc.example",
+		"evil.example" }) << o << "DNS:plc.example"
+		<< "csr_cn_mismatch";
+	QTest::newRow("another O") << host << QStringList("Evil")
+		<< "DNS:plc.example" << "csr_o_mismatch";
+	QTest::newRow("another host") << host << o << "DNS:evil.example"
+		<< "csr_host_mismatch";
+}
+
+void test_service_profiles::serverKeyRegistration()
+{
+	QFETCH(QStringList, cn);
+	QFETCH(QStringList, o);
+	QFETCH(QString, san);
+	QFETCH(QString, code);
+	QFile f(SERVICE_TEST_DATA "/profiles/generic/xca-tls-server.json");
+	QVERIFY(f.open(QIODevice::ReadOnly));
+	QJsonObject doc = QJsonDocument::fromJson(f.readAll()).object();
+	QJsonObject subject = doc["subject"].toObject();
+	subject["cn_source"] = "https-host";
+	subject["add_missing_o"] = true;
+	doc["subject"] = subject;
+	doc["key_source"] = "server";
+	pki_x509 *ca = issuingCa("EC:prime256v1"), *cert = nullptr;
+	pki_key *key = Database.model<db_key>()->newKey(keyjob("EC:prime256v1"),
+				"device key");
+	QVERIFY(ca && key);
+	Registration reg = regOf({ "host=plc.example", "o=BxC" });
+	x509name n;
+	for (const QString &v : cn)
+		n.addEntryByNid(NID_commonName, v);
+	for (const QString &v : o)
+		n.addEntryByNid(NID_organizationName, v);
+	reg.name = "server key";
+	reg.subject = n;
+	reg.subjectAltName = san;
+	QCOMPARE(issue(Profile::fromJson(doc), nullptr, key, reg, ca, &cert),
+		code);
+	QCOMPARE(cert == nullptr, !code.isEmpty());
 }
 
 /* BTD-191: the SAN of a server-side key is the registration's, checked
