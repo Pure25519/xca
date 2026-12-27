@@ -16,6 +16,7 @@
 #include "database_model.h"
 #include "db_x509.h"
 #include "exception.h"
+#include "index_check.h"
 #include "issuance.h"
 #include "issuer_state.h"
 #include "pki_x509.h"
@@ -228,8 +229,8 @@ void ProfileStore::retire(const ServiceContext &ctx, const QString &kind,
 			throw serviceError("document_not_found",
 				tr("There is no %1 '%2'").arg(kind, name));
 		XSqlQuery q;
-		SQL_PREPARE(q, QString("UPDATE %1 SET retired=1 WHERE name=?")
-				.arg(table(kind)));
+		SQL_PREPARE(q, QString("UPDATE %1%2 SET retired=1 WHERE name=?")
+				.arg(table(kind), IndexCheck::avoidIndex()));
 		q.bindValue(0, name);
 		q.exec();
 		throwOnError(q);
@@ -244,6 +245,7 @@ void ProfileStore::remove(const ServiceContext &ctx, const QString &kind,
 	params.set("name", name);
 	params.set("version", version);
 	auditedTransaction(ctx, kind + ".delete", kind, name, params, [&]() {
+		IndexCheck::gateDeletion();
 		show(kind, name, version);
 		/* a version that issued a certificate stays */
 		XSqlQuery q;
@@ -399,7 +401,8 @@ static void setAssigned(const ServiceContext &ctx, const QString &ownerType,
 			SQL_PREPARE(q, "INSERT INTO assignments (owner_type, owner, "
 				"kind, name) VALUES (?, ?, ?, ?)");
 		else
-			SQL_PREPARE(q, "DELETE FROM assignments WHERE owner_type=? "
+			SQL_PREPARE(q, "DELETE FROM assignments" +
+				IndexCheck::avoidIndex() + " WHERE owner_type=? "
 				"AND owner=? AND kind=? AND name=?");
 		for (const QString &o : on ? QStringList(owner) : owners) {
 			q.bindValue(0, ownerType);

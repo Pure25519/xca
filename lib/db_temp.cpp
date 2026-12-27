@@ -7,6 +7,7 @@
 
 
 #include "db_temp.h"
+#include "index_check.h"
 #include "pki_temp.h"
 #include "load_obj.h"
 #include "func.h"
@@ -171,7 +172,9 @@ void db_temp::updateTemplate(const ServiceContext &ctx, pki_temp *temp,
 			DbTransaction::onRollback([temp, old]() {
 				old.toTemplate(temp);
 			});
-			SQL_PREPARE(q, "UPDATE templates SET version=?, template=? WHERE item=?");
+			SQL_PREPARE(q, "UPDATE templates" +
+				IndexCheck::avoidIndex() +
+				" SET version=?, template=? WHERE item=?");
 			q.bindValue(0, TMPL_VERSION);
 			q.bindValue(1, temp->toB64Data());
 			q.bindValue(2, temp->getSqlItemId());

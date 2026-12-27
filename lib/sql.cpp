@@ -9,6 +9,7 @@
 #include <QRegularExpression>
 #include <QDebug>
 #include "base.h"
+#include "index_check.h"
 #include "sql.h"
 #include "test_seams.h"
 #include "settings.h"
@@ -137,19 +138,24 @@ QSqlError DbTransaction::setStamps()
 {
 	mutex++;
 	XSqlQuery q;
-	SQL_PREPARE(q, "SELECT MAX(stamp) +1 from items");
+	/* a damaged i_items_stamp must not keep the database from opening
+	 * (BTD-372) */
+	SQL_PREPARE(q, "SELECT MAX(stamp) +1 from items" +
+			IndexCheck::avoidIndex());
 	q.exec();
 	/* no row: a database without the table items yet */
 	QSqlError e;
 	if (q.first()) {
 		DatabaseStamp = q.value(0).toULongLong();
 
-		SQL_PREPARE(q, "UPDATE items SET stamp=? WHERE stamp=0");
+		SQL_PREPARE(q, "UPDATE items" + IndexCheck::avoidIndex() +
+				" SET stamp=? WHERE stamp=0");
 		q.bindValue(0, DatabaseStamp);
 		q.exec();
 		e = q.lastError();
 
-		SQL_PREPARE(q, "UPDATE items SET stamp=? WHERE id=?");
+		SQL_PREPARE(q, "UPDATE items" + IndexCheck::avoidIndex() +
+				" SET stamp=? WHERE id=?");
 		q.bindValue(0, DatabaseStamp);
 		foreach(quint64 id, DbTransaction::items) {
 			if (e.isValid())
@@ -403,7 +409,7 @@ int XSqlQuery::schemaVersion()
 	return hasSettings() ? Settings["schema"] : 0;
 }
 
-QString XSqlQuery::rewriteQuery(QString _q)
+const QStringList &XSqlQuery::programTables()
 {
 	static const QStringList tables {
 		"items" , "crls" , "private_keys" , "public_keys" ,
@@ -412,7 +418,13 @@ QString XSqlQuery::rewriteQuery(QString _q)
 		"settings" , "takeys", "audit_log", "audit_keys",
 		"profiles", "policies", "assignments", "issued_profiles",
 		"renewals", "cert_index", "cert_san", "saved_queries",
+	};
+	return tables;
+}
 
+QString XSqlQuery::rewriteQuery(QString _q)
+{
+	static const QStringList tables = programTables() + QStringList {
 		"view_public_keys" , "view_certs" , "view_requests" ,
 		"view_crls" , "view_templates" , "view_private",
 	};

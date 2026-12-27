@@ -12,6 +12,7 @@
 #include <openssl/evp.h>
 
 #include "lib/issuer_state.h"
+#include "lib/index_check.h"
 #include "lib/database_model.h"
 #include "lib/db_crl.h"
 #include "lib/db_x509.h"
@@ -313,6 +314,7 @@ pki_crl *issueCrl(CommandContext &ctx, pki_x509 *ca, const CrlPolicy &policy,
 				.arg(ca->getIntName()));
 		AuditParams params;
 		IssuanceChecks::crlIssuer(ca, signkey, job.hashAlgo, params);
+		IndexCheck::gateCrl();
 		IssuerState::refuseDamagedRows();
 		unlockCheck(signkey);
 		ctx.result->planned("crl", ca->getIntName());

@@ -12,6 +12,7 @@
 #include "exception.h"
 #include "database_model.h"
 #include "audit_key.h"
+#include "index_check.h"
 #include "XcaPresentation.h"
 #include "staged_file.h"
 #include <QDir>
@@ -73,8 +74,10 @@ QSqlError pki_crl::lookupIssuer()
 	XSqlQuery q;
 	unsigned name_hash = getSubject().hashNum();
 
-	SQL_PREPARE(q, "SELECT x509super.item FROM x509super "
-		"JOIN certs ON certs.item = x509super.item "
+	/* a CA that an index hides loses its CRL (BTD-372) */
+	QString raw = IndexCheck::avoidIndex();
+	SQL_PREPARE(q, "SELECT x509super.item FROM x509super" + raw +
+		" JOIN certs" + raw + " ON certs.item = x509super.item "
 		"WHERE x509super.subj_hash=? AND certs.ca=1");
 	q.bindValue(0, name_hash);
 	q.exec();

@@ -20,6 +20,7 @@
 #include "lib/audit.h"
 #include "lib/database_model.h"
 #include "lib/exception.h"
+#include "lib/index_check.h"
 #include "lib/issuer_state.h"
 #include "lib/oid.h"
 #include "lib/pass_info.h"
@@ -192,6 +193,9 @@ QJsonObject openSession(const Config &config, const QString &httpLibrary)
 			.arg(config.databasePath));
 	}
 	try {
+		/* it would refuse one signature after the other (BTD-372) */
+		if (!IndexCheck::problems().isEmpty())
+			IndexCheck::refuse(XSqlQuery::programTables());
 		for (const QString &r : IssuerState::heal(serverContext()))
 			qWarning() << "Revocation restored or released:" << r;
 		AuditLog::append(serverContext(), AuditLog::actionServerStart,

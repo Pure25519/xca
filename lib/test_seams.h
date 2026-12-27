@@ -19,6 +19,7 @@
 #include <functional>
 
 #include <QByteArray>
+#include <QString>
 
 namespace TestSeams
 {
@@ -84,6 +85,14 @@ namespace TestSeams
 	/* AuditKey::generate() (BTD-349): called when a new audit key is
 	 * generated and encrypted, before it is stored */
 	extern std::function<void()> afterAuditKeyGenerated;
+	/* IndexCheck (BTD-372): after skip checks of table that pass, the
+	 * next times ones end with an I/O error and end the transaction, as
+	 * SQLite does */
+	void failCheckOf(const QString &table, int skip = 0, int times = 1);
+	/* Called for each table that is checked */
+	bool checkFails(const QString &table);
+	/* how often checkFails() was called: the checks of tables that ran */
+	int tableChecks();
 	/* CertIndex::hash (BTD-162): while on, every text hashes to the
 	 * same value, a collision of all subjects and SAN values */
 	void forceFilterHash(bool on);

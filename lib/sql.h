@@ -156,6 +156,12 @@ class XSqlQuery: public QSqlQuery
 		{
 			table_prefix.clear();
 		}
+		static const QString &tablePrefix()
+		{
+			return table_prefix;
+		}
+		/* The names of the tables of the program, without prefix */
+		static const QStringList &programTables();
 		QString query_details();
 		QSqlError lastError();
 		bool exec(QString q);

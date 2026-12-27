@@ -52,6 +52,7 @@ profile_store.cpp	profile_store.h
 request.cpp	request.h
 importexport.cpp	importexport.h
 issuer_state.cpp	issuer_state.h
+index_check.cpp	index_check.h
 cert_index.cpp	cert_index.h
 inventory_filter.cpp	inventory_filter.h
 dn_text.cpp	dn_text.h

@@ -9,6 +9,34 @@
 
 static int nestedRollback;
 
+static QString failedTable;
+static int checkSkips, checkFailures, checks;
+
+int TestSeams::tableChecks()
+{
+	return checks;
+}
+
+void TestSeams::failCheckOf(const QString &table, int skip, int times)
+{
+	failedTable = table;
+	checkSkips = skip;
+	checkFailures = times;
+}
+
+bool TestSeams::checkFails(const QString &table)
+{
+	checks++;
+	if (table != failedTable || checkFailures <= 0)
+		return false;
+	if (checkSkips > 0) {
+		checkSkips--;
+		return false;
+	}
+	checkFailures--;
+	return true;
+}
+
 void TestSeams::injectNestedRollback(int skip)
 {
 	nestedRollback = skip + 1;

@@ -4,6 +4,7 @@
  * see json_report.h.
  */
 
+#include "index_check.h"
 #include "json_report.h"
 #include "x509v3ext.h"
 
@@ -608,7 +609,7 @@ QJsonObject JsonReport::index(const QSet<qint64> *only)
 {
 	IssuerState::refuseDamagedRows();
 	return list("index", indexEntries(certificates(
-				"SELECT item FROM certs"), only));
+				"SELECT item FROM certs" + IndexCheck::avoidIndex()), only));
 }
 
 QJsonObject JsonReport::hierarchy(const QSet<qint64> *only)
@@ -616,7 +617,8 @@ QJsonObject JsonReport::hierarchy(const QSet<qint64> *only)
 	IssuerState::refuseDamagedRows();
 	QJsonArray a;
 	QList<pki_x509 *> issuers = certificates(
-		"SELECT DISTINCT issuer FROM certs WHERE issuer != item");
+		"SELECT DISTINCT issuer FROM certs" + IndexCheck::avoidIndex() +
+		" WHERE issuer != item");
 	for (pki_x509 *ca : issuers) {
 		QJsonObject node, issuer;
 		issuer["id"] = ca->getSqlItemId().toLongLong();
@@ -624,7 +626,8 @@ QJsonObject JsonReport::hierarchy(const QSet<qint64> *only)
 		node["issuer"] = !only || only->contains(
 			ca->getSqlItemId().toLongLong()) ? issuer : QJsonValue();
 		node["entries"] = indexEntries(certificates(
-			"SELECT item FROM certs WHERE issuer=?",
+			"SELECT item FROM certs" + IndexCheck::avoidIndex() +
+			" WHERE issuer=?",
 			{ ca->getSqlItemId() }), only);
 		/* a CA none of whose certificates is listed is left out */
 		if (only && node["entries"].toArray().isEmpty())

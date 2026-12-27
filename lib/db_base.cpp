@@ -8,6 +8,7 @@
 #include <QHash>
 #include <QSet>
 #include "db_base.h"
+#include "index_check.h"
 #include "ca_urls.h"
 #include "database_model.h"
 #include "issuer_state.h"
@@ -195,7 +196,18 @@ void db_base::loadContainer()
 	QString stmt;
 
 	try {
-	SQL_PREPARE(q, viewSelect(sqlHashTable));
+	QString select = viewSelect(sqlHashTable);
+	/* A damaged index must not join a key to another certificate
+	 * (BTD-372): every table but items, which is read by its rowid, is
+	 * then read as it is. The subquery gets an index of its own */
+	if (IndexCheck::anyProblem()) {
+		select.replace(QRegularExpression("LEFT JOIN (?!items)(\\w+) ON"),
+			"LEFT JOIN (SELECT * FROM \\1 NOT INDEXED "
+			"LIMIT -1 OFFSET 0) AS \\1 ON");
+		select.replace(QRegularExpression("FROM (\\w+) LEFT JOIN"),
+			"FROM \\1 NOT INDEXED LEFT JOIN");
+	}
+	SQL_PREPARE(q, select);
 	execOrThrow(q);
 	/* an item with two rows (two rows of a joined table) */
 	QSet<quint64> ids;
@@ -562,7 +574,8 @@ void db_base::inToCont(pki_base *pki)
 pki_base *db_base::getByName(QString desc)
 {
 	QList<pki_base*> list = Store.sqlSELECTpki<pki_base>(
-		QString("SELECT id FROM items WHERE name=? AND del=0 AND ") +
+		QString("SELECT id FROM items%1 WHERE name=? AND del=0 AND ")
+			.arg(IndexCheck::avoidIndex()) +
 			sqlItemSelector(),
 		QList<QVariant>() << QVariant(desc));
 	return list.isEmpty() ? NULL : list[0];
@@ -573,7 +586,8 @@ pki_base *db_base::getByReference(pki_base *refpki)
 	if (refpki == NULL)
 		return NULL;
 	QList<pki_base*> list = Store.sqlSELECTpki<pki_base>(
-		QString("SELECT item FROM %1 WHERE hash=?").arg(sqlHashTable),
+		QString("SELECT item FROM %1%2 WHERE hash=?")
+			.arg(sqlHashTable, IndexCheck::avoidIndex()),
 		QList<QVariant>() << QVariant(refpki->hash()));
 	foreach(pki_base *pki, list) {
 		if (refpki->compare(pki))
@@ -768,7 +782,8 @@ void db_base::writeNameComment(pki_base *pki)
 {
 	XSqlQuery q;
 
-	SQL_PREPARE(q, "UPDATE items SET name=?, comment=? WHERE id=?");
+	SQL_PREPARE(q, "UPDATE items" + IndexCheck::avoidIndex() +
+			" SET name=?, comment=? WHERE id=?");
 	q.bindValue(0, pki->getIntName());
 	q.bindValue(1, pki->getComment());
 	q.bindValue(2, pki->getSqlItemId());
@@ -932,6 +947,9 @@ DeleteResult db_base::deleteItems(const ServiceContext &ctx,
 				throw serviceError("missing_object",
 					tr("The item is not in the database"));
 		}
+		/* a deletion through a damaged index removes the row of
+		 * another item (BTD-372) */
+		IndexCheck::gateDeletion();
 		/* After every check, so a rejected call never touches the
 		 * token, and before the transaction: the question and the
 		 * login of the token run while no database lock is held

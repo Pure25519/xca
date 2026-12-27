@@ -371,6 +371,10 @@ class AuditVerifyResult
 	AuditVerifyPins pins{};
 	bool pinnedCheckpointFound{};
 	bool pinsOk{ true };
+	/* A damaged index or a trigger of the database (BTD-372): the first
+	 * ten and how many there are */
+	QStringList indexFindings{};
+	qint64 indexFindingsTotal{};
 
 	bool chainOk() const
 	{
@@ -378,7 +382,8 @@ class AuditVerifyResult
 	}
 	bool ok() const
 	{
-		return chainOk() && mismatches.isEmpty() && pinsOk;
+		return chainOk() && mismatches.isEmpty() && pinsOk &&
+			!indexFindingsTotal;
 	}
 	QVariantMap toMap() const;
 	QByteArray toJson() const;
@@ -412,6 +417,8 @@ class AuditLog
 	/* Rows of the database left out on open because they did not
 	 * decode (BTD-209): count, skipped_items, warning rows_skipped */
 	static const char actionRowsSkipped[];
+	/* damaged indexes repaired at the opening (BTD-372) */
+	static const char actionReindex[];
 	/* xca-server (BTD-154): server.start after the database was opened
 	 * (listen_address, listen_port, http_library, pid), server.stop on
 	 * SIGTERM or SIGINT before it is closed (pid); channel rest */
@@ -546,6 +553,10 @@ class AuditLog
 	 * broken. */
 	static AuditVerifyResult verify(const AuditVerifyPins &pins =
 				AuditVerifyPins());
+	/* verify() without the check of the indexes: for one who holds the
+	 * write lock and needs firstBrokenSeq only */
+	static AuditVerifyResult verifyEntries(
+			const AuditVerifyPins &pins = AuditVerifyPins());
 	/* Signs a checkpoint unless the newest entry is one, then writes
 	 * one canonical JSON object per line, including prev_hash and hash.
 	 * Without a database password source it signs nothing and writes

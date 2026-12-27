@@ -16,6 +16,7 @@
 #include <openssl/evp.h>
 #include <openssl/objects.h>
 
+#include "lib/index_check.h"
 #include "lib/BioByteArray.h"
 #include "lib/cert_index.h"
 #include "lib/crl_policy.h"
@@ -232,6 +233,7 @@ void unlockCheck(const pki_key *key)
 {
 	/* the run refuses every signature then, and so does its plan */
 	database_model::refuseIncomplete();
+	IndexCheck::refuse({ "private_keys", "tokens" });
 	if (!key)
 		return;
 	EVP_PKEY *pkey = key->decryptKey();
@@ -252,6 +254,7 @@ static CaUrlNotes planCertificate(CommandContext &ctx, IssuanceSpec &spec)
 		throw serviceError("no_private_signing_key", QObject::tr(
 			"The key you selected for signing is not a private one."));
 	IssuanceChecks::preflight(spec, params);
+	IndexCheck::gateCertificate();
 	unlockCheck(signkey);
 	bool capped;
 	a1time end = spec.effectiveNotAfter(&capped);
@@ -898,7 +901,12 @@ static void cmdList(CommandContext &ctx)
 				!database_model::read_only;
 			QString ids = missing.mid(0, 10).join(", ") +
 				(missing.size() > 10 ? ", ..." : "");
-			readerWarning("filter_index_incomplete", (tried ?
+			readerWarning("filter_index_incomplete", (
+				IndexCheck::anyProblem() ?
+				QObject::tr("%1 certificates (%2) have no filter "
+				"columns, the list may lack them; they are not "
+				"written while the database has a problem") :
+				tried ?
 				QObject::tr("%1 certificates (%2) have no filter "
 				"columns, the list may lack them; writing them "
 				"failed") :

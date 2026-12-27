@@ -7,6 +7,7 @@
 
 
 #include "db_key.h"
+#include "index_check.h"
 #include "database_model.h"
 #include "pki_evp.h"
 
@@ -74,15 +75,25 @@ pki_base *db_key::newPKI(enum pki_type type)
 
 QList<pki_key *> db_key::getAllKeys()
 {
-	return Store.sqlSELECTpki<pki_key>("SELECT item from public_keys");
+	return Store.sqlSELECTpki<pki_key>("SELECT item from public_keys" +
+			IndexCheck::avoidIndex());
 }
 
 QList<pki_key *> db_key::getUnusedKeys()
 {
-	return Store.sqlSELECTpki<pki_key>(
-		"SELECT public_keys.item FROM public_keys "
+	QString select = "SELECT public_keys.item FROM public_keys "
 		"LEFT OUTER JOIN x509super ON x509super.pkey= public_keys.item "
-		"WHERE x509super.item IS NULL");
+		"WHERE x509super.item IS NULL";
+	/* as in db_base::loadContainer(): the subquery gets an index of its
+	 * own, NOT INDEXED in the join itself would be quadratic */
+	if (IndexCheck::anyProblem()) {
+		select.replace("public_keys LEFT",
+			"public_keys NOT INDEXED LEFT");
+		select.replace("JOIN x509super ON",
+			"JOIN (SELECT * FROM x509super NOT INDEXED "
+			"LIMIT -1 OFFSET 0) AS x509super ON");
+	}
+	return Store.sqlSELECTpki<pki_key>(select);
 }
 
 void db_key::remFromCont(pki_base *pki)
@@ -109,10 +120,12 @@ void db_key::inToCont(pki_base *pki)
 	pki_key *key = static_cast<pki_key*>(pki);
 	unsigned hash = key->hash();
 	QList<pki_x509super*> items = Store.sqlSELECTpki<pki_x509super>(
-		"SELECT item FROM x509super WHERE pkey IS NULL AND key_hash=?",
+		"SELECT item FROM x509super" + IndexCheck::avoidIndex() +
+		" WHERE pkey IS NULL AND key_hash=?",
 		QList<QVariant>() << QVariant(hash));
 	XSqlQuery q;
-	SQL_PREPARE(q, "UPDATE x509super SET pkey=? WHERE item=?");
+	SQL_PREPARE(q, "UPDATE x509super" + IndexCheck::avoidIndex() +
+			" SET pkey=? WHERE item=?");
 	q.bindValue(0, key->getSqlItemId());
 	foreach(pki_x509super *x509s, items) {
 		if (!x509s->compareRefKey(key))
@@ -162,7 +175,9 @@ pki_key *db_key::insertKey(pki_key *lkey, pki_key *oldkey)
 			.arg(oldkey->getInsertionDate().toPretty())
 			.arg(lkey->getIntName()));
 		lkey->setIntName(oldkey->getIntName());
-		/* part of the import, which audits it (outcome completed) */
+		/* part of the import, which audits it (outcome completed).
+		 * A deletion, as deleteItems() (BTD-372) */
+		IndexCheck::gateDeletion();
 		removeItem(oldkey);
 	}
 	return dynamic_cast<pki_key *>(insertPKI(lkey));

@@ -536,7 +536,8 @@ void test_service_objects::deleteSuperRowError()
 	QVariant id = ca->getSqlItemId();
 	int entries = AuditLog::entries().size();
 	XSqlQuery q;
-	QVERIFY(q.exec("CREATE TRIGGER refuse_super BEFORE DELETE ON x509super "
+	/* TEMP: a trigger in the file is a finding (BTD-372) */
+	QVERIFY(q.exec("CREATE TEMP TRIGGER refuse_super BEFORE DELETE ON x509super "
 		"BEGIN SELECT RAISE(ABORT, 'x509super delete refused'); END"));
 
 	QString code = "<deleted>";

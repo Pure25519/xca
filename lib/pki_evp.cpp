@@ -10,6 +10,7 @@
 #include "pki_evp.h"
 #include "pass_info.h"
 #include "func.h"
+#include "index_check.h"
 #include "entropy.h"
 #include "BioByteArray.h"
 #include "XcaProgress.h"
@@ -214,13 +215,16 @@ bool pki_evp::sqlUpdatePrivateKey()
 	Transaction;
 	TransThrow();
 	XSqlQuery q;
-	SQL_PREPARE(q, "UPDATE private_keys SET private=?, ownPass=? "
-		"WHERE item=?");
+	SQL_PREPARE(q, "UPDATE private_keys" + IndexCheck::avoidIndex() +
+		" SET private=?, ownPass=? WHERE item=?");
 	q.bindValue(0, encKey_b64());
 	q.bindValue(1, ownPass);
 	q.bindValue(2, sqlItemId);
 	AffectedItems(sqlItemId);
 	try {
+		/* an UPDATE through a damaged index changes the row of
+		 * another key and reports one row (BTD-372) */
+		IndexCheck::refuse({ "private_keys" });
 		checkPasswordHash();
 	} catch (...) {
 		/* the stored one counts */
@@ -1192,7 +1196,9 @@ QByteArray pki_evp::getEncKey() const
 	if (encKey.size() > 0 || !sqlItemId.isValid())
 		return encKey;
 
-	SQL_PREPARE(q, "SELECT private FROM private_keys WHERE item=?");
+	/* through a damaged index it is the key of another item (BTD-372) */
+	SQL_PREPARE(q, "SELECT private FROM private_keys" +
+			IndexCheck::avoidIndex() + " WHERE item=?");
 	q.bindValue(0, sqlItemId);
 	/* a failure is no damaged key */
 	execOrThrow(q);
