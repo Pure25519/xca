@@ -82,6 +82,7 @@ class test_service_profile_store : public ServiceTestCase
 	void importAndVersions();
 	void invalidImport();
 	void faultyStoredPolicy();
+	void faultyStoredProfile();
 	void versionInUseIsKept();
 	void assignmentChecksSignature();
 	void retiredIsNotAssigned();
@@ -602,6 +603,77 @@ void test_service_profile_store::faultyStoredPolicy()
 	QCOMPARE(code(issue), QString("policy_name_not_allowed"));
 }
 
+/* BTD-374: the same for a profile. The misspelled path_len was ignored, the
+ * profile made a CA without a path length. */
+void test_service_profile_store::faultyStoredProfile()
+{
+	const QString name("xca-sub-ca");
+	ProfileStore::importFile(ctx, "profile",
+		SERVICE_TEST_DATA "/profiles/generic/xca-sub-ca.json");
+	QJsonObject good = ProfileStore::show("profile", name).document;
+	pki_x509 *c = ca("EC:prime256v1");
+	pki_x509 *other = ca("EC:prime256v1");
+	ProfileStore::assign(ctx, c, "profile", name);
+	pki_x509req *req = csr("/CN=Sub CA", "");
+	QVERIFY(req);
+	pki_x509 *sub = ProfileStore::issue(ctx, c, name, req, nullptr,
+			Registration());
+	QVERIFY(sub);
+	QJsonObject bad = good;
+	QJsonObject bc = bad["basic_constraints"].toObject();
+	bc["pathlen"] = bc.take("path_len");
+	bad["basic_constraints"] = bc;
+	XSqlQuery q;
+	SQL_PREPARE(q, "UPDATE profiles SET document=?");
+	q.bindValue(0, QString::fromUtf8(QJsonDocument(bad).toJson()));
+	QVERIFY(q.exec());
+
+	auto refused = [&](std::function<void()> f) {
+		try {
+			f();
+		} catch (serviceError &err) {
+			return err.code == "invalid_profile" &&
+				err.details["rule"].toString() ==
+					"basic_constraints.pathlen" &&
+				err.getString().contains("'" + name + "'");
+		}
+		return false;
+	};
+	auto issue = [&]() {
+		ProfileStore::issue(ctx, c, name, req, nullptr, Registration());
+	};
+	int before = AuditLog::entries().size();
+	int certs = Store.getAll<pki_x509>().size();
+	QVERIFY(refused([&]() { ProfileStore::specFor(c, name, req, nullptr,
+				Registration()); }));
+	QCOMPARE(AuditLog::entries().size(), before);
+	QVERIFY(refused(issue));
+	QCOMPARE(Store.getAll<pki_x509>().size(), certs);
+	QList<AuditEntry> e = AuditLog::entries().mid(before);
+	QCOMPARE(e.size(), 1);
+	QCOMPARE(e.last().action, QString("certificate.issue"));
+	QCOMPARE(e.last().result, QString("failure"));
+	QCOMPARE(e.last().errorCode, QString("invalid_profile"));
+	QCOMPARE(e.last().params["profile"].toString(), name);
+	QVERIFY(refused([&]() {
+		ProfileStore::assign(ctx, other, "profile", name); }));
+	/* the renewal applies the profile version of the certificate again */
+	RenewalSpec renewal;
+	renewal.predecessor = sub;
+	QVERIFY(refused([&]() { renewal.issuanceSpec(); }));
+
+	QCOMPARE(ProfileStore::show("profile", name).document, bad);
+	QCOMPARE(ProfileStore::list("profile").size(), 1);
+	QCOMPARE(ProfileStore::csrProfiles(c), QStringList{ name });
+	/* taken away and replaced */
+	ProfileStore::unassign(ctx, c, "profile", name);
+	QCOMPARE(code([&]() { ProfileStore::update(ctx, "profile", bad); }),
+		QString("invalid_profile"));
+	QCOMPARE(ProfileStore::update(ctx, "profile", good).version, 2);
+	ProfileStore::assign(ctx, c, "profile", name);
+	QCOMPARE(code(issue), QString());
+}
+
 /* A document that fails its checks is not stored */
 void test_service_profile_store::invalidImport()
 {
@@ -726,6 +798,7 @@ void test_service_profile_store::updateChecksAssignedCas()
 	pki_x509 *ec = ca("EC:prime256v1");
 	ProfileStore::assign(ctx, ec, "profile", "xca-tls-client");
 	QJsonObject pss = ProfileStore::show("profile", "xca-tls-client").document;
+	pss["key_types"] = QJsonArray{ "rsa-2048" };
 	pss["signature"] = QJsonObject{ { "rsa", QJsonObject{
 		{ "padding", "pss" }, { "hashes", QJsonArray{ "sha256" } } } } };
 	QString message;

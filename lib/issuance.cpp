@@ -554,9 +554,8 @@ IssuanceSpec RenewalSpec::issuanceSpec() const
 	if (nextOrThrow(q) && !q.value(0).isNull()) {
 		spec.profile = q.value(0).toString();
 		spec.profileVersion = q.value(1).toInt();
-		Profile profile = Profile::fromJson(ProfileStore::show(
-			"profile", spec.profile, spec.profileVersion).document);
-		if (profile.family == "opcua")
+		if (ProfileStore::profile(spec.profile, spec.profileVersion)
+				.family == "opcua")
 			spec.chainRules = IssuanceSpec::chain_opcua;
 	}
 	return spec;

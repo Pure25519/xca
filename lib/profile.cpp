@@ -14,6 +14,7 @@
 #include <openssl/x509v3.h>
 
 #include "dn_text.h"
+#include "document_reader.h"
 #include "exception.h"
 #include "issuance_checks.h"
 #include "key_types.h"
@@ -28,10 +29,18 @@ static QString tr(const char *text)
 	return QCoreApplication::translate("Profile", text);
 }
 
-static serviceError invalid(const QString &field)
+static QStringList strings(const QJsonValue &v)
 {
-	return serviceError("invalid_profile",
-		tr("The profile has no valid '%1'").arg(field));
+	QStringList list;
+	for (const QJsonValue &s : v.toArray())
+		list << s.toString();
+	return list;
+}
+
+static DocumentReader reader()
+{
+	return DocumentReader("invalid_profile",
+		tr("The profile has no valid '%1'"));
 }
 
 /* The key usage bits a profile may name: every bit for the family generic
@@ -39,168 +48,347 @@ static serviceError invalid(const QString &field)
  * (never keyEncipherment on EC keys, PLAN.md 8.4 rule 3). Keys that only
  * sign (EdDSA, ML-DSA, SLH-DSA) never get an encryption or key agreement
  * bit (BTD-237). */
-static bool kuBitsAllowed(const QJsonObject &ku, bool generic)
+static QStringList keyUsageBits(const QString &keyFamily, bool generic)
 {
-	static const QStringList signing { "digitalSignature", "nonRepudiation" };
-	static const QMap<QString, QStringList> ot {
-		{ "rsa", { "digitalSignature", "nonRepudiation",
-			   "keyEncipherment", "dataEncipherment" } },
-		{ "ec", { "digitalSignature", "nonRepudiation", "keyAgreement" } },
-	};
-	static const QStringList all { "digitalSignature", "nonRepudiation",
-		"keyEncipherment", "dataEncipherment", "keyAgreement",
-		"keyCertSign", "cRLSign", "encipherOnly", "decipherOnly" };
-	static const QStringList signingCa = signing +
-		QStringList{ "keyCertSign", "cRLSign" };
-	for (auto f = ku.begin(); f != ku.end(); ++f) {
-		if (!keyFamilies().contains(f.key()))
-			return false;
-		bool sigOnly = signatureOnlyFamily(f.key());
-		const QStringList &allowed = generic ?
-			(sigOnly ? signingCa : all) :
-			(sigOnly ? signing : ot[f.key()]);
-		const QJsonArray bits = f.value().toObject()["bits"].toArray();
-		if (bits.isEmpty())
-			return false;
-		for (const QJsonValue &b : bits) {
-			if (!allowed.contains(b.toString()))
-				return false;
-		}
-	}
-	return true;
+	QStringList bits { "digitalSignature", "nonRepudiation" };
+	bool sigOnly = signatureOnlyFamily(keyFamily);
+	if (generic)
+		bits << "keyCertSign" << "cRLSign";
+	if (!sigOnly && (generic || keyFamily == "rsa"))
+		bits << "keyEncipherment" << "dataEncipherment";
+	if (!sigOnly && (generic || keyFamily == "ec"))
+		bits << "keyAgreement";
+	if (!sigOnly && generic)
+		bits << "encipherOnly" << "decipherOnly";
+	return bits;
+}
+
+/* The purposes the schema has a name for; any other one is an OID */
+static const QStringList &ekuNames()
+{
+	static const QStringList names { "serverAuth", "clientAuth",
+		"codeSigning", "emailProtection", "timeStamping",
+		"OCSPSigning" };
+	return names;
 }
 
 /* A duration of the profile's validity section */
-static IsoDuration duration(const QJsonObject &validity, const char *member,
-		const QString &def = QString())
+static IsoDuration duration(const QJsonObject &validity, const char *member)
 {
-	IsoDuration d = IsoDuration::parse(validity[member].toString(def));
+	IsoDuration d = IsoDuration::parse(validity[member].toString());
 	if (!d.isValid())
-		throw invalid("validity");
+		throw reader().invalid(QString("validity.%1").arg(member));
 	return d;
 }
 
-/* The keys of profile.schema.json v1/v1.1 */
-static const QStringList &profileKeys()
+static void checkId(const QJsonValue &v, const QString &where)
 {
-	static const QStringList keys {
-		"schema", "id", "description", "family", "opc_certificate_type",
-		"key_source", "base_profile", "key_types", "ku_by_key_type",
-		"eku", "eku_default", "csr_eku", "csr_basic_constraints",
-		"csr_aki_ski", "basic_constraints", "san", "subject", "aki",
-		"signature", "validity", "csr_sha1", "keycertsign_request",
-		"crl_size_budget", "warnings",
-	};
-	return keys;
+	if (!DocumentReader::full("[a-z0-9][a-z0-9-]{0,62}", v.toString()))
+		throw reader().invalid(where);
 }
 
+static void checkPurposes(const QJsonValue &v, const QString &where)
+{
+	const DocumentReader r = reader();
+	const QJsonArray a = r.array(v, where, 1);
+	for (int i = 0; i < a.size(); i++)
+		if (!ekuNames().contains(a[i].toString()) &&
+		    !DocumentReader::full("[0-2](\\.(0|[1-9][0-9]*))+",
+				a[i].toString()))
+			throw r.invalid(QString("%1[%2]").arg(where).arg(i),
+				tr("it is neither an OID nor one of %1")
+				.arg(ekuNames().join(", ")));
+	r.words(v, where, strings(v), 1, true);  // no repetition
+}
+
+static void checkKeyUsage(const QJsonValue &v, const QStringList &keyTypes,
+		bool generic)
+{
+	const DocumentReader r = reader();
+	QStringList needed;
+	for (const QString &t : keyTypes)
+		needed << keyTypeFamily(t);
+	const QString where("ku_by_key_type");
+	const QJsonObject families = r.object(v, where, keyFamilies(), needed);
+	for (const QString &f : families.keys()) {
+		QString at = DocumentReader::member(where, f);
+		QStringList known { "bits", "critical" };
+		if (f == "ec")
+			known << "optional_bits";
+		QJsonObject ku = r.object(families[f], at, known,
+				{ "bits", "critical" });
+		r.words(ku["bits"], at + ".bits", keyUsageBits(f, generic),
+				1, true);
+		if (ku.contains("optional_bits"))
+			r.words(ku["optional_bits"], at + ".optional_bits",
+				{ "keyAgreement" }, 0, true);
+		r.boolean(ku, at, "critical");
+	}
+}
+
+/* opcua and tls: end entity, critical; generic: path_len only for a CA */
+static void checkBasicConstraints(const QJsonValue &v, bool generic)
+{
+	const DocumentReader r = reader();
+	const QString where("basic_constraints");
+	QJsonObject bc = r.object(v, where, { "ca", "critical", "path_len" },
+			{ "ca", "critical" });
+	r.boolean(bc, where, "ca");
+	r.boolean(bc, where, "critical");
+	if (!generic && bc["ca"].toBool())
+		throw r.invalid(where + ".ca");
+	if (!generic && !bc["critical"].toBool())
+		throw r.invalid(where + ".critical");
+	if (bc.contains("path_len")) {
+		r.integer(bc["path_len"], where + ".path_len", 0);
+		if (!bc["ca"].toBool())
+			throw r.invalid(where + ".path_len",
+				tr("the profile issues no CA certificates"));
+	}
+}
+
+static void checkSan(const QJsonValue &v, bool generic)
+{
+	const DocumentReader r = reader();
+	const QString where("san");
+	const QStringList required { "uri", "dns", "ip", "dns_or_ip_min",
+		"keep_csr_order", "dns_from_cn", "critical" };
+	QJsonObject san = r.object(v, where, required + QStringList("email"),
+			required);
+	QJsonObject uri = r.object(san["uri"], "san.uri",
+			{ "count", "source" }, { "count" });
+	int count = r.integer(uri["count"], "san.uri.count", 0);
+	if (count > 1)
+		throw r.invalid("san.uri.count", tr("it is more than 1"));
+	if (uri.contains("source") != (count == 1) ||
+	    (count == 1 && uri["source"].toString() != "registration"))
+		throw r.invalid("san.uri.source");
+	/* the CN as dNSName and e-mail addresses only in generic profiles */
+	if (!generic && san.contains("email"))
+		throw r.invalid("san.email");
+	for (const char *type : { "dns", "ip", "email" }) {
+		if (!san.contains(type))
+			continue;
+		QString at = DocumentReader::member(where, type);
+		QJsonObject c = r.object(san[type], at, { "min", "max" },
+				{ "min", "max" });
+		r.integer(c["min"], at + ".min", 0);
+		r.integer(c["max"], at + ".max", 0);
+	}
+	r.integer(san["dns_or_ip_min"], "san.dns_or_ip_min", 0);
+	for (const char *flag : { "keep_csr_order", "dns_from_cn", "critical" })
+		r.boolean(san, where, flag);
+	if (!san["keep_csr_order"].toBool())
+		throw r.invalid("san.keep_csr_order");
+	if (!generic && san["dns_from_cn"].toBool())
+		throw r.invalid("san.dns_from_cn");
+}
+
+static void checkSubject(const QJsonValue &v)
+{
+	const DocumentReader r = reader();
+	const QString where("subject");
+	QJsonObject s = r.object(v, where, { "copy", "required_attributes",
+			"add_missing_o", "cn_source", "forbidden_characters" },
+			{ "copy", "required_attributes", "add_missing_o" });
+	r.oneOf(s["copy"], "subject.copy", { "byte-faithful", "normalized" });
+	r.words(s["required_attributes"], "subject.required_attributes",
+		{ "CN", "O", "OU", "DC", "C", "L", "ST" }, 0, true);
+	r.boolean(s, where, "add_missing_o");
+	if (s.contains("cn_source"))
+		r.oneOf(s["cn_source"], "subject.cn_source",
+			{ "csr", "user", "https-host" });
+	if (!s.contains("forbidden_characters"))
+		return;
+	const QJsonArray a = r.array(s["forbidden_characters"],
+			"subject.forbidden_characters", 0);
+	for (int i = 0; i < a.size(); i++) {
+		QString at = QString("subject.forbidden_characters[%1]").arg(i);
+		QJsonObject f = r.object(a[i], at,
+			{ "device_class", "characters", "reference" },
+			{ "device_class", "characters" });
+		r.string(f["device_class"], at + ".device_class");
+		r.string(f["characters"], at + ".characters");
+		if (f.contains("reference") && !f["reference"].isString())
+			throw r.invalid(at + ".reference");
+	}
+}
+
+static void checkSignature(const QJsonValue &v, const QStringList &keyTypes,
+		bool opcua)
+{
+	static const QStringList hashes { "sha256", "sha384", "sha512" };
+	const DocumentReader r = reader();
+	QStringList needed, curves;
+	for (const QString &t : keyTypes)
+		if (!signatureOnlyFamily(keyTypeFamily(t)))
+			needed << keyTypeFamily(t);
+	for (const QString &t : keyTypeNames())
+		if (keyTypeFamily(t) == "ec")
+			curves << t;
+	QJsonObject s = r.object(v, "signature", { "rsa", "ec" }, needed, 0);
+	if (s.contains("rsa")) {
+		QJsonObject rsa = r.object(s["rsa"], "signature.rsa",
+			{ "padding", "hashes" }, { "padding", "hashes" });
+		r.oneOf(rsa["padding"], "signature.rsa.padding", opcua ?
+			QStringList{ "pkcs1v15" } :
+			QStringList{ "pkcs1v15", "pss" });
+		r.words(rsa["hashes"], "signature.rsa.hashes", hashes, 1, true);
+	}
+	if (s.contains("ec")) {
+		const QString where("signature.ec.hash_by_curve");
+		QJsonObject ec = r.object(s["ec"], "signature.ec",
+			{ "hash_by_curve" }, { "hash_by_curve" });
+		QJsonObject byCurve = r.object(ec["hash_by_curve"], where, curves);
+		for (const QString &c : byCurve.keys())
+			r.oneOf(byCurve[c], DocumentReader::member(where, c),
+				hashes);
+	}
+}
+
+/* Beyond the schema: each duration is one the engine can add, the default
+ * is positive and not above the maximum */
+static void checkValidity(const QJsonValue &v)
+{
+	const DocumentReader r = reader();
+	const QStringList all { "default", "max", "backdate" };
+	QJsonObject validity = r.object(v, "validity", all, all);
+	QDateTime now = QDateTime::currentDateTimeUtc();
+	if (!duration(validity, "backdate").subtractFrom(now).isValid())
+		throw r.invalid("validity.backdate");
+	QDateTime max = duration(validity, "max").addTo(now);
+	if (!max.isValid())
+		throw r.invalid("validity.max");
+	QDateTime byDefault = duration(validity, "default").addTo(now);
+	if (!byDefault.isValid() || byDefault <= now)
+		throw r.invalid("validity.default");
+	if (byDefault > max)
+		throw r.invalid("validity.default",
+			tr("it is longer than validity.max"));
+}
+
+static void checkWarnings(const QJsonValue &v)
+{
+	const DocumentReader r = reader();
+	const QJsonArray a = r.array(v, "warnings", 0);
+	for (int i = 0; i < a.size(); i++) {
+		QString at = QString("warnings[%1]").arg(i);
+		QJsonObject w = r.object(a[i], at,
+			{ "id", "devices", "text", "references" },
+			{ "id", "devices", "text" });
+		checkId(w["id"], at + ".id");
+		r.string(w["devices"], at + ".devices");
+		r.string(w["text"], at + ".text");
+		if (!w.contains("references"))
+			continue;
+		const QJsonArray refs = r.array(w["references"],
+				at + ".references", 0);
+		for (int j = 0; j < refs.size(); j++)
+			r.string(refs[j], QString("%1.references[%2]")
+					.arg(at).arg(j));
+	}
+}
+
+static void checkCertificateType(const QJsonValue &v)
+{
+	static const QMap<QString, QString> application {
+		{ "rsa", "RsaSha256ApplicationCertificateType" },
+		{ "ec-p256", "EccNistP256ApplicationCertificateType" },
+		{ "ec-p384", "EccNistP384ApplicationCertificateType" },
+	};
+	const DocumentReader r = reader();
+	const QString where("opc_certificate_type");
+	QJsonObject types = r.object(v, where, application.keys());
+	for (const QString &key : types.keys())
+		r.oneOf(types[key], DocumentReader::member(where, key),
+			{ application[key], "HttpsCertificateType",
+			  "UserCredentialCertificateType" });
+}
+
+/* Refuses a member the document must not have, or misses one it must */
+static void checkPresence(const QJsonObject &doc, const char *key, bool wanted)
+{
+	if (doc.contains(key) != wanted)
+		throw reader().invalid(key, wanted ? tr("it is missing") :
+			tr("the other members of the profile rule it out"));
+}
+
+/* The checks of schemas/profile.schema.json v1/v1.1 of bxc-pki (BTD-374): the
+ * same members, values and combinations (document_reader.h), so that a
+ * mistake never switches a rule off. Beyond the schema: whole numbers fit an
+ * int, and checkValidity(). */
 Profile Profile::fromJson(const QJsonObject &doc)
 {
-	/* every key known, the constants as the schema has them (BTD-167) */
-	for (auto k = doc.begin(); k != doc.end(); ++k) {
-		if (!profileKeys().contains(k.key()))
-			throw serviceError("invalid_profile",
-				tr("The profile has the unknown key '%1'").arg(k.key()));
-	}
-	for (const char *ignored : { "csr_basic_constraints", "csr_aki_ski" }) {
-		if (doc[ignored].toString() != "ignore")
-			throw invalid(ignored);
-	}
-	/* "allowed": a CSR EKU within eku.purposes, else eku_default */
-	if (doc["csr_eku"].toString() != "ignore" &&
-	    (doc["csr_eku"].toString() != "allowed" || !doc.contains("eku_default")))
-		throw invalid("csr_eku");
-	if (doc.contains("crl_size_budget") &&
-	    (!doc["crl_size_budget"].isDouble() ||
-	     doc["crl_size_budget"].toInt() < 512))
-		throw invalid("crl_size_budget");
+	const DocumentReader r = reader();
+	const QStringList required { "schema", "id", "description", "family",
+		"key_source", "key_types", "ku_by_key_type", "csr_eku",
+		"csr_basic_constraints", "csr_aki_ski", "basic_constraints",
+		"san", "subject", "aki", "signature", "validity", "csr_sha1",
+		"keycertsign_request", "warnings" };
+	r.object(doc, QString(), required + QStringList{ "opc_certificate_type",
+		"base_profile", "eku", "eku_default", "crl_size_budget" },
+		required);
 	Profile p;
 	p.doc = doc;
-	QString schema = doc["schema"].toString();
-	if (schema != "urn:bxc-pki:schema:profile:v1" &&
-	    schema != "urn:bxc-pki:schema:profile:v1.1")
-		throw invalid("schema");
 	p.id = doc["id"].toString();
-	if (p.id.isEmpty())
-		throw invalid("id");
 	p.family = doc["family"].toString();
-	if (p.family != "opcua" && p.family != "tls" && p.family != "generic")
-		throw invalid("family");
-	/* the family generic is new in schema v1.1 (BTD-167) */
-	bool generic = p.family == "generic";
-	if (generic && schema != "urn:bxc-pki:schema:profile:v1.1")
-		throw invalid("schema");
 	p.keySource = doc["key_source"].toString();
-	if (p.keySource != "csr" && p.keySource != "server")
-		throw invalid("key_source");
-	if (!doc["key_types"].isArray() || doc["key_types"].toArray().isEmpty())
-		throw invalid("key_types");
+
+	const QString v1("urn:bxc-pki:schema:profile:v1");
+	r.oneOf(doc["schema"], "schema", { v1, v1 + ".1" });
+	checkId(doc["id"], "id");
+	r.string(doc["description"], "description");
+	r.oneOf(doc["family"], "family", { "opcua", "tls", "generic" });
+	bool generic = p.family == "generic", opcua = p.family == "opcua";
+	/* the family generic is new in schema v1.1 (BTD-167) */
+	if (generic && doc["schema"].toString() == v1)
+		throw r.invalid("schema", tr("the family generic needs v1.1"));
+	r.oneOf(doc["key_source"], "key_source", { "csr", "server" });
+	checkPresence(doc, "base_profile", p.keySource == "server");
+	if (doc.contains("base_profile"))
+		checkId(doc["base_profile"], "base_profile");
+	checkPresence(doc, "opc_certificate_type", opcua);
+	if (opcua)
+		checkCertificateType(doc["opc_certificate_type"]);
 	/* the names of the bootstrap vocabulary only (BTD-237) */
-	const QJsonArray types = doc["key_types"].toArray();
-	for (int i = 0; i < types.size(); i++) {
-		if (!keyTypeNames().contains(types[i].toString()))
-			throw serviceError("invalid_profile",
-				tr("The profile has the unknown key type %1 at "
-				"/key_types/%2").arg(QString::fromUtf8(
-				QJsonDocument(QJsonArray{ types[i] }).toJson(
-				QJsonDocument::Compact)).mid(1).chopped(1))
-				.arg(i));
-	}
-	for (const char *object : { "ku_by_key_type", "basic_constraints",
-			"san", "subject", "aki", "signature", "validity" }) {
-		if (!doc[object].isObject())
-			throw invalid(object);
-	}
+	r.words(doc["key_types"], "key_types", keyTypeNames(), 1, true);
+	const QStringList types = strings(doc["key_types"]);
+	checkKeyUsage(doc["ku_by_key_type"], types, generic);
+
 	/* a generic profile without EKU issues none (CA profiles) */
-	if (!generic || doc.contains("eku")) {
-		if (!doc["eku"].isObject())
-			throw invalid("eku");
-		if (doc["eku"].toObject()["purposes"].toArray().isEmpty())
-			throw invalid("eku.purposes");
+	if (!generic)
+		checkPresence(doc, "eku", true);
+	if (doc.contains("eku")) {
+		QJsonObject eku = r.object(doc["eku"], "eku",
+			{ "purposes", "critical" }, { "purposes", "critical" });
+		checkPurposes(eku["purposes"], "eku.purposes");
+		r.boolean(eku, "eku", "critical");
 	}
-	if (!kuBitsAllowed(doc["ku_by_key_type"].toObject(), generic))
-		throw invalid("ku_by_key_type");
-	/* every key family of key_types has its key usage */
-	for (const QJsonValue &t : types) {
-		QString f = keyTypeFamily(t.toString());
-		if (!doc["ku_by_key_type"].toObject().contains(f))
-			throw serviceError("invalid_profile",
-				tr("The profile allows %1 keys, but ku_by_key_type "
-				"has no entry '%2'").arg(t.toString(), f));
-	}
-	/* opcua and tls: end entity, critical; generic: pathLen only for a CA */
-	QJsonObject bc = doc["basic_constraints"].toObject();
-	if (!bc["ca"].isBool() || !bc["critical"].isBool() ||
-	    (!generic && (bc["ca"].toBool() || !bc["critical"].toBool() ||
-			  bc.contains("path_len"))) ||
-	    (bc.contains("path_len") && (!bc["ca"].toBool() ||
-			!bc["path_len"].isDouble() ||
-			bc["path_len"].toInt(-1) < 0)))
-		throw invalid("basic_constraints");
-	/* the CN as dNSName and e-mail addresses only in generic profiles */
-	QJsonObject san = doc["san"].toObject();
-	if (!generic && (san["dns_from_cn"].toBool() || san.contains("email")))
-		throw invalid("san");
 	/* Nexus-style default only outside OPC UA (PLAN.md 14.2 rule 5) */
-	if (doc.contains("eku_default") && p.family != "tls")
-		throw invalid("eku_default");
-	if (doc["csr_sha1"].toString() != "accept-with-warning" &&
-	    doc["csr_sha1"].toString() != "reject")
-		throw invalid("csr_sha1");
-	if (doc["keycertsign_request"].toString() != "reject" &&
-	    doc["keycertsign_request"].toString() != "override")
-		throw invalid("keycertsign_request");
-	if (!san["keep_csr_order"].toBool())
-		throw invalid("keep_csr_order");
-	/* the durations parse, the default is not above the maximum */
-	QDateTime now = QDateTime::currentDateTimeUtc();
-	QJsonObject validity = doc["validity"].toObject();
-	QDateTime start = duration(validity, "backdate", "PT0S").subtractFrom(now);
-	QDateTime byDefault = duration(validity, "default").addTo(now);
-	QDateTime max = duration(validity, "max").addTo(now);
-	if (!start.isValid() || !byDefault.isValid() || !max.isValid() ||
-	    byDefault <= now || byDefault > max)
-		throw invalid("validity");
+	if (p.family != "tls")
+		checkPresence(doc, "eku_default", false);
+	if (doc.contains("eku_default"))
+		checkPurposes(doc["eku_default"], "eku_default");
+	/* "allowed": a CSR EKU within eku.purposes, else eku_default */
+	r.oneOf(doc["csr_eku"], "csr_eku",
+		{ doc.contains("eku_default") ? "allowed" : "ignore" });
+	r.oneOf(doc["csr_basic_constraints"], "csr_basic_constraints",
+		{ "ignore" });
+	r.oneOf(doc["csr_aki_ski"], "csr_aki_ski", { "ignore" });
+
+	checkBasicConstraints(doc["basic_constraints"], generic);
+	checkSan(doc["san"], generic);
+	checkSubject(doc["subject"]);
+	r.oneOf(r.object(doc["aki"], "aki", { "form" }, { "form" })["form"],
+		"aki.form", { "key-id", "key-id-issuer-serial" });
+	checkSignature(doc["signature"], types, opcua);
+	checkValidity(doc["validity"]);
+	r.oneOf(doc["csr_sha1"], "csr_sha1", { "accept-with-warning", "reject" });
+	r.oneOf(doc["keycertsign_request"], "keycertsign_request",
+		{ "reject", "override" });
+	if (doc.contains("crl_size_budget"))
+		r.integer(doc["crl_size_budget"], "crl_size_budget", 512);
+	checkWarnings(doc["warnings"]);
 	return p;
 }
 
@@ -230,6 +418,17 @@ QStringList Profile::droppedFromTemplate(const TemplateSpec &t)
 			dropped << n.first;
 	}
 	return dropped;
+}
+
+/* The dotted form of an OID or of a name OpenSSL knows, else empty */
+static QString oidOf(const QString &name)
+{
+	char oid[256];
+	ASN1_OBJECT *o = OBJ_txt2obj(CCHAR(name), 0);
+	int len = o ? OBJ_obj2txt(oid, sizeof oid, o, 1) : 0;
+	ASN1_OBJECT_free(o);
+	ign_openssl_error();
+	return len > 0 && len < (int)sizeof oid ? QString(oid) : QString();
 }
 
 /* The migration rule of XCA templates (BTD-167), see profile.h */
@@ -328,8 +527,14 @@ QJsonObject Profile::fromTemplate(const TemplateSpec &t, const QString &id)
 	};
 	if (!e.extKeyUsage.isEmpty()) {
 		QJsonArray purposes;
-		for (const QString &p : e.extKeyUsage)
-			purposes << p;
+		for (const QString &p : e.extKeyUsage) {
+			QString purpose = ekuNames().contains(p) ? p : oidOf(p);
+			if (purpose.isEmpty())
+				throw notMigratable(t,
+					QString("extKeyUsage '%1'").arg(p));
+			if (!purposes.contains(purpose))
+				purposes << purpose;
+		}
 		doc["eku"] = QJsonObject{ { "purposes", purposes },
 				{ "critical", e.extKeyUsageCritical } };
 	}
@@ -375,14 +580,6 @@ QString Profile::keyType(const EVP_PKEY *pkey)
 	}
 	const char *typeName = EVP_PKEY_get0_type_name(pkey);
 	return typeName ? QString(typeName).toLower() : QString();
-}
-
-static QStringList strings(const QJsonValue &v)
-{
-	QStringList list;
-	for (const QJsonValue &s : v.toArray())
-		list << s.toString();
-	return list;
 }
 
 QList<QPair<QString, QString> > Profile::caMismatches(const QString &keyType,
@@ -570,13 +767,11 @@ IssuanceSpec Profile::apply(pki_x509req *request, pki_key *key,
 		ASN1_BIT_STRING *asked = (ASN1_BIT_STRING *)X509V3_get_d2i(
 				exts, NID_key_usage, nullptr, nullptr);
 		sk_X509_EXTENSION_pop_free(exts, X509_EXTENSION_free);
-		static const QMap<QString, int> bits {
-			{ "keyAgreement", 4 }, { "nonRepudiation", 1 },
-		};
-		for (const QString &b : strings(ku["optional_bits"])) {
-			if (asked && ASN1_BIT_STRING_get_bit(asked, bits.value(b, 9)))
-				e.keyUsage << b;
-		}
+		/* the one bit the schema allows here, no table of names: an
+		 * unknown name must never stand for a bit (BTD-374) */
+		if (asked && ASN1_BIT_STRING_get_bit(asked, 4) &&
+		    strings(ku["optional_bits"]).contains("keyAgreement"))
+			e.keyUsage << "keyAgreement";
 		ASN1_BIT_STRING_free(asked);
 	}
 	e.keyUsageCritical = ku["critical"].toBool();
@@ -667,7 +862,7 @@ IssuanceSpec Profile::apply(pki_x509req *request, pki_key *key,
 	/* validity relative to now, backdated for device clocks */
 	QDateTime now = QDateTime::currentDateTimeUtc();
 	QJsonObject validity = doc["validity"].toObject();
-	spec.notBefore = a1time(duration(validity, "backdate", "PT0S")
+	spec.notBefore = a1time(duration(validity, "backdate")
 					.subtractFrom(now));
 	/* the backdating is a default for device clocks: it ends at the
 	 * start of the issuer, which IssuanceChecks::issuers() requires */

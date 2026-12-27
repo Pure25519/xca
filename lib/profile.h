@@ -16,8 +16,9 @@
  * hour ago issues from its own start, never refused as
  * issuer_not_yet_valid (BTD-55; boss decision 2026-10-29).
  *
- * Every key of the schema is read or checked (BTD-167): unknown keys and
- * wrong constants are refused; validity.max caps a requested validity
+ * Every member of the schema is checked (BTD-167, BTD-374): a document that
+ * profile.schema.json refuses is refused here, naming the member, so no
+ * mistake in it switches a rule off; validity.max caps a requested validity
  * (Registration::validity, the cap is reported); opc_certificate_type
  * must name the key of an OPC UA certificate; the ids of warnings go
  * into the audit entry of each issued certificate; crl_size_budget is
@@ -101,7 +102,8 @@ class Profile
 	QString family{};           // opcua, tls or generic (schema v1.1)
 	QString keySource{};        // csr or server
 
-	/* Throws serviceError invalid_profile naming the field */
+	/* Throws serviceError invalid_profile naming the member, e.g.
+	 * san.uri.count, in the text and as "rule" */
 	static Profile fromJson(const QJsonObject &doc);
 	static Profile fromFile(const QString &path);
 

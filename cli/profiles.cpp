@@ -13,6 +13,7 @@
 #include "lib/json_report.h"
 #include "lib/pki_x509.h"
 #include "lib/policy.h"
+#include "lib/profile.h"
 #include "lib/profile_store.h"
 #include "cli.h"
 
@@ -67,13 +68,15 @@ static void showDocument(CommandContext &ctx, const QString &kind)
 {
 	ProfileStore::Document d = ProfileStore::show(kind,
 					ctx.opts.args().value(0));
-	/* stored before BTD-347 with a mistake: shown for the repair */
-	if (kind == "policy") {
-		try {
+	/* stored before BTD-347 or BTD-374 with a mistake: shown for the
+	 * repair */
+	try {
+		if (kind == "policy")
 			ProfileStore::policy(d.name);
-		} catch (serviceError &err) {
-			readerWarning(err.code, err.getString());
-		}
+		else
+			ProfileStore::profile(d.name);
+	} catch (serviceError &err) {
+		readerWarning(err.code, err.getString());
 	}
 	JsonReport::write(stdout, d.document);
 }

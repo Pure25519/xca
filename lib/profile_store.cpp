@@ -78,20 +78,29 @@ static ProfileStore::Document read(XSqlQuery &q, const QString &kind)
 	return d;
 }
 
-/* The stored policy as rules. One that an earlier build stored with a
- * mistake is refused wherever it would decide (BTD-347); show(), update(),
- * retire() and unassign() do not ask for it. */
-Policy ProfileStore::policy(const QString &name)
+/* A stored document as rules. One that an earlier build stored with a
+ * mistake is refused wherever it would decide (policies BTD-347, profiles
+ * BTD-374); show(), update(), retire() and unassign() do not ask for it. */
+template <class Rules> static Rules rules(const ProfileStore::Document &d)
 {
-	Document d = show("policy", name);
 	try {
-		return Policy::fromJson(d.document);
+		return Rules::fromJson(d.document);
 	} catch (serviceError &err) {
-		serviceError e(err.code, tr("The stored policy '%1' (version %2) is faulty, replace or unassign it: %3")
-			.arg(d.name).arg(d.version).arg(err.getString()));
+		serviceError e(err.code, tr("The stored %1 '%2' (version %3) is faulty, replace or unassign it: %4")
+			.arg(d.kind, d.name).arg(d.version).arg(err.getString()));
 		e.details = err.details;
 		throw e;
 	}
+}
+
+Policy ProfileStore::policy(const QString &name)
+{
+	return rules<Policy>(show("policy", name));
+}
+
+Profile ProfileStore::profile(const QString &name, int version)
+{
+	return rules<Profile>(show("profile", name, version));
 }
 
 static int newestVersion(const QString &kind, const QString &name)
@@ -424,10 +433,12 @@ void ProfileStore::assign(const ServiceContext &ctx, pki_x509 *ca,
 	table(kind);
 	setAssigned(ctx, "ca", ca->getSqlItemId().toString(), kind, name, true,
 		[&]() {
-			if (kind == "profile")
-				signatureFits(show(kind, name).document, ca);
-			else
+			if (kind == "policy") {
 				policy(name);
+				return;
+			}
+			profile(name);
+			signatureFits(show(kind, name).document, ca);
 		}, ca);
 }
 
@@ -599,7 +610,7 @@ ProfileStore::Issuance ProfileStore::specFor(pki_x509 *ca,
 	if (d.retired)
 		throw serviceError("profile_not_assigned",
 			tr("The profile '%1' is retired").arg(profile));
-	Profile p = Profile::fromJson(d.document);
+	Profile p = rules<Profile>(d);
 	QStringList unused;
 	if (reg.refuseUnused)
 		unused = p.unusedValues(reg);
