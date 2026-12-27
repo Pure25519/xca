@@ -283,12 +283,15 @@ void test_service_remaining_reads::crlSettingsRow()
 	pki_x509 *ca = issue("Root", nullptr);
 	CrlPolicy p;
 	p.validity = IsoDuration::parse("P30D");
+	/* the days are in authority, too */
+	p.sizeBudget = 8192;
 	p.store(ctx, ca);
 	QString key = value("SELECT key_ FROM settings WHERE key_ LIKE "
 			"'crlset%'").toString();
 	QVERIFY(!key.isEmpty());
 	QVERIFY(emptyIndexes("settings"));
 	QCOMPARE(CrlPolicy::of(ca).wholeDays(), 30);
+	QCOMPARE(CrlPolicy::of(ca).sizeBudget, 8192LL);
 	p.validity = IsoDuration::parse("P40D");
 	p.store(ctx, ca);
 	QCOMPARE(CrlPolicy::of(ca).wholeDays(), 40);
