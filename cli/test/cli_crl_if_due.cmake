@@ -422,6 +422,16 @@ endif()
 bxc("no password, complete" 0 crl --if-due --ca Heal --db "${DB}")
 one_doc("no password, complete" "${out}" cli-result r)
 checks("no password, complete" "${r}" "Heal|not_due||")
+# the import of a CA completes it, too, and is no reason to doubt
+openssl_run(v req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes
+            -subj "/CN=Foreign" -keyout "${WORK}/foreign.key" -out "${WORK}/foreign.crt")
+file(COPY_FILE "${DB}" "${WORK}/import.xdb")
+xca_run("import a CA" 0 --database "${WORK}/import.xdb" ${PW}
+        --import "${WORK}/foreign.crt")
+bxc("no password, imported" 0 crl --if-due --db "${WORK}/import.xdb")
+if(NOT out MATCHES "\"ca_name\":\"Foreign\"" OR out MATCHES "revocations_incomplete")
+  fail("no password, imported: ${out}")
+endif()
 # --plan cannot restore them, it says so
 bxc("renew Heal" 0 renew ${hid} --db "${DB}" ${PW})
 sql("one generation" "DELETE FROM revocations WHERE caId=${hid}")

@@ -386,7 +386,8 @@ database, so the command then ends with `database_in_use`.
 - Revocations that a faulty version lost are restored before the check, as by every command that writes
   (see Revocations of an issuer); `--plan` warns with `revocations_incomplete` instead. Without the password
   of the database, without write access, or while it is damaged, they cannot be restored. When generations
-  differ, or another build has added or removed a CA certificate since the last full check, the command then
+  differ, or no full check has seen the CA certificates of the database as they are now (another build added or
+  removed one, or none has run yet), the command then
   gives the same warning and exit code 1, because a CA shown as `not_due` may lack a revocation. This looks at
   every CA, also with `--ca`, and writes no audit entry. Give a scheduled job the password. `database_index_unchecked`
   may only mean that another program held the database: run the command again.

@@ -436,8 +436,13 @@ ImportResult database_model::importItems(const ServiceContext &ctx,
 				pki_x509 *ca = imported ? imported->getIssuer() :
 					dynamic_cast<pki_x509 *>(stored);
 				if (ca && ca->countsAsCA()) {
+					/* as certificateStored() (BTD-355) */
+					bool current = !imported &&
+						IssuerState::markerCurrent(ca);
 					QStringList restored = IssuerState::sync(
 						ctx, ca, true);
+					if (current)
+						IssuerState::saveMarker();
 					/* a CRL alone brings its own entries */
 					if (!restored.isEmpty() && !imported)
 						result.warnings <<
