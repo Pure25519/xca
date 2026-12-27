@@ -26,7 +26,11 @@ foreach(case
     "missing_argument|sign;--ca;1"
     "unexpected_argument|init;extra;--cn;x"
     "unexpected_argument|sign;a;b;--ca;1"
-    "not_supported|sign;r1;--ca;1;--profile;opcua-server"
+    "conflicting_options|sign;r1;--ca;1;--profile;p;--template;t"
+    "conflicting_options|sign;r1;--ca;1;--profile;p;--hash;sha256"
+    "conflicting_options|sign;r1;--ca;1;--profile;p;--not-before;2030-01-01T00:00:00Z"
+    "conflicting_options|sign;r1;--ca;1;--profile;p;--not-after;2030-01-01T00:00:00Z"
+    "conflicting_options|sign;r1;--ca;1;--profile;p;--backdate;PT5M"
     "not_supported|list;--pin;env:PIN"
     "unknown_command|frobnicate")
   string(REPLACE "|" ";" parts "${case}")

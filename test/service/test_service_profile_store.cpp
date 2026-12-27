@@ -11,6 +11,7 @@
 #include <QDir>
 #include <QJsonArray>
 #include <QProcess>
+#include <QSqlError>
 #include <QSqlQuery>
 #include <QTemporaryDir>
 
@@ -21,6 +22,7 @@
 #include "lib/db_x509req.h"
 #include "lib/exception.h"
 #include "lib/issuance.h"
+#include "lib/pki_evp.h"
 #include "lib/pki_x509.h"
 #include "lib/pki_x509req.h"
 #include "lib/policy.h"
@@ -28,6 +30,24 @@
 #include "lib/profile_store.h"
 
 #include "ServiceTestCase.h"
+
+/* Runs f when a password is asked for, then answers with pass */
+class PromptHook : public StrictPwDialog
+{
+  public:
+	std::function<void()> f{};
+	QByteArray pass{};
+	int prompts{};
+
+	enum open_result execute(pass_info *, Passwd *passwd, bool, bool) override
+	{
+		prompts++;
+		if (f)
+			f();
+		*passwd = pass;
+		return pw_ok;
+	}
+};
 
 class test_service_profile_store : public ServiceTestCase
 {
@@ -69,7 +89,350 @@ class test_service_profile_store : public ServiceTestCase
 	void deletedCertificateKeepsVersion();
 	void caOnlyPolicyIsRecorded();
 	void updateChecksAssignedCas();
+	void oneFailureEntry_data();
+	void oneFailureEntry();
+	void failureNamesSubjectOfRequest();
+	void failedCommitIsAudited();
+	void wrongKeyPassword();
+	void retiredWhileAskingForPassword();
+	void policyOfProfileInPlan();
+	void renewedCaKeepsProfile();
+	void csrProfiles();
+	void issuanceInfo();
 };
+
+/* Every failure of issue() is one entry that names the request, whoever
+ * found it (BTD-353) */
+void test_service_profile_store::oneFailureEntry_data()
+{
+	QTest::addColumn<QString>("profile");
+	QTest::addColumn<QString>("san");
+	QTest::addColumn<QString>("reg");
+	QTest::addColumn<QString>("code");
+	const QString dns("DNS:plc10");
+	QTest::newRow("unknown") << "nothing" << dns << ""
+		<< "profile_not_assigned";
+	QTest::newRow("not assigned, unused value") << "opcua-client" << dns
+		<< "user" << "profile_not_assigned";
+	QTest::newRow("retired, unused value") << "opcua-server-only" << dns
+		<< "user" << "profile_not_assigned";
+	QTest::newRow("unused value") << "tls-server-web" << dns << "user"
+		<< "profile_option_unused";
+	QTest::newRow("apply()") << "opcua-server" << dns << ""
+		<< "profile_registration_uri";
+	QTest::newRow("key source") << "tls-server-web-keygen" << dns << ""
+		<< "profile_key_source";
+	/* newCert() */
+	QTest::newRow("request()") << "tls-server-web" << "URI:urn:a" << ""
+		<< "csr_uri_not_allowed";
+	QTest::newRow("policy of the CA") << "tls-server-web"
+		<< "DNS:www.example.com" << "" << "policy_name_not_allowed";
+}
+
+void test_service_profile_store::oneFailureEntry()
+{
+	QFETCH(QString, profile);
+	QFETCH(QString, san);
+	QFETCH(QString, reg);
+	QFETCH(QString, code);
+	pki_x509 *c = ca("EC:prime256v1");
+	ProfileStore::importFile(ctx, "policy",
+		SERVICE_TEST_DATA "/policies/ot-lab-names.json");
+	ProfileStore::assign(ctx, c, "policy", "ot-lab-names");
+	for (const char *p : { "tls-server-web", "opcua-server",
+			"opcua-server-only", "tls-server-web-keygen" }) {
+		ProfileStore::importFile(ctx, "profile",
+			QString(SERVICE_TEST_DATA "/profiles/%1.json").arg(p));
+		ProfileStore::assign(ctx, c, "profile", p);
+	}
+	ProfileStore::retire(ctx, "profile", "opcua-server-only");
+	pki_x509req *req = csr("/O=BxC Security/CN=plc10", san);
+	QVERIFY(req);
+	Registration r;
+	r.name = "device certificate";
+	r.refuseUnused = true;
+	if (reg == "user")
+		r.userName = "operator";
+	int certs = Store.getAll<pki_x509>().size();
+	int before = AuditLog::entries().size();
+	QCOMPARE(this->code([&]() { ProfileStore::issue(ctx, c, profile, req,
+				nullptr, r); }), code);
+	QList<AuditEntry> e = AuditLog::entries().mid(before);
+	QCOMPARE(e.size(), 1);
+	QCOMPARE(e[0].action, QString("certificate.issue"));
+	QCOMPARE(e[0].objectType, QString("certificate"));
+	QCOMPARE(e[0].result, QString("failure"));
+	QCOMPARE(e[0].errorCode, code);
+	QCOMPARE(e[0].params["profile"].toString(), profile);
+	QCOMPARE(e[0].params["ca_id"].toLongLong(),
+		c->getSqlItemId().toLongLong());
+	QCOMPARE(e[0].params["name"].toString(), r.name);
+	/* found after the profile was read: by which version of it */
+	if (code.startsWith("csr_") || code.startsWith("policy_"))
+		QCOMPARE(e[0].params["profile_version"].toInt(), 1);
+	QCOMPARE(e[0].params["subject"].toString(),
+		req->getSubject().rfc4514());
+	QCOMPARE(Store.getAll<pki_x509>().size(), certs);
+	QVERIFY(AuditLog::verify().ok());
+}
+
+/* opcua-user replaces the CN: the failure entry of a policy, found by
+ * newCert(), still has the subject of the request */
+void test_service_profile_store::failureNamesSubjectOfRequest()
+{
+	pki_x509 *c = ca("EC:prime256v1");
+	ProfileStore::importFile(ctx, "policy",
+		SERVICE_TEST_DATA "/policies/ot-lab-names.json");
+	ProfileStore::assign(ctx, c, "policy", "ot-lab-names");
+	ProfileStore::importFile(ctx, "profile",
+		SERVICE_TEST_DATA "/profiles/opcua-user.json");
+	ProfileStore::assign(ctx, c, "profile", "opcua-user");
+	pki_x509req *req = csr("/CN=whoever", QString());
+	QVERIFY(req);
+	Registration r;
+	r.userName = "operator";
+	r.organization = "Nobody";
+	int before = AuditLog::entries().size();
+	QCOMPARE(code([&]() { ProfileStore::issue(ctx, c, "opcua-user", req,
+				nullptr, r); }),
+		QString("policy_name_not_allowed"));
+	QList<AuditEntry> e = AuditLog::entries().mid(before);
+	QCOMPARE(e.size(), 1);
+	QCOMPARE(e[0].params["subject"].toString(), QString("CN=whoever"));
+}
+
+/* The COMMIT of issue() fails: the success entry of newCert() is gone with
+ * it, the failure has its own */
+void test_service_profile_store::failedCommitIsAudited()
+{
+	ProfileStore::importFile(ctx, "profile",
+		SERVICE_TEST_DATA "/profiles/tls-server-web.json");
+	pki_x509 *c = ca("EC:prime256v1");
+	ProfileStore::assign(ctx, c, "profile", "tls-server-web");
+	pki_x509req *req = csr("/CN=plc10", "DNS:plc10");
+	QVERIFY(req);
+	QSqlQuery q;
+	for (const char *s : { "PRAGMA foreign_keys=ON",
+		"CREATE TEMP TABLE btd353_parent (id INTEGER PRIMARY KEY)",
+		"CREATE TEMP TABLE btd353_child (p INTEGER REFERENCES "
+			"btd353_parent(id) DEFERRABLE INITIALLY DEFERRED)",
+		"CREATE TEMP TRIGGER btd353 AFTER INSERT ON certs BEGIN "
+			"INSERT INTO btd353_child VALUES (42); END" })
+		QVERIFY2(q.exec(s), CCHAR(q.lastError().text()));
+	int before = AuditLog::entries().size();
+	int certs = Store.getAll<pki_x509>().size();
+	QCOMPARE(code([&]() { ProfileStore::issue(ctx, c, "tls-server-web",
+				req, nullptr, Registration()); }),
+		QString("database_error"));
+	QVERIFY(q.exec("DROP TRIGGER temp.btd353"));
+	QList<AuditEntry> e = AuditLog::entries().mid(before);
+	QCOMPARE(e.size(), 1);
+	QCOMPARE(e[0].errorCode, QString("database_error"));
+	QCOMPARE(e[0].params["profile"].toString(), QString("tls-server-web"));
+	QCOMPARE(e[0].params["ca_id"].toLongLong(),
+		c->getSqlItemId().toLongLong());
+	QCOMPARE(Store.getAll<pki_x509>().size(), certs);
+	QVERIFY(AuditLog::verify().ok());
+}
+
+/* A CA key with a password of its own: asked for once the checks passed,
+ * and a wrong one is one entry */
+void test_service_profile_store::wrongKeyPassword()
+{
+	ProfileStore::importFile(ctx, "profile",
+		SERVICE_TEST_DATA "/profiles/tls-server-web.json");
+	pki_x509 *c = ca("EC:prime256v1");
+	ProfileStore::assign(ctx, c, "profile", "tls-server-web");
+	pki_evp *key = dynamic_cast<pki_evp *>(c->getRefKey());
+	QVERIFY(key);
+	pwdialog->expect("own-353");
+	key->setOwnPass(pki_key::ptPrivate);
+
+	PromptHook &hook = *new PromptHook;   // owned by pwdialog
+	hook.pass = "wrong";
+	pwdialog->delegateTo(&hook);
+	int before = AuditLog::entries().size();
+	pki_x509req *evil = csr("/CN=plc10", "URI:urn:a");
+	Registration r;
+	r.userName = "operator";
+	r.refuseUnused = true;
+	QCOMPARE(code([&]() { ProfileStore::issue(ctx, c, "tls-server-web",
+				evil, nullptr, r); }),
+		QString("profile_option_unused"));
+	/* nor for a request the profile refuses */
+	QCOMPARE(code([&]() { ProfileStore::issue(ctx, c, "tls-server-web",
+				evil, nullptr, Registration()); }),
+		QString("csr_uri_not_allowed"));
+	QCOMPARE(hook.prompts, 0);
+
+	pki_x509req *req = csr("/CN=plc10", "DNS:plc10");
+	bool thrown = false;
+	try {
+		ProfileStore::issue(ctx, c, "tls-server-web", req, nullptr,
+				Registration());
+	} catch (errorEx &) {
+		thrown = true;
+	}
+	QVERIFY(thrown);
+	QVERIFY(hook.prompts > 0);
+	QList<AuditEntry> e = AuditLog::entries().mid(before);
+	QCOMPARE(e.size(), 3);
+	e.removeFirst();
+	QCOMPARE(e[1].result, QString("failure"));
+	QCOMPARE(e[1].errorCode, QString("internal_error"));
+	QCOMPARE(e[1].params["profile"].toString(), QString("tls-server-web"));
+	QCOMPARE(e[1].params["name"].toString(), req->getIntName());
+	pwdialog->reset();
+	warning->reset();
+}
+
+/* Another process retires the profile while the password is typed: the
+ * check under the write lock counts */
+void test_service_profile_store::retiredWhileAskingForPassword()
+{
+	ProfileStore::importFile(ctx, "profile",
+		SERVICE_TEST_DATA "/profiles/tls-server-web.json");
+	pki_x509 *c = ca("EC:prime256v1");
+	ProfileStore::assign(ctx, c, "profile", "tls-server-web");
+	pki_evp *key = dynamic_cast<pki_evp *>(c->getRefKey());
+	QVERIFY(key);
+	pwdialog->expect("own-353");
+	key->setOwnPass(pki_key::ptPrivate);
+	pki_x509req *req = csr("/CN=plc10", "DNS:plc10");
+
+	PromptHook &hook = *new PromptHook;   // owned by pwdialog
+	hook.pass = "own-353";
+	bool inTransaction = false;
+	hook.f = [&]() {
+		inTransaction |= DbTransaction::active();
+		if (hook.prompts == 1)
+			ProfileStore::retire(ctx, "profile", "tls-server-web");
+	};
+	pwdialog->delegateTo(&hook);
+	int certs = Store.getAll<pki_x509>().size();
+	int before = AuditLog::entries().size();
+	QCOMPARE(code([&]() { ProfileStore::issue(ctx, c, "tls-server-web",
+				req, nullptr, Registration()); }),
+		QString("profile_not_assigned"));
+	int failures = 0;
+	for (const AuditEntry &e : AuditLog::entries().mid(before))
+		failures += e.action == "certificate.issue" &&
+			e.result == "failure" &&
+			e.errorCode == "profile_not_assigned";
+	QCOMPARE(failures, 1);
+	QCOMPARE(AuditLog::entries().size(), before + 2);   // and the retirement
+	QCOMPARE(hook.prompts, 1);
+	QVERIFY(!inTransaction);
+	QCOMPARE(Store.getAll<pki_x509>().size(), certs);
+	pwdialog->reset();
+}
+
+/* A policy of the profile, not of the CA, counts for the plan as well: it
+ * is found by profile and version of the spec */
+void test_service_profile_store::policyOfProfileInPlan()
+{
+	ProfileStore::importFile(ctx, "profile",
+		SERVICE_TEST_DATA "/profiles/tls-server-web.json");
+	ProfileStore::importFile(ctx, "policy",
+		SERVICE_TEST_DATA "/policies/ot-lab-names.json");
+	ProfileStore::assignToProfile(ctx, "tls-server-web", "ot-lab-names");
+	pki_x509 *c = ca("EC:prime256v1");
+	ProfileStore::assign(ctx, c, "profile", "tls-server-web");
+	pki_x509req *req = csr("/O=BxC Security/CN=www", "DNS:www.example.com");
+	QVERIFY(req);
+	int before = AuditLog::entries().size();
+	QCOMPARE(code([&]() {
+		ProfileStore::Issuance i = ProfileStore::specFor(c,
+			"tls-server-web", req, nullptr, Registration());
+		Database.model<db_x509>()->plannedExtensions(i.spec, &i.notes);
+	}), QString("policy_name_not_allowed"));
+	QCOMPARE(AuditLog::entries().size(), before);
+	QCOMPARE(code([&]() { ProfileStore::issue(ctx, c, "tls-server-web",
+				req, nullptr, Registration()); }),
+		QString("policy_name_not_allowed"));
+	QCOMPARE(AuditLog::entries().size(), before + 1);
+	QCOMPARE(ProfileStore::policyProfiles()["ot-lab-names"],
+		QStringList{ "tls-server-web" });
+}
+
+/* An assignment counts for every generation of the CA: both sign with the
+ * profile, both are listed (COMP-9) */
+void test_service_profile_store::renewedCaKeepsProfile()
+{
+	ProfileStore::importFile(ctx, "profile",
+		SERVICE_TEST_DATA "/profiles/tls-server-web.json");
+	pki_x509 *old = ca("EC:prime256v1");
+	ProfileStore::assign(ctx, old, "profile", "tls-server-web");
+	RenewalSpec r;
+	r.predecessor = old;
+	r.name = "renewed";
+	r.notBefore = a1time(QDateTime::currentDateTimeUtc().addSecs(-60));
+	r.notAfter = a1time(QDateTime::currentDateTimeUtc().addDays(2000));
+	r.hashAlgo = digest(NID_sha256);
+	pki_x509 *nu = Database.model<db_x509>()->renew(ctx, { r })[0];
+	QVERIFY(nu);
+	for (pki_x509 *c : { old, nu }) {
+		pki_x509req *req = csr("/CN=plc10", "DNS:plc10");
+		QVERIFY(req);
+		QVERIFY(ProfileStore::issue(ctx, c, "tls-server-web", req,
+				nullptr, Registration()));
+	}
+	QList<const pki_x509 *> both { old, nu };
+	QCOMPARE(ProfileStore::assignedCas("profile")["tls-server-web"], both);
+	QVERIFY(ProfileStore::assignedCas("policy").isEmpty());
+}
+
+/* What sign can use: not a retired profile, not one for a generated key */
+void test_service_profile_store::csrProfiles()
+{
+	pki_x509 *c = ca("EC:prime256v1");
+	for (const char *p : { "tls-server-web", "opcua-server",
+			"tls-server-web-keygen" }) {
+		ProfileStore::importFile(ctx, "profile",
+			QString(SERVICE_TEST_DATA "/profiles/%1.json").arg(p));
+		ProfileStore::assign(ctx, c, "profile", p);
+	}
+	QCOMPARE(ProfileStore::csrProfiles(c),
+		QStringList({ "opcua-server", "tls-server-web" }));
+	ProfileStore::retire(ctx, "profile", "opcua-server");
+	QCOMPARE(ProfileStore::csrProfiles(c), QStringList{ "tls-server-web" });
+	try {
+		ProfileStore::specFor(c, "nothing", nullptr, nullptr,
+				Registration());
+		QFAIL("found");
+	} catch (serviceError &err) {
+		QVERIFY(err.getString().endsWith("tls-server-web"));
+		QVERIFY(!err.getString().contains("opcua-server"));
+	}
+}
+
+/* What the caller tells the user: the spec with version and cap, the
+ * device warnings with their text, the notes of the CA URLs */
+void test_service_profile_store::issuanceInfo()
+{
+	ProfileStore::importFile(ctx, "profile",
+		SERVICE_TEST_DATA "/profiles/opcua-server-only.json");
+	pki_x509 *c = ca("EC:prime256v1");
+	ProfileStore::assign(ctx, c, "profile", "opcua-server-only");
+	pki_x509req *req = csr("/CN=plc10", "DNS:plc10");
+	Registration r;
+	r.applicationUri = "urn:bxc:lab:plc10";
+	r.validity = "P90Y";
+	r.name = "plc10 server";
+	ProfileStore::Issuance i;
+	pki_x509 *cert = ProfileStore::issue(ctx, c, "opcua-server-only", req,
+				nullptr, r, &i);
+	QVERIFY(cert);
+	QCOMPARE(cert->getIntName(), r.name);
+	QCOMPARE(i.spec.profileVersion, 1);
+	QVERIFY(i.spec.profileCappedFrom.isValid());
+	QVERIFY(i.notes.noCdp);
+	QJsonArray w = ProfileStore::show("profile", "opcua-server-only")
+				.document["warnings"].toArray();
+	QVERIFY(!w.isEmpty());
+	QCOMPARE(i.deviceWarnings, w);
+	QVERIFY(!w[0].toObject()["text"].toString().isEmpty());
+}
 
 pki_x509 *test_service_profile_store::ca(const QString &job)
 {

@@ -186,8 +186,15 @@ class CsrPolicy
 	 * Empty: the profile allows no URI. */
 	QString registeredUri{};
 	/* subject.add_missing_o: the O of the registration, appended when
-	 * the CSR subject has none; empty: off */
+	 * the CSR subject has none; every O the CSR has must be it (BTD-353);
+	 * empty: off */
 	QString missingO{};
+	/* subject.cn_source user or https-host with a subject that is
+	 * copied: every CN of the CSR must be this one; empty: off */
+	QString registeredCn{};
+	/* subject.cn_source https-host: the host of the registration, which
+	 * must be a dNSName of the SAN; empty: off */
+	QString registeredHost{};
 	/* subject.forbidden_characters, e.g. "/=" for S7-1500 V02.09.08 */
 	QString forbiddenCharacters{};
 	/* san.dns_from_cn of a generic profile (XCA DNS:copycn): the CN is
@@ -280,6 +287,10 @@ class IssuanceSpec
 				const pki_x509 *signer, bool *capped = nullptr);
 	/* notAfter, or notBefore + validity */
 	a1time requestedNotAfter() const;
+	/* The subject of the certificate: as given, byte for byte; with a
+	 * profile that adds a missing O, that O after the CSR's own RDNs
+	 * (BTD-65) */
+	x509name issuedSubject() const;
 	a1time effectiveNotAfter(bool *capped = nullptr) const
 	{
 		return cappedNotAfter(requestedNotAfter(), signer, capped);

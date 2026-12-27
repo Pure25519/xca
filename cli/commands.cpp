@@ -41,6 +41,7 @@
 #include "lib/pki_multi.h"
 #include "lib/pki_temp.h"
 #include "lib/pki_x509.h"
+#include "lib/profile.h"
 #include "lib/profile_store.h"
 #include "lib/pki_x509req.h"
 #include "lib/request.h"
@@ -514,15 +515,97 @@ static void cmdRequestCert(CommandContext &ctx)
 
 /* --- sign ------------------------------------------------------------- */
 
+/* The values of the registration (lib/profile.h) by the names the lib uses
+ * for them, with their options */
+static const QMap<QString, QString> &registrationOptions()
+{
+	static const QMap<QString, QString> options {
+		{ "application_uri", "application-uri" },
+		{ "organization", "organization" },
+		{ "user", "user" }, { "https_host", "https-host" },
+	};
+	return options;
+}
+
+/* sign --profile (BTD-353): the profile decides everything but the key,
+ * the subject and the SAN; the options are what the registration of the
+ * device or user would know. ProfileStore::issue() does the rest, as for
+ * every other channel. */
+static void signWithProfile(CommandContext &ctx, pki_x509req *req,
+			pki_x509 *ca)
+{
+	const Options &o = ctx.opts;
+	QString profile = o.value("profile");
+	Registration reg;
+
+	reg.name = o.value("name", req->getIntName());
+	if (o.has("application-uri"))
+		reg.applicationUri = checkUri(o.value("application-uri"),
+					"--application-uri");
+	if (o.has("https-host"))
+		reg.httpsHost = checkDns(o.value("https-host"), "--https-host");
+	reg.organization = o.value("organization");
+	reg.userName = o.value("user");
+	reg.validity = o.value("validity");
+	reg.refuseUnused = true;
+	checkOutOptions(ctx, false);
+	ctx.step = QObject::tr("certificate '%1'").arg(reg.name);
+
+	ProfileStore::Issuance i;
+	pki_x509 *cert = nullptr;
+	try {
+		if (ctx.plan)
+			i = ProfileStore::specFor(ca, profile, req, nullptr, reg);
+		else
+			cert = ProfileStore::issue(ctx.svc, ca, profile, req,
+						nullptr, reg, &i);
+	} catch (serviceError &err) {
+		QString option = registrationOptions().value(
+				err.details["field"].toString());
+		if (!option.isEmpty())
+			err.with("field", "--" + option);
+		throw;
+	}
+	if (ctx.plan)
+		i.notes = planCertificate(ctx, i.spec);
+	else
+		ctx.result->writtenCertificate(cert, i.spec);
+	for (const QJsonValue &w : i.deviceWarnings)
+		ctx.result->warning("profile_warning", QString("%1 (%2): %3")
+			.arg(w["id"].toString(), w["devices"].toString(),
+				w["text"].toString()));
+	warnCaUrls(ctx, i.notes, reg.name);
+	writeOut(ctx, cert, "crt", reg.name);
+	reissueIfDue(ctx, ca, CrlPolicy::of(ca));
+}
+
+/* The CA has profiles, and this certificate follows none of them */
+static void warnProfileNotUsed(CommandContext &ctx, const pki_x509 *ca)
+{
+	QStringList profiles = ProfileStore::csrProfiles(ca);
+	if (!profiles.isEmpty())
+		ctx.result->warning("profile_not_used", QObject::tr(
+			"The CA '%1' has profiles, and no --profile was given: %2")
+			.arg(ca->getIntName(), profiles.join(", ")));
+}
+
 static void cmdSign(CommandContext &ctx)
 {
 	const Options &o = ctx.opts;
 	IssuanceSpec spec;
 
+	for (const QString &option : registrationOptions())
+		if (o.has(option) && !o.has("profile"))
+			throw usageError("conflicting_options", QObject::tr(
+				"--%1 needs --profile").arg(option));
 	pki_x509req *req = resolveAs<pki_x509req>(o.args().value(0),
 					"request", "<request>");
 	pki_x509 *ca = resolveAs<pki_x509>(o.value("ca"), "certificate",
 					"--ca");
+	if (o.has("profile")) {
+		signWithProfile(ctx, req, ca);
+		return;
+	}
 	bool fromTemplate = o.has("template");
 	if (fromTemplate) {
 		pki_temp *t = resolveAs<pki_temp>(o.value("template"),
@@ -567,6 +650,7 @@ static void cmdSign(CommandContext &ctx)
 	ctx.step = QObject::tr("certificate '%1'").arg(spec.name);
 	if (ctx.plan) {
 		warnCaUrls(ctx, planCertificate(ctx, spec), spec.name);
+		warnProfileNotUsed(ctx, ca);
 		writeOut(ctx, nullptr, "crt", spec.name);
 		reissueIfDue(ctx, ca, CrlPolicy::of(ca));
 		return;
@@ -576,6 +660,7 @@ static void cmdSign(CommandContext &ctx)
 							&notes);
 	ctx.result->writtenCertificate(cert, spec);
 	warnCaUrls(ctx, notes, cert->getIntName());
+	warnProfileNotUsed(ctx, ca);
 	writeOut(ctx, cert, "crt");
 	/* rule 7: a CRL of the CA past its re-issue point is renewed */
 	reissueIfDue(ctx, ca, CrlPolicy::of(ca));
@@ -799,8 +884,7 @@ static void cmdQueryDelete(CommandContext &ctx)
 				ctx.opts.args().value(0)).toJson());
 }
 
-/* A warning of a command that only reads: it has no result to put it in */
-static void readerWarning(const QString &code, const QString &detail)
+void readerWarning(const QString &code, const QString &detail)
 {
 	console_write(stderr, QString("warning %1: %2\n").arg(code, detail)
 			.toUtf8());
@@ -1065,25 +1149,41 @@ void registerCommands(Registry &r)
 		"usage only from\n  --template. Without a template: CA:FALSE, "
 		"keyUsage digitalSignature (and\n  keyEncipherment for RSA), "
 		"no extended key usage. Default validity P1Y, or\n  the "
-		"period of the template.");
+		"period of the template.\n"
+		"  With --profile the profile of the CA decides extensions, "
+		"validity and digest;\n  the options of the registration say "
+		"what the request must match: a wrong,\n  missing or unused "
+		"one is refused.");
 	c.options = QList<OptionSpec> {
 		opt("ca", OptionSpec::reference, "<ca>",
 			QObject::tr("issuing CA certificate"), false, true),
 		opt("template", OptionSpec::reference, "<template>",
 			QObject::tr("template of the database or a predefined "
 			"one (CA, TLS_server, TLS_client)")),
-		opt("profile", OptionSpec::string, "<profile>", QString()),
+		opt("profile", OptionSpec::string, "<profile>", QObject::tr(
+			"certificate profile assigned to the CA (see "
+			"profile-list), instead of --template")),
+		opt("application-uri", OptionSpec::string, "<uri>",
+			QObject::tr("with --profile: the registered "
+			"ApplicationUri; the request has it or none")),
+		opt("organization", OptionSpec::string, "<name>", QObject::tr(
+			"with --profile: the registered O, added if the "
+			"request has none")),
+		opt("user", OptionSpec::string, "<name>", QObject::tr(
+			"with --profile: the registered user, the CN of the "
+			"certificate")),
+		opt("https-host", OptionSpec::string, "<name>", QObject::tr(
+			"with --profile: the registered host; CN and a DNS "
+			"name of the request must be it")),
 		opt("name", OptionSpec::string, "<name>", QObject::tr(
 			"internal name of the certificate (default: the "
 			"request's)")),
 	} + validityOptions("P1Y") + outOptions(false);
-	for (OptionSpec &s : c.options)
-		if (s.name == "profile") {
-			s.help = QObject::tr("certificate profile");
-			s.reserved = QObject::tr("profiles come in Phase 2; "
-					"use --template");
-		}
 	c.conflicts = validityConflicts();
+	/* the profile sets them; --validity is capped at its maximum */
+	for (const char *other : { "template", "not-before", "not-after",
+			"backdate", "hash" })
+		c.conflicts << qMakePair(QString("profile"), QString(other));
 	c.minArgs = c.maxArgs = 1;
 	c.writes = true;
 	c.auditAction = "certificate.issue";
@@ -1141,6 +1241,7 @@ void registerCommands(Registry &r)
 	registerExportCommands(r);
 	registerBootstrapCommand(r);
 	registerMtcCommands(r);
+	registerProfileCommands(r);
 
 	c = Command();
 	c.name = "token-library-accept";

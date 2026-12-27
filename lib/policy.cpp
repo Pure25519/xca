@@ -316,15 +316,6 @@ struct Name {
 	NameForm normal{};
 };
 
-/* UTF-8 as it is: QString::fromUtf8() drops a leading U+FEFF, so it gets a
- * character in front */
-QString decode(const char *utf8, int len)
-{
-	QByteArray b = "x" + QByteArray(utf8, len);
-	/* with the size: Qt 5 ends a QByteArray at the first NUL */
-	return QString::fromUtf8(b.constData(), b.size()).mid(1);
-}
-
 QString ia5(const ASN1_IA5STRING *s)
 {
 	return QString::fromLatin1((const char *)ASN1_STRING_get0_data(s),
@@ -634,13 +625,7 @@ void Policy::check(const IssuanceSpec &spec, const pki_x509 *cert,
 		const X509_NAME_ENTRY *e = X509_NAME_get_entry(subject, i);
 		int nid = OBJ_obj2nid(X509_NAME_ENTRY_get_object(e));
 		QString attr = dnAttributes().key(nid);
-		const ASN1_STRING *d = X509_NAME_ENTRY_get_data(e);
-		unsigned char *utf8 = nullptr;
-		int len = ASN1_STRING_to_UTF8(&utf8, d);
-		/* a value that does not decode gets no normal form */
-		QString value = len < 0 ? QString(QChar::ReplacementCharacter) :
-				decode((char *)utf8, len);
-		OPENSSL_free(utf8);
+		QString value = NameForm::dnText(X509_NAME_ENTRY_get_data(e));
 		/* the e-mail address of the subject is an e-mail address */
 		if (nid == NID_pkcs9_emailAddress)
 			names << Name{ "email", value };

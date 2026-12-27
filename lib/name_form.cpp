@@ -269,6 +269,21 @@ NameForm NameForm::ofEmail(const QString &email)
 	return f;
 }
 
+QString NameForm::dnText(const ASN1_STRING *value)
+{
+	unsigned char *utf8 = nullptr;
+	int len = ASN1_STRING_to_UTF8(&utf8, value);
+	if (len < 0) {
+		ERR_clear_error();
+		return QString(QChar::ReplacementCharacter);
+	}
+	/* QString::fromUtf8() drops a leading U+FEFF: a character in front.
+	 * With the size: Qt 5 ends a QByteArray at the first NUL */
+	QByteArray b = "x" + QByteArray((char *)utf8, len);
+	OPENSSL_free(utf8);
+	return QString::fromUtf8(b.constData(), b.size()).mid(1);
+}
+
 NameForm NameForm::ofDn(const QString &value)
 {
 	for (uint c : value.toUcs4()) {

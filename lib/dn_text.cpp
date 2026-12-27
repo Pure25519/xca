@@ -341,17 +341,23 @@ x509name parseSearchDn(const QString &dn, const QString &source)
 
 /* --- SAN values (rule 4) -------------------------------------------- */
 
+/* The whole text: "$" would let a final line feed through */
+static QRegularExpression whole(const char *pattern)
+{
+	return QRegularExpression(QRegularExpression::anchoredPattern(pattern));
+}
+
 static bool ipv4(const QString &s)
 {
-	static const QRegularExpression re(
-		"^(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])"
-		"(\\.(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])){3}$");
+	static const QRegularExpression re = whole(
+		"(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])"
+		"(\\.(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])){3}");
 	return re.match(s).hasMatch();
 }
 
 static bool ipv6(const QString &s)
 {
-	static const QRegularExpression group("^[0-9A-Fa-f]{1,4}$");
+	static const QRegularExpression group = whole("[0-9A-Fa-f]{1,4}");
 	if (s.count("::") > 1 || s.contains(":::"))
 		return false;
 	QStringList halves = s.split("::");
@@ -392,8 +398,8 @@ QString checkIp(const QString &ip, const QString &source)
 
 QString checkDns(const QString &dns, const QString &source)
 {
-	static const QRegularExpression label(
-		"^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$");
+	static const QRegularExpression label = whole(
+		"[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?");
 	QString name = dns.startsWith("*.") ? dns.mid(2) : dns;
 	bool ok = !name.isEmpty() && dns.size() <= 253;
 	for (const QString &l : name.split('.'))
@@ -412,9 +418,9 @@ QString checkDns(const QString &dns, const QString &source)
 QString checkUri(const QString &uri, const QString &source)
 {
 	/* RFC 3986: scheme ":" and only URI characters, %HH escapes */
-	static const QRegularExpression re(
-		"^[A-Za-z][A-Za-z0-9+.\\-]*:"
-		"([A-Za-z0-9\\-._~!$&'()*+,;=:@/?#\\[\\]]|%[0-9A-Fa-f]{2})+$");
+	static const QRegularExpression re = whole(
+		"[A-Za-z][A-Za-z0-9+.\\-]*:"
+		"([A-Za-z0-9\\-._~!$&'()*+,;=:@/?#\\[\\]]|%[0-9A-Fa-f]{2})+");
 	/* x509v3ext splits the SAN text before these keywords */
 	static const QRegularExpression keyword(
 		",(DNS|IP|email|URI|RID|otherName|dirName|issuer|UPN):");
@@ -436,8 +442,8 @@ QString checkUri(const QString &uri, const QString &source)
 
 QString checkEmail(const QString &email, const QString &source)
 {
-	static const QRegularExpression local(
-		"^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~\\-]+$");
+	static const QRegularExpression local = whole(
+		"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~\\-]+");
 	int at = email.lastIndexOf('@');
 	bool ok = at > 0 && local.match(email.left(at)).hasMatch();
 	if (ok) {

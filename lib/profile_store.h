@@ -22,16 +22,22 @@
  * Kinds are "profile" and "policy". Errors are serviceError:
  * invalid_profile, invalid_policy, invalid_kind, document_exists,
  * document_not_found, profile_in_use, profile_not_assigned,
- * profile_signature_mismatch, already_assigned, not_assigned.
+ * profile_signature_mismatch, already_assigned, not_assigned,
+ * profile_option_unused.
  */
 
 #ifndef __PROFILE_STORE_H
 #define __PROFILE_STORE_H
 
+#include <QJsonArray>
 #include <QJsonObject>
 #include <QList>
+#include <QMap>
 #include <QString>
 #include <QStringList>
+
+#include "ca_urls.h"
+#include "issuance.h"
 
 class pki_key;
 class pki_x509;
@@ -55,6 +61,16 @@ namespace ProfileStore
 		/* migrateTemplate(): the extensions of the template that a
 		 * profile does not carry (Netscape), in the audit entry too */
 		QStringList dropped{};
+	};
+
+	/* An issuance under a profile */
+	class Issuance
+	{
+	  public:
+		IssuanceSpec spec{};
+		/* of the profile version in spec: id, devices, text */
+		QJsonArray deviceWarnings{};
+		CaUrlNotes notes{};         // issue() only
 	};
 
 	Document create(const ServiceContext &ctx, const QString &kind,
@@ -100,6 +116,14 @@ namespace ProfileStore
 	 * profile_signature_mismatch. In the caller's transaction */
 	void inherit(const ServiceContext &ctx, const pki_x509 *from,
 			pki_x509 *to);
+	/* The CA items each document of kind counts for, by the name of the
+	 * document: every item for which assigned() has it, by id */
+	QMap<QString, QList<const pki_x509 *> > assignedCas(const QString &kind);
+	/* The profiles each policy is assigned to */
+	QMap<QString, QStringList> policyProfiles();
+	/* The assigned profiles that can sign a CSR now: not retired,
+	 * key_source csr */
+	QStringList csrProfiles(const pki_x509 *ca);
 	/* The names of the policies db_x509::newCert() checks for every issuance under
 	 * ca (GUI, CLI, REST, EST, CMP): those assigned to the CA and, for a
 	 * stored profile, to the profile; retired ones are left out. Empty
@@ -109,9 +133,23 @@ namespace ProfileStore
 	 * member if it was stored with a mistake (BTD-347) */
 	Policy policy(const QString &name);
 
+	/* What issue() would hand to db_x509::newCert(); only reads (--plan).
+	 * Throws profile_not_assigned, profile_option_unused and the errors
+	 * of Profile::apply() */
+	Issuance specFor(pki_x509 *ca, const QString &profile,
+			pki_x509req *request, pki_key *key,
+			const Registration &reg);
+	/* The one way to a certificate under a stored profile, for every
+	 * channel. The profile, the issuer chain and the request are checked
+	 * before the password or PIN of the CA key is asked for, and again
+	 * under the write lock, where the name policies follow: a profile
+	 * retired or changed by another process meanwhile counts (BTD-353). Every
+	 * failure is one entry certificate.issue with profile, ca_id, name
+	 * and subject. info: what was issued and what to tell the user */
 	pki_x509 *issue(const ServiceContext &ctx, pki_x509 *ca,
 			const QString &profile, pki_x509req *request,
-			pki_key *key, const Registration &reg);
+			pki_key *key, const Registration &reg,
+			Issuance *info = nullptr);
 }
 
 #endif
