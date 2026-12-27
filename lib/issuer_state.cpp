@@ -1260,12 +1260,6 @@ QList<x509rev> IssuerState::crlEntries(const pki_x509 *ca,
 
 bool IssuerState::lacksEntries(const pki_x509 *ca, pki_crl *crl)
 {
-	/* of a damaged table no CRL is known to be complete */
-	try {
-		refuseDamagedRows();
-	} catch (serviceError &) {
-		return true;
-	}
 	QSet<QString> listed;
 	foreach(x509rev r, crlRevocations(crl, ca, true))
 		listed << r.getSerial().toHex();

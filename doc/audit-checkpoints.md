@@ -288,9 +288,11 @@ policies, profiles, assignments, settings and certificates are not reported.
 The revocations are read from the table itself, not through an index (BTD-371). A row that XCA cannot
 have written (`caId` not an integer, or `serial` not a hexadecimal text with an optional minus sign)
 is a mismatch of the field `row`, and no CRL of any CA of the database is created while it exists
-(`database_damaged`): nobody can tell which CA it belongs to. Repair the database or restore a
-backup. When items of a database cannot be loaded at all, it still opens, so that keys can be
-exported, but nothing is signed.
+(`database_damaged`): nobody can tell which CA it belongs to. Certificates are still signed, unless a
+CRL of the CA is due: `bxc-pki sign` and `renew` issue it in the same transaction and fail with it.
+Repair the database or restore a backup. When items of a database cannot be loaded at all, XCA and
+`bxc-pki` still open it, so that keys can be exported, but nothing is signed and no certificate or
+CRL is imported; `xca-server` does not start on it.
 
 Remaining limits, for someone who can write the database file (the pins of the next section find the
 first three):

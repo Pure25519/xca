@@ -392,7 +392,20 @@ static pki_crl *trustListCrl(CommandContext &ctx, pki_x509 *ca,
 	bool canIssue = key && !key->isPubKey() && !o.has("no-reissue");
 	QString trigger;
 
-	bool lacks = crl && IssuerState::lacksEntries(ca, crl);
+	/* of a damaged table no CRL is known to be complete. Only here, where
+	 * a stored CRL is handed out: sign and renew ask lacksEntries() too,
+	 * and a damaged row refuses no certificate (BTD-371) */
+	bool lacks = false;
+	if (crl) {
+		try {
+			IssuerState::refuseDamagedRows();
+			lacks = IssuerState::lacksEntries(ca, crl);
+		} catch (serviceError &err) {
+			if (err.code != "database_damaged")
+				throw;
+			lacks = true;
+		}
+	}
 	if (canIssue && (!crl || lacks || policy.reissueDue(crl, now))) {
 		trigger = !crl ? "missing" : lacks ? "incomplete" :
 							"reissue_due";

@@ -11,6 +11,10 @@
  * damaged page.
  */
 
+#include <QFile>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QScopeGuard>
 #include <QSqlError>
 #include <QSqlQuery>
 
@@ -32,6 +36,10 @@
 #include "ServiceTestCase.h"
 
 static const char overflow[] = "abs(-9223372036854775808)";
+
+static const char uniquePolicy[] = "{\"schema\":\"urn:bxc-pki:schema:policy:v1\","
+	"\"id\":\"unique\",\"description\":\"test\",\"uniqueness\":{\"fields\":"
+	"[\"subject_dn\"],\"scope\":\"issuer\",\"status\":[\"valid\"]}}";
 
 class test_service_revocation_table : public ServiceTestCase
 {
@@ -65,7 +73,8 @@ class test_service_revocation_table : public ServiceTestCase
 		return Database.model<db_key>()->newKey(
 				keyjob("EC:prime256v1"), name);
 	}
-	pki_x509 *issue(const QString &cn, pki_x509 *signer);
+	pki_x509 *issue(const QString &cn, pki_x509 *signer,
+			pki_key *key = nullptr);
 	/* revoke and return the serial as the table stores it */
 	QString revoke(pki_x509 *cert);
 	/* The number of entries of a new CRL, or "error: <code> <text>" */
@@ -74,6 +83,8 @@ class test_service_revocation_table : public ServiceTestCase
 	bool failingRevocations(const QString &serial);
 	/* a persisted view that fails: certificates load partly */
 	bool failingCertificateView(qint64 item);
+	/* a view hides the table certs; reading column of item fails */
+	bool failingCertificates(const QString &column, pki_x509 *item);
 	template<class F> static QString errorCode(F f);
 
   private slots:
@@ -96,13 +107,13 @@ class test_service_revocation_table : public ServiceTestCase
 };
 
 pki_x509 *test_service_revocation_table::issue(const QString &cn,
-						pki_x509 *signer)
+					pki_x509 *signer, pki_key *key)
 {
 	QDateTime now = QDateTime::currentDateTimeUtc();
 	IssuanceSpec spec;
 	spec.name = cn;
 	spec.subject.addEntryByNid(NID_commonName, cn);
-	spec.key = newKey(cn + " key");
+	spec.key = key ? key : newKey(cn + " key");
 	spec.signer = signer;
 	spec.notBefore = a1time(now.addDays(-30));
 	spec.notAfter = a1time(now.addDays(signer ? 90 : 3650));
@@ -146,6 +157,21 @@ template<class F> QString test_service_revocation_table::errorCode(F f)
 		return "errorEx: " + err.getString();
 	}
 	return "no error";
+}
+
+bool test_service_revocation_table::failingCertificates(const QString &column,
+							pki_x509 *item)
+{
+	QStringList columns { "item", "hash", "iss_hash", "serial", "issuer",
+				"ca", "cert" };
+	for (QString &c : columns) {
+		if (c == column)
+			c = QString("CASE WHEN item=%1 THEN %2 ELSE %3 END AS %3")
+				.arg(item->getSqlItemId().toLongLong())
+				.arg(overflow, c);
+	}
+	return sql("CREATE TEMP VIEW certs AS SELECT " + columns.join(", ") +
+			" FROM main.certs");
 }
 
 /* The index has every row but one, and says it has all of them */
@@ -440,6 +466,7 @@ void test_service_revocation_table::importRefusedAfterLoadFailure()
 	revoke(alice);
 	pki_crl *stored = crls()->newCrl(ctx, crljob(ca));
 	QByteArray der = stored->i2d();
+	QByteArray certDer = alice->i2d();
 	QVERIFY(failingCertificateView(alice->getSqlItemId().toLongLong()));
 	warning->expectMessage("could not be loaded");
 	reopenDatabase();
@@ -449,6 +476,11 @@ void test_service_revocation_table::importRefusedAfterLoadFailure()
 	QCOMPARE(errorCode([again] { crls()->insert(again); }),
 		QString("database_damaged"));
 	delete again;
+	pki_x509 *cert = new pki_x509();
+	cert->d2i(certDer);
+	QCOMPARE(errorCode([cert] { certs()->insert(cert); }),
+		QString("database_damaged"));
+	delete cert;
 }
 
 /* SQLite alone has storage classes of its own; MariaDB hands out the text
@@ -468,7 +500,11 @@ void test_service_revocation_table::failingReadOfDecidingReaders_data()
 {
 	QTest::addColumn<QString>("reader");
 
-	for (const char *reader : { "lookup", "searchIssuer", "assignments" })
+	for (const char *reader : { "lookup", "searchIssuer", "assignments",
+				"ids", "caSet", "revokedElsewhere",
+				"policy revocations", "policy certificates",
+				"issuer load", "removeSigner",
+				"profile update", "policy remove", "layout" })
 		QTest::newRow(reader) << reader;
 }
 
@@ -480,6 +516,15 @@ void test_service_revocation_table::failingReadOfDecidingReaders()
 	const QString fault = QString("CASE WHEN n=2 THEN %1 ELSE 0 END")
 				.arg(overflow);
 	QString code;
+	/* the checks after each test read the tables themselves */
+	auto restore = qScopeGuard([] {
+		for (const char *view : { "certs", "settings", "revocations",
+					"assignments", "issued_profiles" }) {
+			QSqlQuery q;
+			q.exec(QString("DROP VIEW IF EXISTS temp.%1")
+					.arg(view));
+		}
+	});
 
 	if (reader == "assignments") {
 		QVERIFY(sql(QString("CREATE TEMP VIEW assignments AS SELECT "
@@ -499,16 +544,100 @@ void test_service_revocation_table::failingReadOfDecidingReaders()
 			Store.sqlSELECTpki<pki_x509>(
 				"SELECT item, value FROM takeys");
 		});
-	} else {
+	} else if (reader == "searchIssuer") {
 		/* a second CA of the same name: the search fails at its
 		 * row, the second one it reads */
 		pki_x509 *twin = issue("Root", nullptr);
-		QVERIFY(sql(QString("CREATE TEMP VIEW certs AS SELECT item, "
-			"hash, iss_hash, serial, issuer, CASE WHEN item=%1 "
-			"THEN %2 ELSE ca END AS ca, cert FROM main.certs")
-			.arg(twin->getSqlItemId().toLongLong())
-			.arg(overflow)));
+		QVERIFY(failingCertificates("ca", twin));
 		code = errorCode([alice] { alice->searchIssuer(); });
+	} else if (reader == "ids" || reader == "removeSigner") {
+		/* a second generation of the CA: name and key alike */
+		pki_x509 *twin = issue("Root", nullptr, ca->getRefKey());
+		QVERIFY(failingCertificates("ca", twin));
+		if (reader == "ids") {
+			code = errorCode([ca] { IssuerState::ids(ca); });
+		} else {
+			/* runs in handlers: nothing is thrown, but nothing
+			 * is signed any more */
+			QCOMPARE(errorCode([ca] { crls()->removeSigner(ca); }),
+				QString("no error"));
+			QVERIFY(database_model::load_incomplete);
+			return;
+		}
+	} else if (reader == "caSet") {
+		pki_x509 *twin = issue("Root", nullptr);
+		QVERIFY(failingCertificates("ca", twin));
+		code = errorCode([this] { IssuerState::heal(ctx); });
+	} else if (reader == "revokedElsewhere") {
+		pki_x509 *bob = issue("bob", ca);
+		pki_x509 *twin = issue("Root", nullptr, ca->getRefKey());
+		revoke(alice);
+		revoke(bob);
+		/* both revoked for the other generation only, not for the
+		 * one their row names as issuer */
+		QVERIFY(sql(QString("DELETE FROM revocations WHERE caId IN "
+			"(SELECT issuer FROM certs WHERE item IN (%1, %2))")
+			.arg(alice->getSqlItemId().toLongLong())
+			.arg(bob->getSqlItemId().toLongLong())));
+		QVERIFY(twin);
+		QCOMPARE(IssuerState::revokedElsewhere().size(), 2);
+		QVERIFY(failingCertificates("serial", bob));
+		code = errorCode([] { IssuerState::revokedElsewhere(); });
+	} else if (reader == "issuer load") {
+		QVERIFY(failingCertificates("issuer", alice));
+		warning->expectMessage("could not be loaded");
+		certs()->reloadContainer(QList<enum pki_type>() << x509);
+		QVERIFY(database_model::load_incomplete);
+		return;
+	} else if (reader.startsWith("policy ")) {
+		QJsonObject doc = QJsonDocument::fromJson(uniquePolicy).object();
+		ProfileStore::create(ctx, "policy", doc);
+		ProfileStore::assign(ctx, ca, "policy", "unique");
+		if (reader == "policy remove") {
+			QVERIFY(sql(QString("CREATE TEMP VIEW issued_profiles "
+				"AS SELECT 'x' || n || %1 AS policy_names "
+				"FROM (SELECT 1 AS n UNION ALL SELECT 2)")
+				.arg(fault)));
+			code = errorCode([this] {
+				ProfileStore::remove(ctx, "policy", "unique", 1);
+			});
+		} else {
+			pki_x509 *bob = issue("bob", ca);
+			revoke(bob);
+			if (reader == "policy revocations")
+				QVERIFY(failingRevocations(
+						bob->getSerial().toHex()));
+			else
+				QVERIFY(failingCertificates("cert", bob));
+			code = errorCode([this, ca] { issue("carol", ca); });
+		}
+	} else if (reader == "profile update") {
+		QFile f(SERVICE_TEST_DATA "/profiles/generic/xca-tls-client.json");
+		QVERIFY(f.open(QIODevice::ReadOnly));
+		QJsonObject doc = QJsonDocument::fromJson(f.readAll()).object();
+		ProfileStore::create(ctx, "profile", doc);
+		QVERIFY(sql(QString("CREATE TEMP VIEW assignments AS SELECT "
+			"'ca' AS owner_type, CASE WHEN n=2 THEN %1 ELSE '%2' END "
+			"AS owner, 'profile' AS kind, '%3' AS name FROM "
+			"(SELECT 1 AS n UNION ALL SELECT 2)").arg(overflow)
+			.arg(ca->getSqlItemId().toLongLong())
+			.arg(doc["id"].toString())));
+		code = errorCode([this, doc] {
+			ProfileStore::update(ctx, "profile", doc);
+		});
+	} else {
+		/* the column layout, saved also by the destructor */
+		QVERIFY(sql(QString("CREATE TEMP VIEW settings AS SELECT "
+			"'k' || n || %1 AS key_, '' AS value FROM (SELECT 1 AS n "
+			"UNION ALL SELECT 2)").arg(fault)));
+		/* forgets the settings and cannot read them again */
+		QCOMPARE(errorCode([] { Settings.clear(); }),
+			QString("database_error"));
+		QCOMPARE(errorCode([] { certs()->saveHeaderState(); }),
+			QString("no error"));
+		QVERIFY(sql("DROP VIEW settings"));
+		Settings.clear();
+		return;
 	}
 	QCOMPARE(code, QString("database_error"));
 }

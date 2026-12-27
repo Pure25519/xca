@@ -13,6 +13,7 @@ foreach(n alice bob)
   bxc("request ${n}" 0 request-cert --db "${DB}" ${PW} --cn ${n})
   bxc("sign ${n}" 0 sign ${n} --db "${DB}" ${PW} --ca "Root")
 endforeach()
+bxc("request carol" 0 request-cert --db "${DB}" ${PW} --cn carol)
 bxc("revoke alice" 0 revoke alice --db "${DB}" ${PW}
     --reason keyCompromise)
 
@@ -84,6 +85,16 @@ foreach(damage "caId = caId + 0.25" "caId = CAST(caId AS BLOB)"
   bxc("export key: ${damage}" 0 export "Root" --db "${DB}" ${PW}
       --type key --format pem --export-pass env:BXC_DB_PW
       --out "${WORK}" --force)
+  bxc("crl --plan: ${damage}" 1 crl --ca "Root" --db "${DB}" ${PW} --plan)
+  expect_error("crl --plan: ${damage}" database_damaged)
+  # a damaged row refuses CRLs, never a new certificate: the stored CRL of
+  # the CA is not due
+  bxc("sign: ${damage}" 0 sign carol --db "${DB}" ${PW} --ca "Root")
+  bxc("renew: ${damage}" 0 renew bob --db "${DB}" ${PW})
+  sql("certificates" "SELECT COUNT(*) FROM certs")
+  if(NOT out MATCHES "^6")
+    fail("${damage}: sign and renew stored ${out} certificates, expected 6")
+  endif()
 endforeach()
 
 # --- certificates that do not load completely --------------------------------
@@ -99,6 +110,9 @@ expect_error("crl, half loaded" database_damaged)
 bxc("sign, half loaded" 1 init --db "${DB}" ${PW} --cn "New Root"
     --key ec-p256)
 expect_error("sign, half loaded" database_damaged)
+bxc("sign --plan, half loaded" 1 sign carol --db "${DB}" ${PW} --ca "Root"
+    --plan)
+expect_error("sign --plan, half loaded" database_damaged)
 bxc("export key, half loaded" 0 export "Root" --db "${DB}" ${PW}
     --type key --format pem --export-pass env:BXC_DB_PW
     --out "${WORK}" --force)
