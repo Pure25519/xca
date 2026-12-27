@@ -799,7 +799,13 @@ get "$R/busy-login" admin /v1/status
 expect "login while the database is held" "$R/busy-login" 503 job_timeout
 wait "$late" "$hold"
 grep -q '"job_timeout"' "$R/late" || fail "export while the database is held: $(tail -c 300 "$R/late")"
-get "$R/after" admin /v1/status
+# the worker still writes the entries of the refused handshakes, on a loaded
+# host for longer than the job timeout: ask again, for at most 20 s (BTD-373)
+t0=$(date +%s)
+while get "$R/after" admin /v1/status; [ "$(status "$R/after")" = 503 ] &&
+    code_is "$R/after" job_timeout && [ $(($(date +%s) - t0)) -lt 20 ]; do
+    sleep 0.5
+done
 expect "after the database is free" "$R/after" 200
 [ "$(exports)" = "$before" ] || fail "an export was done although its client had got 503"
 grep -q 'audit_entry_delayed' "$WORK/srv/busy.err" || fail "no audit_entry_delayed: $(cat "$WORK/srv/busy.err")"
