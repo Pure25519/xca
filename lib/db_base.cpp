@@ -133,16 +133,81 @@ static QString rowType(enum pki_type t)
 	}
 }
 
+/* The result of the view "view_<view>". The program reads with this text of
+ * its own, not through the view of the database file, which anybody who can
+ * write the file can replace (BTD-372). The schema creates the views from it
+ * for other readers of the file. */
+QString db_base::viewSelect(const QString &view)
+{
+	static const QHash<QString, QString> selects {
+		{ "public_keys", "SELECT "
+			"items.id, items.name, items.type AS item_type, items.date, "
+			"items.source, items.comment, "
+			"public_keys.type as key_type, public_keys.len, public_keys.\"public\", "
+			"private_keys.ownPass, "
+			"tokens.card_manufacturer, tokens.card_serial, tokens.card_model, "
+			"tokens.card_label, tokens.slot_label, tokens.object_id "
+			"FROM public_keys LEFT JOIN items ON public_keys.item = items.id "
+			"LEFT JOIN private_keys ON private_keys.item = public_keys.item "
+			"LEFT JOIN tokens ON public_keys.item = tokens.item" },
+		{ "certs", "SELECT "
+			"items.id, items.name, items.type, items.date AS item_date, "
+			"items.source, items.comment, "
+			"x509super.pkey, "
+			"certs.serial AS certs_serial, certs.issuer, certs.ca, certs.cert, "
+			"authority.template, authority.crlExpire, "
+			"authority.crlNo AS auth_crlno, authority.crlDays, authority.dnPolicy, "
+			"revocations.serial, revocations.date, revocations.invaldate, "
+			"revocations.crlNo, revocations.reasonBit "
+			"FROM certs LEFT JOIN items ON certs.item = items.id "
+			"LEFT JOIN x509super ON x509super.item = certs.item "
+			"LEFT JOIN authority ON authority.item = certs.item "
+			"LEFT JOIN revocations ON revocations.caId = certs.issuer "
+			"AND revocations.serial = certs.serial" },
+		{ "requests", "SELECT "
+			"items.id, items.name, items.type, items.date, "
+			"items.source, items.comment, "
+			"x509super.pkey, "
+			"requests.request, requests.signed "
+			"FROM requests LEFT JOIN items ON requests.item = items.id "
+			"LEFT JOIN x509super ON x509super.item = requests.item" },
+		{ "crls", "SELECT "
+			"items.id, items.name, items.type, items.date, "
+			"items.source, items.comment, "
+			"crls.num, crls.issuer, crls.crl "
+			"FROM crls LEFT JOIN items ON crls.item = items.id " },
+		{ "templates", "SELECT "
+			"items.id, items.name, items.type, items.date, "
+			"items.source, items.comment, "
+			"templates.version, templates.template "
+			"FROM templates LEFT JOIN items ON templates.item = items.id" },
+		{ "private", "SELECT "
+			"name, private FROM private_keys JOIN items ON "
+			"items.id = private_keys.item" },
+	};
+	Q_ASSERT(selects.contains(view));
+	return selects[view];
+}
+
 void db_base::loadContainer()
 {
 	XSqlQuery q;
 	QString stmt;
 
 	try {
-	SQL_PREPARE(q, QString("SELECT * FROM view_") + sqlHashTable);
+	SQL_PREPARE(q, viewSelect(sqlHashTable));
 	execOrThrow(q);
+	/* an item with two rows (two rows of a joined table) */
+	QSet<quint64> ids;
 
 	while (nextOrThrow(q)) {
+		/* the first row counts; a second one would take the object
+		 * of the first out of the tree (BTD-372) */
+		quint64 id = q.value(VIEW_item_id).toULongLong();
+		if (ids.contains(id))
+			continue;
+		ids << id;
+
 		enum pki_type t;
 		QSqlRecord rec = q.record();
 		t = (enum pki_type)q.value(VIEW_item_type).toInt();
@@ -150,7 +215,6 @@ void db_base::loadContainer()
 		/* a reload refreshes the object of a known row in place, so
 		 * a pointer held across it stays the object of its row
 		 * (BTD-238); restoreSql() replaces every loaded field */
-		quint64 id = q.value(VIEW_item_id).toULongLong();
 		pki_base *known = Store.find(id);
 		bool reuse = known && typeid(*known) == typeid(*pki);
 		if (reuse) {
