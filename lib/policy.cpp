@@ -731,10 +731,17 @@ void Policy::check(const IssuanceSpec &spec, const pki_x509 *cert,
 	 * (BTD-201). */
 	QSet<QString> revoked;
 	XSqlQuery q;
+	/* a damaged row may revoke a certificate that counts (BTD-372) */
+	if (statuses.contains("revoked"))
+		IssuerState::refuseDamagedRows();
 	SQL_PREPARE(q, "SELECT caId, serial FROM revocations" + noIndex());
 	execOrThrow(q);
-	while (nextOrThrow(q))
-		revoked << q.value(0).toString() + ":" + q.value(1).toString();
+	while (nextOrThrow(q)) {
+		if (IssuerState::damagedRow(q.value(0), q.value(1)))
+			continue;
+		revoked << QString::number(q.value(0).toLongLong()) + ":" +
+			IssuerState::normalized(q.value(1).toString());
+	}
 	qlonglong predecessor = spec.predecessor ?
 			spec.predecessor->getSqlItemId().toLongLong() : 0;
 	/* the issuer is every CA item with the name and key of the signer:
@@ -745,9 +752,9 @@ void Policy::check(const IssuanceSpec &spec, const pki_x509 *cert,
 		for (const QVariant &id : IssuerState::ids(spec.signer))
 			signers << id.toLongLong();
 	}
-	SQL_PREPARE(q, "SELECT c.item, c.issuer, c.serial, c.cert, i.name "
-			"FROM certs c JOIN items i ON i.id = c.item "
-			"WHERE i.del = 0");
+	SQL_PREPARE(q, "SELECT c.item, c.issuer, c.cert, i.name "
+			"FROM certs c" + noIndex() + " JOIN items i" +
+			noIndex() + " ON i.id = c.item WHERE i.del = 0");
 	execOrThrow(q);
 	while (nextOrThrow(q)) {
 		/* the certificate a renewal or rekey replaces does not count
@@ -760,14 +767,16 @@ void Policy::check(const IssuanceSpec &spec, const pki_x509 *cert,
 		if (byIssuer && spec.signer && !orphan &&
 		    !signers.contains(q.value(1).toLongLong()))
 			continue;
-		QByteArray der = QByteArray::fromBase64(q.value(3).toByteArray());
+		QByteArray der = QByteArray::fromBase64(q.value(2).toByteArray());
 		const unsigned char *p =
 			reinterpret_cast<const unsigned char *>(der.constData());
 		X509 *o = d2i_X509(nullptr, &p, der.size());
 		if (!o)
 			continue;
-		bool isRevoked = revoked.contains(q.value(1).toString() + ":" +
-						q.value(2).toString());
+		const QString serial = a1int(X509_get0_serialNumber(o)).toHex();
+		bool isRevoked = revoked.contains(
+			QString::number(q.value(1).toLongLong()) + ":" +
+			serial);
 		if (byIssuer && spec.signer && orphan) {
 			X509 *ca = spec.signer->getCert();
 			/* -1, cannot be checked, counts: the stricter way */
@@ -781,8 +790,7 @@ void Policy::check(const IssuanceSpec &spec, const pki_x509 *cert,
 			ign_openssl_error();
 			for (qlonglong id : signers)
 				isRevoked |= revoked.contains(
-					QString::number(id) + ":" +
-					q.value(2).toString());
+					QString::number(id) + ":" + serial);
 		}
 		QString st = status(o, isRevoked);
 		/* the scope of a self-signed certificate is itself: the roots
@@ -796,7 +804,7 @@ void Policy::check(const IssuanceSpec &spec, const pki_x509 *cert,
 		if (!field.isEmpty())
 			throw serviceError("policy_not_unique",
 				tr("Policy '%1': '%2' (%3) has the same %4 (rule uniqueness)")
-				.arg(id, q.value(4).toString(), st, field))
+				.arg(id, q.value(3).toString(), st, field))
 				.with("rule", "uniqueness");
 	}
 }

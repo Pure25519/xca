@@ -11,6 +11,7 @@
 
 #include "audit.h"
 #include "exception.h"
+#include "index_check.h"
 #include "issuer_state.h"
 #include "pki_lookup.h"
 #include "pki_x509.h"
@@ -33,7 +34,8 @@ namespace {
 bool exists(const QString &name)
 {
 	XSqlQuery q;
-	SQL_PREPARE(q, "SELECT count(*) FROM saved_queries WHERE name = ?");
+	SQL_PREPARE(q, "SELECT count(*) FROM saved_queries" + noIndex() +
+			" WHERE name = ?");
 	q.bindValue(0, name);
 	q.exec();
 	if (q.lastError().isValid())
@@ -158,6 +160,7 @@ Query remove(const ServiceContext &ctx, const QString &name)
 	Query old;
 	auditedTransaction(ctx, AuditLog::actionQueryDelete, "query", name,
 			params, []() {}, [&]() {
+		IndexCheck::gateDeletion();
 		XSqlQuery q = select(name);
 		old.name = name;
 		old.filter.collection = q.value(1).toString();

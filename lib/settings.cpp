@@ -129,7 +129,8 @@ void settings::migrateOptionflags()
 		/* "yes" in memory already, but not stored: not in db_keys */
 		set(flag, "yes");
 	}
-	SQL_PREPARE(q, "DELETE FROM settings WHERE key_='optionflags'");
+	SQL_PREPARE(q, "DELETE FROM settings" + noIndex() +
+			" WHERE key_='optionflags'");
 	q.exec();
 	if (q.lastError().isValid()) {
 		qWarning() << "optionflags not migrated:" << q.lastError().text();
@@ -154,7 +155,7 @@ void settings::load_settings()
 	if (loaded || !QSqlDatabase::database().isOpen() ||
 	    !XSqlQuery::hasSettings())
 		return;
-	XSqlQuery q("SELECT key_, value FROM settings");
+	XSqlQuery q("SELECT key_, value FROM settings" + noIndex());
 	if (q.lastError().isValid())
 		throwSqlError(q.lastError(), QObject::tr(
 			"The settings of the database cannot be read"));
@@ -183,8 +184,13 @@ QString settings::get(QString key)
 {
 	load_settings();
 	if (key == "schema" && QSqlDatabase::database().isOpen()) {
-		XSqlQuery q("SELECT value FROM settings WHERE key_='schema'");
-		if (q.first())
+		XSqlQuery q("SELECT value FROM settings" + noIndex() +
+				" WHERE key_='schema'");
+		if (q.lastError().isValid())
+			throwSqlError(q.lastError(), QObject::tr(
+				"The settings of the database cannot be read"));
+		if (nextOrThrow(q, QObject::tr(
+				"The settings of the database cannot be read")))
 			setAction("schema", q.value(0).toString());
 	}
 	return values.contains(key) ? values[key] : QString();
@@ -214,15 +220,24 @@ void settings::set(QString key, QString value)
 
 	/* asked under the write lock: another process may have stored the key
 	 * since the settings were read (BTD-346) */
-	SQL_PREPARE(q, "SELECT 1 FROM settings WHERE key_=?");
+	SQL_PREPARE(q, "SELECT 1 FROM settings" + noIndex() + " WHERE key_=?");
 	q.bindValue(0, key);
 	bool stored = q.exec() && q.next();
+	/* a lookup that failed says nothing about the key: no INSERT of a
+	 * second row (BTD-372) */
+	if (q.lastError().isValid()) {
+		qWarning() << "Setting" << key << "not stored:"
+				<< q.lastError().text();
+		TransRollback();
+		return;
+	}
 	q.finish();
 	bool known = db_keys.contains(key);
 	if (!stored) {
 		SQL_PREPARE(q, "INSERT INTO settings (value, key_) VALUES (?,?)");
 	} else {
-		SQL_PREPARE(q, "UPDATE settings SET value=? WHERE key_=?");
+		SQL_PREPARE(q, "UPDATE settings" + noIndex() +
+				" SET value=? WHERE key_=?");
 	}
 	q.bindValue(0, value);
 	q.bindValue(1, key);

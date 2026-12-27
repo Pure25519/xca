@@ -207,8 +207,8 @@ QByteArray AuditKey::sign(const QString &id, const QByteArray &data,
 		const Passwd &pass)
 {
 	XSqlQuery q;
-	SQL_PREPARE(q, "SELECT private FROM audit_keys WHERE key_id=? "
-			"AND retired=0");
+	SQL_PREPARE(q, "SELECT private FROM audit_keys" + noIndex() +
+			" WHERE key_id=? AND retired=0");
 	q.bindValue(0, id);
 	q.exec();
 	throwOnError(q);
@@ -253,8 +253,8 @@ QByteArray AuditKey::sign(const Generated &key, const QByteArray &data,
 void AuditKey::retire(const QString &id)
 {
 	XSqlQuery q;
-	SQL_PREPARE(q, "UPDATE audit_keys SET retired=1, private=NULL "
-			"WHERE key_id=?");
+	SQL_PREPARE(q, "UPDATE audit_keys" + noIndex() +
+			" SET retired=1, private=NULL WHERE key_id=?");
 	q.bindValue(0, id);
 	q.exec();
 	throwOnError(q);
@@ -271,7 +271,7 @@ void AuditKey::reencrypt(const Passwd &newPass)
 			"WHERE private IS NOT NULL");
 	q.exec();
 	throwOnError(q);
-	while (q.next())
+	while (nextOrThrow(q))
 		keys << qMakePair(q.value(0).toString(),
 			QByteArray::fromBase64(q.value(1).toByteArray()));
 	if (keys.isEmpty())
@@ -288,7 +288,8 @@ void AuditKey::reencrypt(const Passwd &newPass)
 			throw;
 		}
 		EVP_PKEY_free(pkey);
-		SQL_PREPARE(q, "UPDATE audit_keys SET private=? WHERE key_id=?");
+		SQL_PREPARE(q, "UPDATE audit_keys" + noIndex() +
+				" SET private=? WHERE key_id=?");
 		q.bindValue(0, QString::fromLatin1(enc.toBase64()));
 		q.bindValue(1, k.first);
 		q.exec();
@@ -333,7 +334,8 @@ void AuditKey::refuseSigning(pki_key *key)
 	database_model::refuseIncomplete();
 	if (!key || !key->getPubKey())
 		return;
-	SQL_PREPARE(q, "SELECT 1 FROM audit_keys WHERE key_id=?");
+	SQL_PREPARE(q, "SELECT 1 FROM audit_keys" + noIndex() +
+			" WHERE key_id=?");
 	q.bindValue(0, spkiId(key->i2d()));
 	q.exec();
 	throwOnError(q);

@@ -41,6 +41,8 @@ static const QList<QPair<QString, const char *> > fields {
 		"Adopted entries") },
 	{ "unauditedRevocations", QT_TRANSLATE_NOOP("AuditVerify",
 		"Unaudited revocations") },
+	{ "indexFindings", QT_TRANSLATE_NOOP("AuditVerify",
+			"Damaged indexes and triggers") },
 };
 
 AuditVerify::AuditVerify(QWidget *parent) : QDialog(parent)
@@ -142,6 +144,11 @@ void AuditVerify::display(const AuditVerifyResult &r)
 	values["adoptedEntries"]->setText(QString::number(r.adoptedEntries));
 	values["unauditedRevocations"]->setText(
 		QString::number(r.unauditedRevocations));
+	QStringList findings = r.indexFindings;
+	if (r.indexFindingsTotal > findings.size())
+		findings << tr("... (%1 in all)").arg(r.indexFindingsTotal);
+	values["indexFindings"]->setText(findings.isEmpty() ? tr("none") :
+		findings.join("\n"));
 
 	mismatches->setRowCount(r.mismatches.size());
 	for (int i = 0; i < r.mismatches.size(); i++) {
@@ -167,6 +174,13 @@ void AuditVerify::verify()
 				"<seq> or <seq>:<hash>").arg(checkpoint));
 		display(AuditLog::verify(pins));
 	} catch (errorEx &err) {
+		/* not the result of the check before (BTD-372) */
+		result = AuditVerifyResult();
+		for (QLabel *value : values)
+			value->clear();
+		values["ok"]->setText(tr("Failed"));
+		mismatches->setRowCount(0);
+		adoptButton->setVisible(false);
 		XCA_ERROR(err);
 	}
 }

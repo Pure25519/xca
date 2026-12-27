@@ -91,6 +91,7 @@ class db_base: public QAbstractItemModel
 
 	public:
 		void restart_timer();
+		static QString viewSelect(const QString &view);
 
 		virtual pki_base *newPKI(enum pki_type type = none);
 		db_base(const char *classname);

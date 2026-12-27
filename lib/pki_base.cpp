@@ -11,6 +11,7 @@
 #include "xfile.h"
 #include "pki_base.h"
 #include "exception.h"
+#include "index_check.h"
 #include "XcaWarningCore.h"
 #include <QString>
 #include <openssl/evp.h>
@@ -225,7 +226,8 @@ QSqlError pki_base::insertSql()
 	QSqlError e;
 	insertion_date.now();
 
-	SQL_PREPARE(q, "SELECT MAX(id) +1 from items");
+	SQL_PREPARE(q, "SELECT MAX(id) +1 from items" +
+			IndexCheck::avoidIndex());
 	q.exec();
 	if (q.lastError().isValid())
 		return q.lastError();

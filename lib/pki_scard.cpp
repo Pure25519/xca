@@ -7,6 +7,7 @@
 
 
 #include "pki_scard.h"
+#include "index_check.h"
 #include "pass_info.h"
 #include "pk11_attribute.h"
 #include "openssl_compat.h"
@@ -1184,7 +1185,8 @@ void pki_scard::updateLabel(QString label)
 		return;
 	TransThrow();
 
-	SQL_PREPARE(q, "UPDATE tokens SET slot_label=? WHERE item=?");
+	SQL_PREPARE(q, "UPDATE tokens" + IndexCheck::avoidIndex() +
+			" SET slot_label=? WHERE item=?");
 	q.bindValue(0, label);
 	q.bindValue(1, sqlItemId);
 	execOrThrow(q, tr("The token label of '%1' could not be stored")

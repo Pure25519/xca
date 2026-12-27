@@ -89,6 +89,14 @@ class IssuerState
 	/* database_damaged, naming the row, if the table (or the rows of
 	 * caId) holds such a row */
 	static void refuseDamagedRows(const QVariant &caId = QVariant());
+	/* A serial of the table as a1int::toHex() writes it */
+	static QString normalized(const QString &stored);
+	/* keyCompromise, cACompromise or aACompromise: the private key is no
+	 * longer safe (RFC 5280 5.3.1) */
+	static bool compromisesKey(int reason);
+	/* A row of any generation of ca revokes serial for one of these;
+	 * damaged rows are not seen */
+	static bool keyCompromised(const pki_x509 *ca, const a1int &serial);
 	/* The highest CRL number of all generations */
 	static a1int crlNumber(const pki_x509 *ca);
 	/* authority.crlNo of all generations; in a write transaction */
@@ -147,6 +155,10 @@ class IssuerState
 			const a1time &issued = a1time());
 	/* A stored CRL that lacks one of crlEntries() */
 	static bool lacksEntries(const pki_x509 *ca, pki_crl *crl);
+	/* The CAs whose latest CRL may lack a revocation (BTD-372): after a
+	 * repair of the indexes. All CAs with a CRL if a row of the
+	 * revocations cannot be read. Throws errorEx */
+	static QStringList casWithWrongCrl();
 
 	/* Identifies an issuer beyond the items of the database */
 	static QString issuerId(const pki_x509 *ca);

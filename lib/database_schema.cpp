@@ -189,55 +189,17 @@
 	"FOREIGN KEY (item) REFERENCES items (id))"
 
 /* Views */
-<< "CREATE VIEW view_public_keys AS SELECT "
-	"items.id, items.name, items.type AS item_type, items.date, "
-	"items.source, items.comment, "
-	"public_keys.type as key_type, public_keys.len, public_keys.\"public\", "
-	"private_keys.ownPass, "
-	"tokens.card_manufacturer, tokens.card_serial, tokens.card_model, "
-	"tokens.card_label, tokens.slot_label, tokens.object_id "
-	"FROM public_keys LEFT JOIN items ON public_keys.item = items.id "
-	"LEFT JOIN private_keys ON private_keys.item = public_keys.item "
-	"LEFT JOIN tokens ON public_keys.item = tokens.item"
+<< "CREATE VIEW view_public_keys AS " + db_base::viewSelect("public_keys")
 
-<< "CREATE VIEW view_certs AS SELECT "
-	"items.id, items.name, items.type, items.date AS item_date, "
-	"items.source, items.comment, "
-	"x509super.pkey, "
-	"certs.serial AS certs_serial, certs.issuer, certs.ca, certs.cert, "
-	"authority.template, authority.crlExpire, "
-	"authority.crlNo AS auth_crlno, authority.crlDays, authority.dnPolicy, "
-	"revocations.serial, revocations.date, revocations.invaldate, "
-	"revocations.crlNo, revocations.reasonBit "
-	"FROM certs LEFT JOIN items ON certs.item = items.id "
-	"LEFT JOIN x509super ON x509super.item = certs.item "
-	"LEFT JOIN authority ON authority.item = certs.item "
-	"LEFT JOIN revocations ON revocations.caId = certs.issuer "
-	                        "AND revocations.serial = certs.serial"
+<< "CREATE VIEW view_certs AS " + db_base::viewSelect("certs")
 
-<< "CREATE VIEW view_requests AS SELECT "
-	"items.id, items.name, items.type, items.date, "
-	"items.source, items.comment, "
-	"x509super.pkey, "
-	"requests.request, requests.signed "
-	"FROM requests LEFT JOIN items ON requests.item = items.id "
-	"LEFT JOIN x509super ON x509super.item = requests.item"
+<< "CREATE VIEW view_requests AS " + db_base::viewSelect("requests")
 
-<< "CREATE VIEW view_crls AS SELECT "
-	"items.id, items.name, items.type, items.date, "
-	"items.source, items.comment, "
-	"crls.num, crls.issuer, crls.crl "
-	"FROM crls LEFT JOIN items ON crls.item = items.id "
+<< "CREATE VIEW view_crls AS " + db_base::viewSelect("crls")
 
-<< "CREATE VIEW view_templates AS SELECT "
-	"items.id, items.name, items.type, items.date, "
-	"items.source, items.comment, "
-	"templates.version, templates.template "
-	"FROM templates LEFT JOIN items ON templates.item = items.id"
+<< "CREATE VIEW view_templates AS " + db_base::viewSelect("templates")
 
-<< "CREATE VIEW view_private AS SELECT "
-	"name, private FROM private_keys JOIN items ON "
-	"items.id = private_keys.item"
+<< "CREATE VIEW view_private AS " + db_base::viewSelect("private")
 
 
 << "CREATE INDEX i_settings_key_ ON settings (key_)"
@@ -384,16 +346,7 @@
 // BTD-16) were stored with an empty type and keep it here: SQL cannot
 // tell them apart. XCA itself reads the type from the key.
 << "UPDATE public_keys SET type='ED25519' WHERE type='ED25'"
-<< "CREATE VIEW view_public_keys AS SELECT "
-	"items.id, items.name, items.type AS item_type, items.date, "
-	"items.source, items.comment, "
-	"public_keys.type as key_type, public_keys.len, public_keys.\"public\", "
-	"private_keys.ownPass, "
-	"tokens.card_manufacturer, tokens.card_serial, tokens.card_model, "
-	"tokens.card_label, tokens.slot_label, tokens.object_id "
-	"FROM public_keys LEFT JOIN items ON public_keys.item = items.id "
-	"LEFT JOIN private_keys ON private_keys.item = public_keys.item "
-	"LEFT JOIN tokens ON public_keys.item = tokens.item"
+<< "CREATE VIEW view_public_keys AS " + db_base::viewSelect("public_keys")
 << "UPDATE settings SET value='3' WHERE key_='bxc_schema'"
 	;
 

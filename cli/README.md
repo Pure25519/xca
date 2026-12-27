@@ -87,7 +87,7 @@ Members of part 2 (BTD-42), present only when a command sets them:
 | `renewal` | renew (BTD-56) | `predecessor` and `successor` (each `id`, `name`, `serial`; `successor` null with `--plan`), `rekey` |
 | `ca_urls` | ca-urls (BTD-354) | `ca_id`, `ca_name`, `issuer_id`, the lists `crl_distribution_points`, `ca_issuers` and `ocsp` after the command (with `--plan`: as they would be), `changed` |
 | `trust_list` | export trustlist | `target_format`, `size` (DER bytes of the CA certificates, CRLs and leaves), `budget`, `within_budget`, `on_budget_exceeded`, `ca_count`, `leaf_count` |
-| `warnings` | any | `code` and `detail` of what was accepted but must be seen: `budget_exceeded`, `crl_expired`, `crl_reissue_due`, `crl_missing` (trustlist with `--allow-stale-crl`), `cleanup_incomplete` (trustlist), `crl_not_issued` (init of a CA not valid now), `predecessor_key_compromised` (renew --rekey of a certificate revoked for keyCompromise), `no_cdp`, `ca_url_replaced`, `ca_url_kept`, `csr_extensions_ignored`, `ca_urls_not_inherited`, `ca_urls_invalid` (see URLs of a CA), `profile_not_used`, `profile_warning` (see Profiles and policies), `revocations_restored` and `revocations_incomplete` (see Revocations of an issuer); also printed on stderr |
+| `warnings` | any | `code` and `detail` of what was accepted but must be seen: `budget_exceeded`, `crl_expired`, `crl_reissue_due`, `crl_missing` (trustlist with `--allow-stale-crl`), `cleanup_incomplete` (trustlist), `crl_not_issued` (init of a CA not valid now), `predecessor_key_compromised` (renew --rekey of a certificate revoked for keyCompromise, cACompromise or aACompromise), `no_cdp`, `ca_url_replaced`, `ca_url_kept`, `csr_extensions_ignored`, `ca_urls_not_inherited`, `ca_urls_invalid` (see URLs of a CA), `profile_not_used`, `profile_warning` (see Profiles and policies), `revocations_restored` and `revocations_incomplete` (see Revocations of an issuer); also printed on stderr |
 
 `--plan` (writing commands): nothing is generated, signed or stored. The handlers run the checks
 that need no signature — key type, inputs, `IssuanceChecks::preflight()` (spec, issuer chain,
@@ -258,7 +258,7 @@ released certificateHold may come back. Commands that only read write nothing an
   written `\00`.
 - The filters of certificates read columns that are written with the certificate. For
   certificates of an older build or upstream XCA the next command with the database password
-  writes them; until then `list` warns `filter_index_incomplete` with their ids on stderr.
+  writes them, unless the database has a problem (BTD-372); until then `list` warns `filter_index_incomplete` with their ids on stderr.
 - `--status` counts a revocation that stands under any generation of the issuer, also while the
   command warns `revocations_incomplete`.
 - A wrong value, or a filter that does not apply to the type, is `invalid_filter` (exit code 2);
@@ -557,8 +557,14 @@ export password, PKCS#12 included; `--interactive` asks for a new password twice
 - `--rekey` makes a new key of the predecessor's key type, or of `--key`; `--use-key` takes a key
   of the database. A new key gets its own subject key identifier (and, self-signed, authority
   key identifier); all other extensions are copied as they are.
-- A predecessor revoked for keyCompromise is never renewed with its own key (`key_compromised`);
-  with a new key the result carries the warning `predecessor_key_compromised`.
+- A predecessor revoked for keyCompromise, cACompromise or aACompromise is never renewed with its
+  own key (`key_compromised`);
+  with a new key the result carries the warning `predecessor_key_compromised`. While a row of the
+  revocations table cannot be read no certificate is renewed with its own key (`database_damaged`,
+  see `doc/audit-checkpoints.md`).
+- A command that signs is refused while a table it signs from is damaged or the database has a
+  trigger (`database_index_damaged`, `database_index_unchecked`, BTD-372); the opening repairs a
+  damaged index where it can and warns `database_reindexed`. See `doc/audit-checkpoints.md`.
 - Only a certificate whose signature verifies with the key of its issuer is renewed or re-keyed
   (`signature_not_verified`, BTD-344). One that cannot be checked (signature that is no valid
   encoding, algorithm this build has disabled or cannot compute) stays listed under the issuer it

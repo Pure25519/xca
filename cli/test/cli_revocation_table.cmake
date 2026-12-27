@@ -93,7 +93,12 @@ foreach(damage "caId = caId + 0.25" "caId = CAST(caId AS BLOB)"
   # a damaged row refuses CRLs, never a new certificate: the stored CRL of
   # the CA is not due
   bxc("sign: ${damage}" 0 sign carol --db "${DB}" ${PW} --ca "Root")
-  bxc("renew: ${damage}" 0 renew bob --db "${DB}" ${PW})
+  # the damaged row may revoke their keys (BTD-372): only a new key
+  foreach(n alice bob)
+    bxc("renew ${n}: ${damage}" 1 renew ${n} --db "${DB}" ${PW})
+    expect_error("renew ${n}: ${damage}" database_damaged)
+  endforeach()
+  bxc("rekey: ${damage}" 0 renew bob --db "${DB}" ${PW} --rekey)
   sql("certificates" "SELECT COUNT(*) FROM certs")
   if(NOT out MATCHES "^6")
     fail("${damage}: sign and renew stored ${out} certificates, expected 6")
@@ -102,12 +107,15 @@ endforeach()
 
 # --- certificates that do not load completely --------------------------------
 file(COPY_FILE "${WORK}/good.xdb" "${DB}")
-sql("view" "SELECT replace(substr(sql, instr(sql, ' AS ') + 4), char(10), ' ') FROM sqlite_master WHERE name='view_certs'")
-string(STRIP "${out}" body)
 sql("bob" "SELECT id FROM items WHERE name='bob' AND type=3")
 string(STRIP "${out}" bob)
-sql("drop view" "DROP VIEW view_certs")
-sql("failing view" "CREATE VIEW view_certs AS SELECT v.*, CASE WHEN v.id=${bob} THEN abs(-9223372036854775808) END AS fault FROM (${body}) v")
+# the column cert of bob fails
+execute_process(COMMAND "${SQL_EXEC}" "${DB}" -c "PRAGMA writable_schema=ON"
+  -c "UPDATE sqlite_master SET sql=replace(sql, 'cert TEXT', 'cert_raw TEXT, cert TEXT AS (CASE WHEN item=${bob} THEN abs(-9223372036854775808) ELSE cert_raw END)') WHERE type='table' AND name='certs'"
+  RESULT_VARIABLE rc ERROR_VARIABLE e TIMEOUT ${T60})
+if(NOT rc EQUAL 0)
+  fail("failing column: sql_exec failed (${rc}): ${e}")
+endif()
 bxc("crl, half loaded" 1 crl --ca "Root" --db "${DB}" ${PW})
 expect_error("crl, half loaded" database_damaged)
 bxc("sign, half loaded" 1 init --db "${DB}" ${PW} --cn "New Root"
