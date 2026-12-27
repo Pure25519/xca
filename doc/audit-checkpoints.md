@@ -194,6 +194,9 @@ upgrade is not opened at all: the open fails with `schema_upgrade_needs_password
 stays byte for byte as it was, because the upgrade and the audit baseline would write. The legacy
 `optionflags` row of old databases is likewise converted only after the verified unlock.
 
+`database.reindex` (BTD-372) records a repair of damaged indexes, see "Damaged indexes and
+triggers".
+
 `database.rows_skipped` (BTD-209) is written after the verified unlock when the set of unreadable rows
 the open left out differs from the set of the newest such entry (BTD-221). It carries `count`,
 `skipped_items` (`key:3,template:7`, sorted) and `warning=rows_skipped`; the sets are compared as
@@ -308,6 +311,50 @@ anything is renewed. A deleted row, or one changed to another CA, serial or reas
 certificate whose serial is spelled differently in the table, or whose issuer column is empty since
 its generation of the CA was deleted, is shown as revoked but listed as `valid`. The certificate of
 a damaged row may be shown as not revoked and is then listed as `valid`, too.
+
+## Damaged indexes and triggers (BTD-372)
+
+At every opening of an SQLite database each table is checked (`PRAGMA integrity_check`) and the
+schema must hold no trigger and nothing but a table under the name of one of the program's tables.
+
+| Code | Meaning |
+|---|---|
+| `database_index_damaged` | an index says something else than its table, or a trigger is in the file |
+| `database_index_unchecked` | the check could not run (another program held the database, or an I/O error) |
+
+With the verified password, a writable file and no audit check, XCA rebuilds the damaged indexes
+(`REINDEX`), checks every table and the whole file again and keeps the result only if all of it is
+clean. It then warns `database_reindexed`, names the CAs whose latest CRL lacks a revocation and
+writes the audit entry `database.reindex` with `tables` and `findings`. A database of an older
+schema is copied first; while a finding is left it is not upgraded at all.
+
+A database with a finding that stays opens with the warning. Keys, exports and lists keep working.
+While it stays:
+
+- no certificate, request or CRL is signed if the finding concerns a table that decides what is
+  signed (`certs`, `x509super`, `authority`, `revocations`, `private_keys`, `tokens`, `settings`;
+  for certificates also `policies`, `profiles`, `issued_profiles`)
+- nothing can be deleted, no filter column, issuer state or key re-encryption is written, and the
+  file is not vacuumed
+- `xca-server` does not start
+
+What another program commits while the database is open is checked before the next signature.
+
+Repair by hand, with the database closed everywhere and a copy of the file:
+
+- a trigger: `sqlite3 pki.xdb 'DROP TRIGGER "name"'`, with the name of the warning
+- a duplicate that `REINDEX` refuses (`UNIQUE constraint failed: <table>.<columns>`): list the rows
+  with `SELECT rowid, * FROM <table> NOT INDEXED ORDER BY <columns>`, delete the wrong one with
+  `DELETE FROM <table> NOT INDEXED WHERE rowid = <number>` and open the database with its password
+- anything else: restore a backup
+
+`--audit-verify` checks the tables, too, and repairs nothing: a finding makes the report not ok
+(`reason` `database_index` unless the log itself is broken), `index_findings` holds the first ten as
+`table: message` and `index_findings_total` their number. A check that cannot run is an error of the
+verification. An audit check writes nothing to the database.
+
+Not covered: what the indexes say is compared with the tables, not the tables with anything else. A
+deleted or changed row stays deleted or changed; the revocations are compared by `--audit-verify`.
 
 When a read of the items stops with an SQL error, XCA reports it and signs no certificate, request or
 CRL until the database is opened again; audit checkpoints are still signed. A row that only does not

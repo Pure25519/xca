@@ -521,6 +521,9 @@ export password, PKCS#12 included; `--interactive` asks for a new password twice
   with a new key the result carries the warning `predecessor_key_compromised`. While a row of the
   revocations table cannot be read no certificate is renewed with its own key (`database_damaged`,
   see `doc/audit-checkpoints.md`).
+- Every command that signs also needs undamaged indexes and no trigger in the database
+  (`database_index_damaged`, `database_index_unchecked`, BTD-372); the opening repairs a damaged
+  index where it can and warns `database_reindexed`. See `doc/audit-checkpoints.md`.
 - Only a certificate whose signature verifies with the key of its issuer is renewed or re-keyed
   (`signature_not_verified`, BTD-344). One that cannot be checked (signature that is no valid
   encoding, algorithm this build has disabled or cannot compute) stays listed under the issuer it
