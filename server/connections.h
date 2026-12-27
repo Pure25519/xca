@@ -89,6 +89,8 @@
  *          that is not a number, or a line that ends without CR
  *     411  a Transfer-Encoding
  *     413  a Content-Length over limits.payload_max_bytes
+ *   What the client still sends is read and forgotten until it closes its
+ *   side or the request ends at its deadline, so that it gets the answer.
  *   "Expect: 100-continue" is answered when the header is there.
  *   No connection has proved anything: on EST anybody can make a client
  *   certificate, so it neither keeps its connection from being closed for a
@@ -139,13 +141,18 @@ class ListenerServer : public httplib::Server
 	/* In a handler: whether the request waited longer than
 	 * limits.job_timeout_s for its share of the workers */
 	static bool waitedTooLong();
+	/* The requests that have arrived and wait for the share of their
+	 * client; only while the server runs */
+	size_t waitingRequests() const;
 
   protected:
 	ListenerServer(Listener listener, const Limits &limits,
 			TlsContext context);
 	/* New connections get context from now on, also while the server
-	 * runs; those that are open keep the one they have. Any thread */
-	void setContext(TlsContext context);
+	 * runs; those that are open keep the one they have. Without one
+	 * (makeTlsContext() has failed) nothing changes, and it is false. Any
+	 * thread */
+	bool setContext(TlsContext context);
 
   private:
 	class Connection;

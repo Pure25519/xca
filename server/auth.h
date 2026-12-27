@@ -229,7 +229,10 @@ Access authorize(const Identity &identity, const Operation &op,
 class DeniedEvent
 {
   public:
-	Listener listener{};
+	/* no default: it decides whose limit the refusal uses up */
+	explicit DeniedEvent(Listener l) : listener(l) { }
+
+	Listener listener;
 	/* empty: the channel default (the server's user) */
 	QString actor{};
 	/* tls_handshake_failed, unauthenticated or forbidden */

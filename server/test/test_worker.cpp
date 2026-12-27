@@ -78,9 +78,9 @@ class SlowJob
 	}
 };
 
-DeniedEvent refusal(const QString &peer)
+DeniedEvent refusal(const QString &peer, Listener listener = Listener::rest)
 {
-	DeniedEvent e;
+	DeniedEvent e(listener);
 	e.errorCode = "tls_handshake_failed";
 	e.objectType = "connection";
 	e.params["peer_address"] = peer;
@@ -241,14 +241,12 @@ void test_worker::listenersAreLimitedApart()
 	Config c = config(100);
 	AuthAudit audit(worker, c);
 	Stderr err;
-	DeniedEvent est = refusal("10.0.0.1");
-	est.listener = Listener::est;
 	for (int i = 0; i < 5; i++)
-		audit.denied(est);
+		audit.denied(refusal("10.0.0.1", Listener::est));
 	QCOMPARE(err.text().count("(tls_handshake_failed)"), 1);
 	audit.denied(refusal("10.0.0.1"));
 	QCOMPARE(err.text().count("(tls_handshake_failed)"), 2);
-	/* one summary, of EST */
+	/* one summary: REST has nothing to sum up */
 	audit.tick(DeniedLimit::Clock::now() + DeniedLimit::window * 2);
 	worker.call([]() { return QJsonObject(); });
 	QCOMPARE(err.text().count("(rate_limited)"), 1);

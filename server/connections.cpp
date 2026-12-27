@@ -211,6 +211,8 @@ class ListenerServer::Connection
 	 * request, or the status that answers it without its body */
 	size_t need{};
 	int refusal{};
+	/* the refusal is sent; what still comes is read and forgotten */
+	bool refused{};
 
 	bool hasBuffered() const { return offset < buffer.size(); }
 
@@ -559,6 +561,15 @@ class ListenerServer::Front final : public httplib::TaskQueue
 		park(std::move(c));
 	}
 
+	size_t waitingRequests()
+	{
+		std::lock_guard<std::mutex> lock(mutex);
+		return size_t(std::count_if(ready.begin(), ready.end(),
+			[](const std::unique_ptr<Connection> &c) {
+				return c->whole;
+			}));
+	}
+
   private:
 	using Held = std::list<std::unique_ptr<Connection>>;
 
@@ -892,8 +903,12 @@ class ListenerServer::Front final : public httplib::TaskQueue
 			if (!c.need) {
 				c.scanned = c.buffer.size() < 3 ? 0 :
 						c.buffer.size() - 3;
-				if (c.buffer.size() > headerCap)
-					return gone;
+				if (c.buffer.size() > headerCap) {
+					if (rest)
+						return gone;
+					c.refusal = 431;
+					return complete;
+				}
 			}
 			char data[4096];
 			short want;
@@ -920,8 +935,8 @@ class ListenerServer::Front final : public httplib::TaskQueue
 		bool expects = false, coded = false, bad = false;
 		std::string length;
 		int lengths = 0;
-		bool http10 = false;
-		for (size_t pos = 0, line = 0; pos < size; line++) {
+		bool first = true, http10 = false;
+		for (size_t pos = 0; pos < size;) {
 			size_t lf = c.buffer.find('\n', pos);
 			std::string s = c.buffer.substr(pos, lf - pos);
 			pos = lf + 1;
@@ -935,7 +950,9 @@ class ListenerServer::Front final : public httplib::TaskQueue
 			std::transform(s.begin(), s.end(), s.begin(),
 				[](unsigned char ch) {
 					return char(std::tolower(ch)); });
-			if (line == 0) {
+			if (first) {
+				/* the parser skips an empty line before it */
+				first = s.empty();
 				http10 = s.size() >= 9 && !s.compare(
 					s.size() - 9, 9, " http/1.0");
 				continue;
@@ -989,6 +1006,44 @@ class ListenerServer::Front final : public httplib::TaskQueue
 				ssize_t(text.size());
 	}
 
+	/* on a worker: answers from the header and ends the connection. With
+	 * unread bytes a close would reset it, and a client that still sends
+	 * its body might never see the answer. So only this side is closed,
+	 * and the gate waits for the peer to do the same, no longer than the
+	 * deadline of the request. It stays evictable */
+	void refuse(std::unique_ptr<Connection> c)
+	{
+		if (!c->refused) {
+			c->refused = true;
+			c->buffer = std::string();
+			if (!sendNow(*c, "HTTP/1.1 " +
+				std::to_string(c->refusal) + " " +
+				httplib::status_message(c->refusal) +
+				"\r\nConnection: close\r\n"
+				"Content-Length: 0\r\n\r\n")) {
+				drop(std::move(c));
+				return;
+			}
+			if (c->ssl) {
+				ERR_clear_error();
+				SSL_shutdown(c->ssl);
+				ERR_clear_error();
+			}
+			::shutdown(c->fd, SHUT_WR);
+			c->events = POLLIN;
+		}
+		/* the bytes of TLS as they are; not for long at a time */
+		char data[4096];
+		ssize_t n = 1;
+		for (int i = 0; i < 16 && n > 0; i++)
+			n = ::recv(c->fd, data, sizeof data, 0);
+		if (n > 0 || (n < 0 && (errno == EAGAIN ||
+				errno == EWOULDBLOCK || errno == EINTR)))
+			park(std::move(c));
+		else
+			drop(std::move(c));
+	}
+
 	static std::string clientOf(X509 *cert, const std::string &group)
 	{
 		unsigned char md[EVP_MAX_MD_SIZE];
@@ -1018,6 +1073,10 @@ class ListenerServer::Front final : public httplib::TaskQueue
 	 * its client has a share left */
 	void serve(std::unique_ptr<Connection> c)
 	{
+		if (c->refused) {
+			refuse(std::move(c));
+			return;
+		}
 		Collected got = collect(*c);
 		if (got == incomplete) {
 			park(std::move(c));
@@ -1028,11 +1087,7 @@ class ListenerServer::Front final : public httplib::TaskQueue
 			return;
 		}
 		if (c->refusal) {
-			sendNow(*c, "HTTP/1.1 " + std::to_string(c->refusal) +
-				" " + httplib::status_message(c->refusal) +
-				"\r\nConnection: close\r\n"
-				"Content-Length: 0\r\n\r\n");
-			drop(std::move(c));
+			refuse(std::move(c));
 			return;
 		}
 		bool counted = !rest || !isHealth(*c) || !writable(c->fd);
@@ -1180,11 +1235,19 @@ bool ListenerServer::is_valid() const
 	return (ctx || kind == Listener::http) && httplib::Server::is_valid();
 }
 
-void ListenerServer::setContext(TlsContext context)
+bool ListenerServer::setContext(TlsContext context)
 {
+	if (!context)
+		return false;
 	/* the old one is freed after the lock is released */
 	std::lock_guard<std::mutex> lock(ctxMutex);
 	ctx.swap(context);
+	return true;
+}
+
+size_t ListenerServer::waitingRequests() const
+{
+	return front ? front->waitingRequests() : 0;
 }
 
 SSL *ListenerServer::newSession(int fd)

@@ -24,6 +24,7 @@
 #include <openssl/pem.h>
 #include <openssl/x509v3.h>
 
+#include <QDeadlineTimer>
 #include <QTemporaryDir>
 #include <QTest>
 
@@ -166,7 +167,7 @@ class Client
 
 	/* the handshake, and for TLS 1.3 only the client's half of it */
 	bool tls(const TestCert *id = nullptr, int version = TLS1_3_VERSION,
-			SSL_SESSION *session = nullptr)
+			SSL_SESSION *session = nullptr, bool verify = false)
 	{
 		ctx = SSL_CTX_new(TLS_client_method());
 		SSL_CTX_set_min_proto_version(ctx, version);
@@ -174,6 +175,9 @@ class Client
 		if (id && (SSL_CTX_use_certificate(ctx, id->cert) != 1 ||
 			   SSL_CTX_use_PrivateKey(ctx, id->key) != 1))
 			return false;
+		/* it trusts nobody, so it sends an alert */
+		if (verify)
+			SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, nullptr);
 		ssl = SSL_new(ctx);
 		SSL_set_fd(ssl, fd);
 		if (session)
@@ -358,7 +362,10 @@ class test_listeners: public QObject
 	void initTestCase();
 	void refusedFromTheHeader_data();
 	void refusedFromTheHeader();
+	void refusedWhileItSends_data();
+	void refusedWhileItSends();
 	void bodyByteByByte();
+	void stopWithHalfARequest();
 	void expectContinue();
 	void pipelined();
 	void strangersDoNotKeepOthersOut();
@@ -366,6 +373,7 @@ class test_listeners: public QObject
 	void anyClientCertificate_data();
 	void anyClientCertificate();
 	void resumptionWouldBeSeen();
+	void refusalNamesTheListener();
 	void contextNeedsItsKey();
 	void newContextWhileClientsConnect();
 };
@@ -428,6 +436,8 @@ void test_listeners::refusedFromTheHeader_data()
 		"Content-Length : 5\r\n") << 400;
 	QTest::newRow("long header") << QByteArray(
 		"X-A: " + QByteArray(8200, 'a') + "\r\n") << 431;
+	QTest::newRow("header without an end in sight") << QByteArray(
+		"X-A: " + QByteArray(100000, 'a') + "\r\n") << 431;
 }
 
 /* the answer comes without the body, while other requests run on every
@@ -462,6 +472,47 @@ void test_listeners::refusedFromTheHeader()
 		QCOMPARE(b->answer(&body), 200);
 		QCOMPARE(body, QByteArray("job"));
 	}
+}
+
+void test_listeners::refusedWhileItSends_data()
+{
+	QTest::addColumn<bool>("tls");
+	QTest::addColumn<QByteArray>("line");
+	QTest::addColumn<int>("status");
+
+	for (bool tls : { false, true }) {
+		const char *t = tls ? "EST" : "HTTP";
+		QTest::newRow(qPrintable(QString("%1, too long").arg(t))) <<
+			tls << QByteArray("Content-Length: 8000000\r\n") <<
+			413;
+		QTest::newRow(qPrintable(QString("%1, chunked").arg(t))) <<
+			tls << QByteArray("Transfer-Encoding: chunked\r\n") <<
+			411;
+	}
+}
+
+/* the client sends all of its body, more than any socket buffer holds, and
+ * then finds the answer: the connection is not reset under it */
+void test_listeners::refusedWhileItSends()
+{
+	QFETCH(bool, tls);
+	QFETCH(QByteArray, line);
+	QFETCH(int, status);
+	std::unique_ptr<httplib::Server> srv;
+	if (tls)
+		srv.reset(new EstServer(testLimits(), context("server-a")));
+	else
+		srv.reset(new HttpServer(testLimits()));
+	Running run(*srv);
+	Client c(run.port, 2);
+	QVERIFY(!tls || c.tls());
+	QVERIFY(c.send("POST /echo HTTP/1.1\r\nHost: x\r\n" + line + "\r\n"));
+	const QByteArray part(100000, 'b');
+	for (int i = 0; i < 80; i++)
+		QVERIFY2(c.send(part), qPrintable(QString::number(i)));
+	QCOMPARE(c.answer(), status);
+	QVERIFY(c.ended());
+	QCOMPARE(run.routed.load(), 0);
 }
 
 /* bodies that come a byte at a time, more than there are workers, from three
@@ -499,6 +550,20 @@ void test_listeners::bodyByteByByte()
 	Running shortRun(shortSrv);
 	Client c(shortRun.port, 2);
 	QVERIFY(c.send(post("/echo", body).chopped(1)));
+	QVERIFY(c.ended());
+}
+
+/* a stop does not wait for the rest of a request */
+void test_listeners::stopWithHalfARequest()
+{
+	HttpServer srv(testLimits());
+	std::unique_ptr<Running> run(new Running(srv));
+	Client c(run->port, 2);
+	QVERIFY(c.send(post("/echo", "0123456789",
+				"Expect: 100-continue\r\n").chopped(10)));
+	QCOMPARE(c.header(), QByteArray("HTTP/1.1 100 Continue\r\n\r\n"));
+	QVERIFY(c.send("01234"));
+	run.reset();
 	QVERIFY(c.ended());
 }
 
@@ -587,8 +652,10 @@ void test_listeners::wholeRequestsDuringALongJob()
 		QVERIFY(flood.back()->send(post("/slow", "job")));
 	}
 	QVERIFY(run.waitForSlow(2));
-	/* the last one has its whole request at the server */
-	QTest::qWait(6000);
+	/* all the others are there, and then wait for too long */
+	QVERIFY(QTest::qWaitFor([&srv]() {
+			return srv.waitingRequests() == 18; }, timeoutMs));
+	QTest::qWait(4500);
 	for (int i = 0; i < 180; i++) {
 		Client c(run.port, 2);
 		QVERIFY(!c.tls());
@@ -702,6 +769,28 @@ void test_listeners::resumptionWouldBeSeen()
 	}
 }
 
+/* a client that breaks off the handshake on EST is reported as one of EST */
+void test_listeners::refusalNamesTheListener()
+{
+	std::atomic<int> est{ 0 }, others{ 0 };
+	setRefusalHook([&est, &others](const HandshakeRefusal &r) {
+		(r.listener == Listener::est ? est : others)++;
+	});
+	{
+		EstServer srv(testLimits(), context("server-a"));
+		Running run(srv);
+		Client c(run.port, 2);
+		bool connected = c.tls(nullptr, TLS1_3_VERSION, nullptr, true);
+		bool reported = QTest::qWaitFor([&est, &others]() {
+					return est + others > 0; }, timeoutMs);
+		QVERIFY(!connected);
+		QVERIFY(reported);
+	}
+	setRefusalHook(nullptr);
+	QCOMPARE(est.load(), 1);
+	QCOMPARE(others.load(), 0);
+}
+
 /* a certificate and a key that do not belong together, with the pointer */
 void test_listeners::contextNeedsItsKey()
 {
@@ -740,14 +829,20 @@ void test_listeners::newContextWhileClientsConnect()
 				(ok ? served : failed)++;
 			}
 		});
-	for (int i = 0; i < 300; i++) {
+	/* however slow the clients are */
+	QDeadlineTimer end(timeoutMs);
+	for (int i = 0; i < 300 || (served <= 20 && !end.hasExpired()); i++) {
 		srv.setContext(context(i % 2 ? "server-a" : "server-b"));
 		std::this_thread::sleep_for(std::chrono::milliseconds(2));
 	}
-	srv.setContext(context("server-b"));
+	bool replaced = srv.setContext(context("server-b"));
+	/* none is no context: the server keeps the one it has */
+	bool emptied = srv.setContext(nullptr);
 	stop = true;
 	for (std::thread &t : clients)
 		t.join();
+	QVERIFY(replaced);
+	QVERIFY(!emptied);
 	QCOMPARE(failed.load(), 0);
 	QVERIFY(served > 20);
 

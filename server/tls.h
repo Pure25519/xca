@@ -174,7 +174,7 @@ QString revocationReason(int code);
 
 /* Sets up ctx for config (keyPassword: the secret of tls.key_password or
  * empty) and the client CAs; false with the JSON pointer and the message of
- * the member at fault. Before any connection. */
+ * the member at fault. Before the first connection with ctx. */
 bool setupTls(SSL_CTX *ctx, const Config &config, const ClientCas &cas,
 		const Passwd &keyPassword, QString *pointer, QString *message);
 /* The same for the EST listener: its certificate chain and key; the pointers
