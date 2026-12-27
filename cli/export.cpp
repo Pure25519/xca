@@ -392,7 +392,18 @@ static pki_crl *trustListCrl(CommandContext &ctx, pki_x509 *ca,
 	bool canIssue = key && !key->isPubKey() && !o.has("no-reissue");
 	QString trigger;
 
-	QString reason = policy.reissueReason(ca, crl, now);
+	/* a damaged revocation row: see doc/audit-checkpoints.md. Checked
+	 * here, not in reissueReason(), which sign and renew ask too */
+	QString reason;
+	try {
+		if (crl)
+			IssuerState::refuseDamagedRows();
+		reason = policy.reissueReason(ca, crl, now);
+	} catch (serviceError &err) {
+		if (err.code != "database_damaged")
+			throw;
+		reason = "incomplete";
+	}
 	if (canIssue && !reason.isEmpty()) {
 		trigger = reason;
 		crl = issueCrl(ctx, ca, policy, trigger, QDateTime(), false);

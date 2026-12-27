@@ -539,8 +539,8 @@ IssuanceSpec RenewalSpec::issuanceSpec() const
 	SQL_PREPARE(q, "SELECT profile, version FROM issued_profiles "
 			"WHERE item=?");
 	q.bindValue(0, predecessor->getSqlItemId());
-	q.exec();
-	if (q.first() && !q.value(0).isNull()) {
+	execOrThrow(q);
+	if (nextOrThrow(q) && !q.value(0).isNull()) {
 		spec.profile = q.value(0).toString();
 		spec.profileVersion = q.value(1).toInt();
 		Profile profile = Profile::fromJson(ProfileStore::show(

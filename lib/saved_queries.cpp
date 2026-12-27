@@ -186,7 +186,7 @@ QList<Query> list(QStringList *unreadable)
 	if (q.lastError().isValid())
 		throw serviceError("database_error", q.lastError().text());
 	QList<Query> out;
-	while (q.next()) {
+	while (nextOrThrow(q, "saved queries")) {
 		try {
 			out << fromRow(q);
 		} catch (serviceError &e) {
@@ -201,6 +201,11 @@ QList<Query> list(QStringList *unreadable)
 Query get(const QString &name)
 {
 	return fromRow(select(name));
+}
+
+QString collectionOf(const QString &name)
+{
+	return select(name).value(1).toString();
 }
 
 }

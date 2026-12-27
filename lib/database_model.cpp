@@ -59,6 +59,37 @@ bool database_model::create_remote_tables = false;
 bool database_model::token_libraries = true;
 bool database_model::open_without_password = false;
 bool database_model::read_only = false;
+bool database_model::load_incomplete = false;
+
+/* of the first failed load, until reportLoadFailure() has shown it */
+static QString unreportedLoadFailure;
+
+void database_model::loadFailed(const QString &reason)
+{
+	qWarning() << "Items could not be loaded:" << reason;
+	if (!load_incomplete)
+		unreportedLoadFailure = reason;
+	load_incomplete = true;
+}
+
+void database_model::reportLoadFailure()
+{
+	QString reason;
+	reason.swap(unreportedLoadFailure);
+	if (load_incomplete && !reason.isEmpty())
+		XCA_WARN(tr("Items of the database could not be loaded: %1\n"
+			"Nothing is signed until the database is opened "
+			"again. Repair the database or restore a backup.")
+			.arg(reason));
+}
+
+void database_model::refuseIncomplete()
+{
+	if (load_incomplete)
+		throw serviceError("database_damaged", tr(
+			"Items of the database could not be loaded: nothing "
+			"is signed. Repair the database or restore a backup"));
+}
 
 /* Whether this connection may write (BTD-214). SQLite takes the write
  * lock with BEGIN IMMEDIATE, which a read-only file still grants, so a
@@ -137,8 +168,8 @@ static unsigned bxcSchemaVersion()
 	XSqlQuery q;
 
 	SQL_PREPARE(q, "SELECT value FROM settings WHERE key_='bxc_schema'");
-	q.exec();
-	return q.next() ? q.value(0).toUInt() : 0;
+	execOrThrow(q);
+	return nextOrThrow(q) ? q.value(0).toUInt() : 0;
 }
 
 /* The data of an open file on the disk; the reason if that fails */
@@ -535,6 +566,7 @@ database_model::database_model(const QString &name, const Passwd &pass)
 	QSqlError err;
 
 	read_only = false;
+	load_incomplete = false;
 #ifndef APPSTORE_COMPLIANT
 	dbName = name;
 #else
@@ -671,6 +703,7 @@ database_model::database_model(const QString &name, const Passwd &pass)
 			CrlPolicy::adoptOld();
 		reportSkippedRows(ServiceContext::processPasswordVerified &&
 				  !read_only);
+		reportLoadFailure();
 
 		foreach(db_base *m, models) {
 			Q_CHECK_PTR(m);
@@ -700,6 +733,7 @@ database_model::database_model(const QString &name, const Passwd &pass)
 		pki_base::freeUnstored();
 		DbTransaction::setHasTransaction(false);
 		read_only = false;
+		load_incomplete = false;
 		QString connName = QSqlDatabase::database().connectionName();
 		QSqlDatabase::database().close();
 		endKeySession();
@@ -923,6 +957,7 @@ database_model::~database_model()
 	 * xca#68): begin() would run on the removed connection */
 	DbTransaction::setHasTransaction(false);
 	read_only = false;
+	load_incomplete = false;
 	if (!QSqlDatabase::database().isOpen()) {
 		endKeySession();
 		QSqlDatabase::removeDatabase(connName);

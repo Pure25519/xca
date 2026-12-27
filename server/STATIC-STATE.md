@@ -1,8 +1,8 @@
 # xca-server: process-global and static state of lib/ (BTD-154)
 
 xca-server runs every call into `lib/` on one DB worker thread (`server/worker.h`). The HTTP pool threads of
-cpp-httplib parse, authenticate (peer certificate SHA-256), queue a job and wait for its result; they never
-call into `lib/`. This file is the review list of the process-global and static state in `lib/`. Each item is
+cpp-httplib parse, authenticate (peer certificate SHA-256), queue a job and wait for its result; they do not
+use the state of `lib/` (the call of BTD-162 below reads a constant). This file is the review list of the process-global and static state in `lib/`. Each item is
 marked:
 
 - **worker only**: only touched on the DB worker, so one thread uses it, as in the single-threaded GUI and CLI.
@@ -46,7 +46,7 @@ Constants (`static const`, `constexpr`, the action names of `AuditLog`) are immu
 |---|---|---|
 | `Database` (`xca_db`) | `lib/database_model.cpp` | worker only: opened, used and closed on the worker |
 | `Store` (`pki_lookup`) | `lib/pki_base.cpp` | worker only |
-| `database_model::open_without_password`, `refuse_schema_upgrade`, `read_only`, `token_libraries` | `lib/database_model.h` | worker only |
+| `database_model::open_without_password`, `refuse_schema_upgrade`, `read_only`, `token_libraries`, `load_incomplete`, the file-scope `unreportedLoadFailure` | `lib/database_model.h`, `lib/database_model.cpp` | worker only |
 | `ServiceContext::processChannel`, `processPasswordVerified` | `lib/audit.h` | worker only: set to `rest` and by the open on the worker; the request threads build no `ServiceContext`, the job does |
 | `AuditFailureCapture::current`, `checkpointNotices`, `failedCheckpointHead`, `lostEntries` | `lib/audit.*` | worker only |
 | `skippedRows` | `lib/db_base.cpp` | worker only |
@@ -129,6 +129,12 @@ on a volume of one host (one Docker host for the container).
 | Refusal hook of the TLS layer | `server/tls.cpp` | set before `listen_after_bind()`, cleared after it returned; read-only while connections run |
 | `current` (identity of the request between pre-routing and route) | `server/routes.cpp` | `thread_local`: per pool thread, one request at a time |
 | `PwDialogHeadless::readSource()` (the API keys, `tls.key_password`) | `lib/PwDialogCore.cpp` | at the start before the threads, and in the reload job on the DB worker; never on a request thread |
+
+## Calls into `lib/` from a request thread (BTD-162)
+
+| Call | Where | Status |
+|---|---|---|
+| `InventoryFilter::allFields()` | `server/routes.cpp`, `listFilter()` | thread-safe: reads a constant map, initialised once by C++ (function-local `static const`); the values of the filter are parsed on the DB worker |
 
 ## Server state of BTD-163 (health listener and metrics)
 

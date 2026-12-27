@@ -100,10 +100,6 @@ QString canonicalSubject(const QString &text)
 	} catch (serviceError &e) {
 		bad(e.getString());
 	}
-	/* escapes make it longer; a saved query has to read it again */
-	if (dn.size() > maxText)
-		bad(QObject::tr("subject is longer than %1 characters")
-			.arg(maxText));
 	return dn;
 }
 
@@ -258,10 +254,11 @@ void certificateSql(const QJsonObject &f, qint64 now, Sql &s)
 		/* a reader does not complete the generations of an issuer */
 		QList<qint64> elsewhere = IssuerState::revokedElsewhere();
 		const QString revoked = QString("(EXISTS (SELECT 1 FROM "
-			"revocations r WHERE r.caId = c.issuer AND "
+			"%2 r WHERE r.caId = c.issuer AND "
 			"r.serial = c.serial)%1)").arg(elsewhere.isEmpty() ?
 			QString() : QString(" OR c.item IN (%1)")
-				.arg(idList(elsewhere)));
+				.arg(idList(elsewhere)),
+			IssuerState::searchableTable());
 		QStringList any;
 		QList<QVariant> av;
 		for (const QJsonValue &st : f["status"].toArray()) {
@@ -404,6 +401,11 @@ InventoryFilter InventoryFilter::fromJson(const QString &collection,
 				f.fields[field] = canonicalSan(v.toString());
 			else
 				f.fields[field] = CertIndex::withoutNul(v.toString());
+			/* escapes make it longer; a saved query has to read
+			 * it again */
+			if (f.fields[field].toString().size() > maxText)
+				bad(QObject::tr("%1 is longer than %2 characters")
+					.arg(field).arg(maxText));
 			break;
 		case Bits:
 			if (!v.isDouble() || v.toDouble() != double(v.toInt()) ||
@@ -521,7 +523,7 @@ QList<qint64> InventoryFilter::page(qint64 after, int limit,
 		if (!q.exec())
 			throw serviceError("database_error", q.lastError().text());
 		int rows = 0;
-		while (q.next()) {
+		while (nextOrThrow(q, "list")) {
 			rows++;
 			cursor = q.value(0).toLongLong();
 			if (inMemory && !matchesObject(collection, fields, cursor))

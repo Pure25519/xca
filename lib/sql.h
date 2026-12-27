@@ -172,4 +172,9 @@ void execOrThrow(XSqlQuery &q, const QString &what = QString());
  * "while (q.next())" like the end of the rows (BTD-156) */
 bool nextOrThrow(XSqlQuery &q, const QString &what = QString());
 
+/* Appended to a table name: SQLite reads the table itself. In a changed file
+ * the content of an index can differ from the table and from its own text
+ * (BTD-156, BTD-371). Empty for the other databases. */
+QString noIndex();
+
 #endif

@@ -164,7 +164,7 @@ QSqlError pki_x509::deleteSqlData()
 		<< "DELETE FROM certs WHERE item=?"
 		<< "DELETE FROM authority WHERE item=?"
 		<< "UPDATE certs SET issuer=NULL WHERE issuer=?"
-		<< "DELETE FROM revocations WHERE caId=?"
+		<< "DELETE FROM revocations" + noIndex() + " WHERE caId=?"
 		<< "DELETE FROM takeys WHERE item=?"
 		<< "DELETE FROM renewals WHERE item=?"
 		<< "DELETE FROM cert_index WHERE item=?"
@@ -299,8 +299,8 @@ pki_x509 *pki_x509::searchIssuer() const
 		"JOIN certs ON certs.item = x509super.item "
 		"WHERE certs.ca=1 AND x509super.subj_hash=?");
 	q.bindValue(0, hash);
-	q.exec();
-	while (q.next()) {
+	execOrThrow(q);
+	while (nextOrThrow(q)) {
 		pki_x509 *an_issuer = Store.lookupPki<pki_x509>(q.value(0));
 		/* a CA row left out on open (BTD-95) is not in the store:
 		 * check before the debug output reads it */

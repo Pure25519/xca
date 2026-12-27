@@ -7,6 +7,7 @@
 #ifndef __SERVICETESTCASE_H
 #define __SERVICETESTCASE_H
 
+#include <functional>
 #include <QCoreApplication>
 #include <QList>
 #include <QObject>
@@ -104,6 +105,9 @@ class StrictWarning : public xcaWarning_i
 			const QString &msg);
 
   public:
+	/* called at the moment of every message, before it is matched */
+	std::function<void()> onMessage{};
+
 	~StrictWarning();
 	void expectQuestion(bool answer);
 	void expectMessage(const QString &substring);

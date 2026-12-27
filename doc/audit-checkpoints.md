@@ -282,6 +282,23 @@ report cannot tell the cause: a time without the password, deleted checkpoints, 
 before BTD-351 also a bulk writer or, before BTD-133, an interval above 100. Entries counted in
 `own_entries` are no gap.
 
+`--audit-verify` compares the audit log, the audit keys and the revocations only. Changed rows of
+policies, profiles, assignments, settings and certificates are not reported.
+
+The revocations are read from the table itself, not through an index (BTD-371). A row that XCA cannot
+have written (`caId` not an integer, or `serial` not a hexadecimal text with an optional minus sign)
+is a mismatch of the field `row`. While it exists no CRL is created and no stored CRL is handed out
+in a trust list (`database_damaged`). A command that has to create a CRL (`init`, `bootstrap`,
+`revoke`, `crl`, or `sign` and `renew` when the CRL is due or lacks an entry) fails as a whole;
+otherwise certificates are still issued. Repair the database or restore a backup.
+
+When a read of the items stops with an SQL error, XCA reports it and signs no certificate, request or
+CRL until the database is opened again; audit checkpoints are still signed. A row that only does not
+decode is left out and reported (BTD-95); that is no load failure.
+
+Known limit until BTD-372: a certificate whose own revocation row is damaged is shown as not revoked,
+and its renewal with the same key is not refused.
+
 Remaining limits, for someone who can write the database file (the pins of the next section find the
 first three):
 

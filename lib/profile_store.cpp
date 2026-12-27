@@ -111,9 +111,8 @@ static void fitsAssignedCas(const QJsonObject &profile)
 	SQL_PREPARE(q, "SELECT owner FROM assignments WHERE owner_type='ca' "
 			"AND kind='profile' AND name=?");
 	q.bindValue(0, profile["id"].toString());
-	q.exec();
-	throwOnError(q);
-	while (q.next()) {
+	execOrThrow(q);
+	while (nextOrThrow(q)) {
 		pki_x509 *ca = Store.lookupPki<pki_x509>(q.value(0));
 		if (ca)
 			signatureFits(profile, ca);
@@ -261,7 +260,7 @@ void ProfileStore::remove(const ServiceContext &ctx, const QString &kind,
 		q.exec();
 		throwOnError(q);
 		int used = 0;
-		while (q.next()) {
+		while (nextOrThrow(q)) {
 			used += kind == "profile" ? q.value(0).toInt() :
 				q.value(0).toString().split(',').contains(name);
 		}
@@ -454,9 +453,8 @@ static QStringList assignedTo(const QString &ownerType, const QString &owner,
 	q.bindValue(0, ownerType);
 	q.bindValue(1, owner);
 	q.bindValue(2, kind);
-	q.exec();
-	throwOnError(q);
-	while (q.next())
+	execOrThrow(q);
+	while (nextOrThrow(q))
 		names << q.value(0).toString();
 	return names;
 }

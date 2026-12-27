@@ -7,6 +7,7 @@
 
 
 #include "db_key.h"
+#include "database_model.h"
 #include "pki_evp.h"
 
 #include "pki_scard.h"
@@ -87,12 +88,16 @@ QList<pki_key *> db_key::getUnusedKeys()
 void db_key::remFromCont(pki_base *pki)
 {
 	db_base::remFromCont(pki);
-	XSqlQuery q;
 
-	QList<pki_x509super*> items = Store.sqlSELECTpki<pki_x509super>(
-		"SELECT item FROM x509super WHERE pkey is NULL");
-	foreach(pki_x509super *x509s, items) {
-		x509s->setRefKey(NULL);
+	/* memory only, after a commit or in a rollback: nothing is thrown */
+	try {
+		QList<pki_x509super*> items = Store.sqlSELECTpki<pki_x509super>(
+			"SELECT item FROM x509super WHERE pkey is NULL");
+		foreach(pki_x509super *x509s, items) {
+			x509s->setRefKey(NULL);
+		}
+	} catch (errorEx &ex) {
+		database_model::loadFailed(ex.getString());
 	}
 	/* "UPDATE x509super SET pkey=NULL WHERE pkey=?" done in
 	 * pki->deleteSqlData() */
@@ -449,7 +454,15 @@ void db_key::updateKeyEncryptionScheme()
 		return;
 
 	QList<pki_evp *> privates, withOwnPassword;
-	privates = Store.sqlSELECTpki<pki_evp>("SELECT item from private_keys");
+	/* at the open: an unreadable list is left for the next one, the
+	 * database still opens */
+	try {
+		privates = Store.sqlSELECTpki<pki_evp>(
+				"SELECT item from private_keys");
+	} catch (errorEx &ex) {
+		database_model::loadFailed(ex.getString());
+		return;
+	}
 
 	qDebug() << "Updating encryption scheme of" << privates.size() << "keys";
 

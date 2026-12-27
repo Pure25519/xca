@@ -54,8 +54,12 @@ void db_x509::loadContainer()
 {
 	db_x509super::loadContainer();
 
-	XSqlQuery q("SELECT item, issuer FROM certs WHERE issuer is NOT NULL");
-	while (q.next()) {
+	XSqlQuery q;
+	try {
+	SQL_PREPARE(q, "SELECT item, issuer FROM certs "
+			"WHERE issuer is NOT NULL");
+	execOrThrow(q);
+	while (nextOrThrow(q)) {
 		pki_base *root = treeItem;
 		pki_x509 *cert = Store.lookupPki<pki_x509>(q.value(0));
 		pki_x509 *issuer = Store.lookupPki<pki_x509>(q.value(1));
@@ -71,6 +75,9 @@ void db_x509::loadContainer()
 			treeItem->takeChild(cert);
 			root->insert(cert);
 		}
+	}
+	} catch (errorEx &ex) {
+		database_model::loadFailed(ex.getString());
 	}
 	emit columnsContentChanged();
 }
@@ -128,7 +135,19 @@ void db_x509::remFromCont(pki_base *pki)
 	while (pki->childCount()) {
 		child = dynamic_cast<pki_x509*>(pki->takeFirst());
 		child->delSigner(dynamic_cast<pki_x509*>(pki));
-		insertChild(child, child->findIssuer());
+		pki_x509 *issuer = nullptr;
+		try {
+			issuer = child->findIssuer();
+		} catch (serviceError &ex) {
+			/* a damaged revocation refuses CRLs, not the rest */
+			if (ex.code != "database_damaged")
+				database_model::loadFailed(ex.getString());
+			else
+				qWarning() << ex.getString();
+		} catch (errorEx &ex) {
+			database_model::loadFailed(ex.getString());
+		}
+		insertChild(child, issuer);
 	}
 	crls->removeSigner(pki);
 }
@@ -373,6 +392,9 @@ a1int db_x509::getUniqueSerial(pki_x509 *signer,
 
 pki_base *db_x509::insert(pki_base *item)
 {
+	/* it may find no CA among what was loaded, and its revocation
+	 * would not reach the table (BTD-371) */
+	database_model::refuseIncomplete();
 	pki_x509 *cert = dynamic_cast<pki_x509 *>(item);
 	pki_x509 *oldcert = dynamic_cast<pki_x509 *>(getByReference(cert));
 	if (oldcert) {
