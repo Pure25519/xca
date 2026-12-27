@@ -19,6 +19,7 @@
 #include <QRegularExpression>
 
 #include "audit.h"
+#include "database_model.h"
 #include "exception.h"
 #include "func.h"
 #include "issuance_checks.h"
@@ -420,6 +421,9 @@ static QList<pki_x509 *> withOldSetting()
 
 void CrlPolicy::adoptOld()
 {
+	/* the newest generation may be the one that is not in memory */
+	if (database_model::load_incomplete)
+		return;
 	try {
 		/* no write lock when there is nothing to do */
 		if (withOldSetting().isEmpty())
@@ -614,6 +618,18 @@ CrlCheck CrlPolicy::check(const pki_x509 *ca, const QDateTime &now)
 			throw;
 		because(err, CrlCheck::blocked);
 		return c;
+	}
+	/* reissueReason() passes over a damaged revocation row, and newCrl()
+	 * refuses it: "not due" would hide a revocation (BTD-371) */
+	if (c.latest) {
+		try {
+			IssuerState::refuseDamagedRows();
+		} catch (serviceError &err) {
+			if (err.code != "database_damaged")
+				throw;
+			because(err, CrlCheck::blocked);
+			return c;
+		}
 	}
 	c.reason = c.policy.reissueReason(ca, c.latest, now);
 	if (!c.latest) {

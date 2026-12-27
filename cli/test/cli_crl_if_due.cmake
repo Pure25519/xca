@@ -3,7 +3,9 @@
 # when nothing was due or all were issued, 1 when a CA got none; a CA that
 # never had a CRL is a warning, with --ca exit code 1. --plan says the same
 # and writes nothing. Two runs at a time issue one CRL. Revocations a
-# faulty version lost are restored before the check. The CRL settings of a
+# faulty version lost are restored before the check. With a damaged row of
+# the revocations no CA is "not due", with items that do not load the
+# command refuses (BTD-371). The CRL settings of a
 # database of an older build are taken over at the first command.
 
 include("${LIB}")
@@ -333,6 +335,49 @@ state(after)
 if(NOT w MATCHES "revocations_incomplete" OR NOT before STREQUAL after)
   fail("plan, incomplete: warnings '${w}', ${before} -> ${after}")
 endif()
+
+# --- a damaged revocation -----------------------------------------------------------------------------
+# no CRL can be issued then; "not due" would hide a revocation (BTD-371)
+file(COPY_FILE "${DB}" "${WORK}/good.xdb")
+bxc("Due before the damage" 0 crl --ca Due --db "${DB}" ${PW}
+    --this-update ${OLD} --allow-stale-crl)
+sql("damage" "UPDATE revocations SET serial = serial || 'Z' WHERE rowid=(SELECT MIN(rowid) FROM revocations)")
+sql("crls" "SELECT COUNT(*), MAX(item) FROM crls")
+set(before "${out}")
+foreach(plan "" "--plan")
+  bxc("damaged row ${plan}" 1 crl --if-due ${plan} --db "${DB}" ${PW})
+  one_doc("damaged row ${plan}" "${out}" cli-result r)
+  checks("damaged row ${plan}" "${r}" "Fresh|failed||database_damaged"
+         "Due|failed||database_damaged" "First|failed||database_damaged"
+         "Heal|failed||database_damaged" "Ended|skipped||issuer_expired")
+endforeach()
+sql("crls" "SELECT COUNT(*), MAX(item) FROM crls")
+if(NOT out STREQUAL before)
+  fail("damaged row: a CRL was stored: ${before} -> ${out}")
+endif()
+
+# --- certificates that do not load completely -----------------------------------------------------------
+# neither a check nor the settings of an older build from a part of the CAs
+file(COPY_FILE "${WORK}/good.xdb" "${DB}")
+sql("view" "SELECT replace(substr(sql, instr(sql, ' AS ') + 4), char(10), ' ') FROM sqlite_master WHERE name='view_certs'")
+string(STRIP "${out}" body)
+sql("Fresh" "SELECT id FROM items JOIN authority ON id=item WHERE name='Fresh'")
+string(STRIP "${out}" fid)
+sql("last" "SELECT MAX(item) FROM certs")
+string(STRIP "${out}" last)
+sql("old setting" "UPDATE authority SET crlDays=30 WHERE item=${fid}")
+sql("drop view" "DROP VIEW view_certs")
+sql("failing view" "CREATE VIEW view_certs AS SELECT v.*, CASE WHEN v.id=${last} THEN abs(-9223372036854775808) END AS fault FROM (${body}) v")
+foreach(plan "" "--plan")
+  bxc("half loaded ${plan}" 1 crl --if-due ${plan} --db "${DB}" ${PW})
+  expect_error("half loaded ${plan}" database_damaged)
+endforeach()
+crl_settings_key(Fresh key)
+sql("not taken over" "SELECT COUNT(*) FROM settings WHERE key_='${key}'")
+if(NOT out MATCHES "^0")
+  fail("half loaded: the CRL settings were taken over")
+endif()
+file(COPY_FILE "${WORK}/good.xdb" "${DB}")
 
 # --- a key that --password does not unlock --------------------------------------------------------------
 bxc("Due once more" 0 crl --ca Due --db "${DB}" ${PW} --this-update ${OLD}

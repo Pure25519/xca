@@ -80,7 +80,8 @@ class CrlPolicy
 	/* At an opening that may write: the settings of older builds
 	 * become the issuer's, with one entry ca.crl_settings each. All
 	 * or none; a failure is logged and the old ones stay. A damaged
-	 * one stays, too, and is an error for that CA only */
+	 * one stays, too, and is an error for that CA only. Nothing is
+	 * written while a part of the items is not loaded */
 	static void adoptOld();
 	/* A new CA certificate in the caller's transaction: crlDays of
 	 * its issuer */

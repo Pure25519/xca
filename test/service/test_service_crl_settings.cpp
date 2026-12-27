@@ -99,6 +99,8 @@ class test_service_crl_settings : public ServiceTestCase
 	void whoSigns();
 	void expiredCa();
 	void blocked();
+	void damagedRevocation();
+	void onlyPartOfTheItems();
 	void issuedByAnotherProcess();
 	void issuerIdStays_data();
 	void issuerIdStays();
@@ -719,6 +721,49 @@ void test_service_crl_settings::blocked()
 	c = CrlPolicy::check(ca, now().addDays(6));
 	QCOMPARE(c.state, CrlCheck::skipped);
 	QCOMPARE(c.code, QString("no_private_signing_key"));
+}
+
+/* newCrl() refuses while any row of the table is damaged (BTD-371): no CA is
+ * "not due" then, the row may be the revocation its CRL lacks */
+void test_service_crl_settings::damagedRevocation()
+{
+	pki_x509 *due = issue("Due CA"), *fresh = issue("Fresh CA"),
+		*none = issue("No CRL CA"), *other = issue("Other CA");
+	QVERIFY(due && fresh && none && other);
+	QVERIFY(crlAt(due, now().addDays(-6)) && crlAt(fresh, now()));
+	sql("INSERT INTO revocations (caId, serial, date, invaldate, crlNo, "
+		"reasonBit) VALUES (?, '0AZ', '20260101000000Z', '', 1, 0)",
+		{ other->getSqlItemId() });
+	for (pki_x509 *ca : { due, fresh }) {
+		CrlCheck c = CrlPolicy::check(ca, now());
+		QCOMPARE(c.state, CrlCheck::blocked);
+		QCOMPARE(c.code, QString("database_damaged"));
+		QVERIFY(c.detail.contains("0AZ"));
+	}
+	QCOMPARE(CrlPolicy::check(none, now()).state, CrlCheck::missing);
+	/* sign and renew go on: their rule passes over the row */
+	QCOMPARE(CrlPolicy::of(fresh).reissueReason(fresh,
+		CrlPolicy::latestCrl(fresh), now()), QString());
+	sql("DELETE FROM revocations WHERE serial='0AZ'");
+	QCOMPARE(CrlPolicy::check(due, now()).state, CrlCheck::due);
+	QCOMPARE(CrlPolicy::check(fresh, now()).state, CrlCheck::notDue);
+}
+
+/* The newest generation may be the one that is missing in memory */
+void test_service_crl_settings::onlyPartOfTheItems()
+{
+	pki_x509 *ca = issue("Part CA");
+	QVERIFY(ca);
+	oldSetting(ca, 30, 8192);
+	int entries = AuditLog::entries().size();
+	database_model::load_incomplete = true;
+	CrlPolicy::adoptOld();
+	database_model::load_incomplete = false;
+	QVERIFY(issuerRow(ca).isEmpty());
+	QVERIFY(!row(oldKey(ca)).isEmpty());
+	QCOMPARE(AuditLog::entries().size(), entries);
+	CrlPolicy::adoptOld();
+	QVERIFY(!issuerRow(ca).isEmpty());
 }
 
 /* a CRL of the database that this process has not loaded */

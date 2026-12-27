@@ -335,7 +335,7 @@ database, so the command then ends with `database_in_use`.
 - `crl_checks` of the result has one entry per CA: `ca_id`, `ca_name`, `result`, `reason`, for a CA with a
   CRL `crl_id`, `next_update` and `reissue_at` (of the new one, if issued), and `code` and `detail` where
   something is wrong. `already_issued` has none of the three, and `reissue_at` is only there when the check got as
-  far as comparing it (not with `skipped`, `clock_behind` or `crl_settings_invalid`). `crls` and `objects` list the new CRLs as usual.
+  far as comparing it (not with `skipped`, `clock_behind`, `crl_settings_invalid` or `database_damaged`). `crls` and `objects` list the new CRLs as usual.
 
 | `result` | Meaning |
 |---|---|
@@ -343,8 +343,12 @@ database, so the command then ends with `database_in_use`.
 | `not_due` | nothing to do, nothing written |
 | `already_issued` | another process issued one after this one read the database |
 | `skipped` | `no_private_signing_key`, `issuer_expired`, or `crl_missing`: a CA without any CRL never gets its first one automatically, because an imported CA may have CRLs with higher numbers elsewhere. `crl --ca` issues it |
-| `failed` | `code` says why, e.g. `clock_behind`, `crl_settings_invalid` or a wrong key password; warning `crl_not_issued` and a failure entry `crl.generate` |
+| `failed` | `code` says why, e.g. `clock_behind`, `crl_settings_invalid`, `database_damaged` or a wrong key password; warning `crl_not_issued` and a failure entry `crl.generate` |
 
+- A damaged row in the table of revocations (`database_damaged`) fails every CA that has a CRL and a key,
+  due or not: no CRL can be issued, and the row may be the revocation that the latest one lacks. When items
+  of the database could not be loaded the command ends with that error before it looks at any CA. Repair the
+  database or restore a backup.
 - Exit code 0: nothing was due, or every due CRL was issued. 1: at least one CA `failed`; with `--ca`
   also when that CA was `skipped`. The result document is printed in both cases.
 - `clock_behind`: the latest CRL is dated more than 5 minutes after the clock of this computer. Correct the

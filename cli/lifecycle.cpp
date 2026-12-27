@@ -493,6 +493,16 @@ static void crlIfDue(CommandContext &ctx)
 	const Options &o = ctx.opts;
 	bool named = o.has("ca");
 	QList<CrlCheck> checks;
+	/* a CA or a CRL may be among the items that are not loaded; the
+	 * failure entry as for a refused crl --ca */
+	try {
+		database_model::refuseIncomplete();
+	} catch (serviceError &err) {
+		AuditParams params;
+		params.set("command", ctx.command);
+		auditRefusal(ctx, ctx.auditAction, nullptr, params, err.code);
+		throw;
+	}
 	/* an empty list, too, says that every CA was looked at */
 	ctx.result->set("crl_checks", QJsonArray());
 	/* the check needs the revocations of every generation, as the other
