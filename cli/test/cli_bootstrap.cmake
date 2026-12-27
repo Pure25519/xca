@@ -385,7 +385,13 @@ string(JSON nocrl REMOVE "${nocrl}" cas 2 crl)
 get_filename_component(dir "${UPD}" DIRECTORY)
 file(WRITE "${dir}/nocrl.json" "${nocrl}")
 foreach(plan "" --plan)
-  bxc("damaged settings, no crl ${plan}" 1 bootstrap --file "${dir}/nocrl.json"
+  # the plan lists the error and exits with 0
+  if(plan)
+    set(code 0)
+  else()
+    set(code 1)
+  endif()
+  bxc("damaged settings, no crl ${plan}" ${code} bootstrap --file "${dir}/nocrl.json"
       --db "${DB}" ${plan})
   if(NOT "${out}${err}" MATCHES "\"code\":\"crl_settings_invalid\"")
     fail("damaged settings, no crl ${plan}: ${out}${err}")
