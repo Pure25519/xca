@@ -1,7 +1,7 @@
 /* vi: set sw=4 ts=4:
  *
  * The CA Properties of the GUI (BTD-219): the CRL days change the stored
- * CRL setting of the CA (the crlpolicy_<id> row the command line uses)
+ * CRL setting of the CA (the crlset_ row of its issuer, BTD-355)
  * with one ca.crl_settings entry, a template change is audited, and a
  * failed store leaves database and memory as they were.
  */
@@ -17,6 +17,7 @@
 #include "lib/db_x509.h"
 #include "lib/exception.h"
 #include "lib/issuance.h"
+#include "lib/issuer_state.h"
 #include "lib/pki_temp.h"
 #include "lib/template.h"
 #include "lib/pki_x509.h"
@@ -92,8 +93,7 @@ QString test_service_ca_properties::storedPolicy(pki_x509 *ca)
 {
 	QSqlQuery q(QSqlDatabase::database());
 	q.prepare("SELECT value FROM settings WHERE key_=?");
-	q.addBindValue(QString("crlpolicy_%1").arg(
-			ca->getSqlItemId().toLongLong()));
+	q.addBindValue("crlset_" + IssuerState::issuerId(ca).left(13));
 	return q.exec() && q.first() ? q.value(0).toString() : QString();
 }
 

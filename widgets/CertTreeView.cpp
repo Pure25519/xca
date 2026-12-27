@@ -15,6 +15,7 @@
 #include "NewCrl.h"
 #include "AutomationId.h"
 #include "lib/audit.h"
+#include "lib/crl_policy.h"
 #include "lib/db_token.h"
 #include "lib/database_model.h"
 #include "lib/db_crl.h"
@@ -250,7 +251,7 @@ void CertTreeView::caProperties()
 	ui.setupUi(w);
 	ui.days->setSuffix(QString(" ") + tr("days"));
 	ui.days->setMaximum(1000000);
-	ui.days->setValue(cert->getCrlDays());
+	ui.days->setValue(CrlPolicy::days(cert));
 
 	QVariant tmplId = cert->getTemplateSqlId();
 	pki_temp *templ = Store.lookupPki<pki_temp>(tmplId);

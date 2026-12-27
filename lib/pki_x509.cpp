@@ -9,6 +9,7 @@
 #include "pki_x509.h"
 #include "issuer_state.h"
 #include "ca_urls.h"
+#include "crl_policy.h"
 #include "cert_index.h"
 #include "pki_x509req.h"
 #include "pki_evp.h"
@@ -211,14 +212,16 @@ QSqlError pki_x509::deleteSqlData()
 				return e;
 		}
 	}
-	/* the URLs are the issuer's (BTD-354): they go with its last
-	 * generation */
+	/* the URLs (BTD-354) and the CRL settings (BTD-355) are the
+	 * issuer's: they go with its last generation */
 	if (!next.isValid() && countsAsCA()) {
 		try {
 			CaUrls::remove(this);
+			CrlPolicy::remove(this);
 		} catch (errorEx &) {
 			return QSqlError(QString(), QObject::tr(
-				"The URLs of the CA could not be deleted"),
+				"The URLs and CRL settings of the CA could "
+				"not be deleted"),
 				QSqlError::StatementError);
 		}
 	}

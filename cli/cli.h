@@ -93,6 +93,7 @@ class OptionSpec
 	QString help{};
 	bool repeatable{};
 	bool required{};
+	QString unless{};           // not required with this option
 	bool emptyAllowed{};        // string: "" is a value (ca-urls)
 	/* Secret options: the purposes their source answers */
 	QList<enum pass_info::purpose> purposes{};
@@ -163,8 +164,8 @@ class CommandContext
 	QString auditAction{}, auditObject{};
 	bool plan{};                // --plan: evaluate, write nothing
 	bool text{};                // --text instead of JSON
-	/* Exit code of a command that does not write and did not fail:
-	 * mtc-verify reports an invalid certificate with 1 */
+	/* Exit code of a command that did its work: mtc-verify reports an
+	 * invalid certificate with 1, crl --if-due a CA without a new CRL */
 	int status{ exitOk };
 	QString database{};
 	ResultCollector *result{};

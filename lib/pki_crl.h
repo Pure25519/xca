@@ -28,6 +28,8 @@ class crljob
 {
 	/* of every generation of the issuer (BTD-342) */
 	static a1int lastNumber(pki_x509 *issuer);
+	/* the CRL setting of the issuer (BTD-355) */
+	static int daysOf(const pki_x509 *issuer);
 
   public:
 	pki_x509 *issuer{};
@@ -39,7 +41,8 @@ class crljob
 	a1time lastUpdate{};
 	a1time nextUpdate{};
 	/* Why the CRL is issued, the audit param trigger of crl.generate
-	 * (BTD-42): command, init, revoke, reissue_due, missing; empty
+	 * (BTD-42): command, init, revoke, reissue_due, incomplete,
+	 * missing; empty
 	 * for the GUI */
 	QString trigger{};
 	/* The checks of thisUpdate that bxc-pki crl --allow-stale-crl
@@ -51,7 +54,7 @@ class crljob
 		withReason(true),
 		subAltName(true),
 		crlNumber(lastNumber(issuer)),
-		crlDays(issuer->getCrlDays()),
+		crlDays(daysOf(issuer)),
 		hashAlgo(digest::getDefault()),
 		nextUpdate(lastUpdate.addDays(crlDays))
 	{

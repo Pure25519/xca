@@ -392,10 +392,9 @@ static pki_crl *trustListCrl(CommandContext &ctx, pki_x509 *ca,
 	bool canIssue = key && !key->isPubKey() && !o.has("no-reissue");
 	QString trigger;
 
-	bool lacks = crl && IssuerState::lacksEntries(ca, crl);
-	if (canIssue && (!crl || lacks || policy.reissueDue(crl, now))) {
-		trigger = !crl ? "missing" : lacks ? "incomplete" :
-							"reissue_due";
+	QString reason = policy.reissueReason(ca, crl, now);
+	if (canIssue && !reason.isEmpty()) {
+		trigger = reason;
 		crl = issueCrl(ctx, ca, policy, trigger, QDateTime(), false);
 		if (!crl) {
 			/* --plan */
@@ -427,7 +426,7 @@ static pki_crl *trustListCrl(CommandContext &ctx, pki_x509 *ca,
 	if (!trigger.isEmpty())
 		(*report)["trigger"] = trigger;
 	QString code, why;
-	if (trigger.isEmpty() && lacks) {
+	if (trigger.isEmpty() && reason == "incomplete") {
 		code = "crl_incomplete";
 		why = QObject::tr("The CRL %1 of '%2' lacks revocations of "
 			"its issuer").arg(crl->getSqlItemId().toString(),

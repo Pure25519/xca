@@ -1,0 +1,744 @@
+/* vi: set sw=4 ts=4:
+ *
+ * The CRL settings per issuer and the rule when a CRL is due (BTD-355):
+ * every generation of a CA has the same setting, in the command line and in
+ * the dialogs; what older builds stored per certificate is taken over once,
+ * all or none, a damaged one stays an error of its CA; a re-key copies the
+ * setting; CrlPolicy::check() names the reason and the signing generation.
+ */
+
+#include <functional>
+
+#include <QSqlError>
+#include <QSqlQuery>
+
+#include "lib/audit.h"
+#include "lib/crl_policy.h"
+#include "lib/database_model.h"
+#include "lib/db_crl.h"
+#include "lib/db_key.h"
+#include "lib/db_x509.h"
+#include "lib/exception.h"
+#include "lib/issuance.h"
+#include "lib/issuer_state.h"
+#include "lib/pki_crl.h"
+#include "lib/pki_evp.h"
+#include "lib/pki_x509.h"
+#include "lib/sql.h"
+
+#include "ServiceTestCase.h"
+
+class test_service_crl_settings : public ServiceTestCase
+{
+	Q_OBJECT
+
+	ServiceContext ctx{ ServiceContext::cli, "os:service-test" };
+
+	static db_x509 *certs()
+	{
+		return Database.model<db_x509>();
+	}
+	static qint64 id(const pki_x509 *c)
+	{
+		return c->getSqlItemId().toLongLong();
+	}
+	static QDateTime now()
+	{
+		return QDateTime::currentDateTimeUtc();
+	}
+	pki_x509 *issue(const QString &cn, pki_x509 *signer = nullptr,
+			const QDateTime &end = QDateTime());
+	pki_x509 *renew(pki_x509 *old, const QString &validity = "P1Y",
+			pki_key *key = nullptr);
+	pki_crl *crlAt(pki_x509 *ca, const QDateTime &thisUpdate, int days = 7);
+	void store(pki_x509 *ca, const QString &validity, qint64 budget = 4096);
+	QString code(const std::function<void()> &f);
+	static QVariant value(const QString &statement,
+			const QVariantList &args = {});
+	static void sql(const QString &statement, const QVariantList &args = {});
+	static QString oldKey(const pki_x509 *ca)
+	{
+		return QString("crlpolicy_%1").arg(id(ca));
+	}
+	/* as a build before BTD-355 stores a setting */
+	static void oldSetting(pki_x509 *ca, int days, qint64 budget,
+			bool row = true);
+	static QString row(const QString &key)
+	{
+		return value("SELECT value FROM settings WHERE key_=?",
+				{ key }).toString();
+	}
+	static QString issuerRow(const pki_x509 *ca)
+	{
+		return row("crlset_" + IssuerState::issuerId(ca).left(13));
+	}
+	static int storedDays(const pki_x509 *ca)
+	{
+		return value("SELECT crlDays FROM authority WHERE item=?",
+				{ ca->getSqlItemId() }).toInt();
+	}
+	static QString validity(const pki_x509 *ca)
+	{
+		return CrlPolicy::of(ca).validity.toString();
+	}
+	static QList<AuditEntry> settingEntries();
+
+  private slots:
+	void sharedByTheGenerations();
+	void oldRowOfTheNewestGeneration();
+	void oldCrlDays();
+	void damagedOldRow();
+	void damagedRowOfTheNewestGeneration();
+	void failureKeepsTheOldRows();
+	void writtenByAnOlderBuildAfterwards();
+	void goneWithTheLastGeneration();
+	void rekeyCopiesThem();
+	void reasons();
+	void whoSigns();
+	void expiredCa();
+	void blocked();
+	void issuedByAnotherProcess();
+	void issuerIdStays_data();
+	void issuerIdStays();
+	void issuerIdWithoutOidNames();
+};
+
+struct NamePart
+{
+	const char *oid;
+	QByteArray value;
+	int type = V_ASN1_UTF8STRING;
+	int set = 0;            // -1: in the RDN of the part before
+};
+Q_DECLARE_METATYPE(QList<NamePart>)
+
+/* the name as it comes out of a certificate */
+static x509name nameOf(const QList<NamePart> &parts)
+{
+	X509_NAME *n = X509_NAME_new();
+	for (const NamePart &p : parts) {
+		ASN1_OBJECT *o = OBJ_txt2obj(p.oid, 0);
+		X509_NAME_add_entry_by_OBJ(n, o, p.type,
+			reinterpret_cast<const unsigned char *>(
+				p.value.constData()), p.value.size(), -1, p.set);
+		ASN1_OBJECT_free(o);
+	}
+	x509name name(n), decoded;
+	X509_NAME_free(n);
+	QByteArray der = name.i2d();
+	decoded.d2i(der);
+	return decoded;
+}
+
+static QString idOf(const x509name &name)
+{
+	const QByteArray raw(32, 1);
+	EVP_PKEY *key = EVP_PKEY_new_raw_public_key(EVP_PKEY_ED25519, nullptr,
+		reinterpret_cast<const unsigned char *>(raw.constData()),
+		raw.size());
+	QString id = IssuerState::issuerId(name, key);
+	EVP_PKEY_free(key);
+	return id;
+}
+
+pki_x509 *test_service_crl_settings::issue(const QString &cn, pki_x509 *signer,
+			const QDateTime &end)
+{
+	IssuanceSpec s;
+	s.name = cn;
+	s.subject.addEntryByNid(NID_commonName, cn);
+	s.key = Database.model<db_key>()->newKey(keyjob("EC:prime256v1"),
+						cn + " key");
+	s.signer = signer;
+	s.notBefore = a1time(now().addDays(-30));
+	s.notAfter = a1time(end.isValid() ? end :
+				now().addDays(signer ? 90 : 365));
+	s.hashAlgo = digest(NID_sha256);
+	ExtensionSpec &e = s.extensions;
+	e.basicCA = signer ? ExtensionSpec::bc_not_ca : ExtensionSpec::bc_ca;
+	e.basicCritical = true;
+	if (signer)
+		e.keyUsage << "digitalSignature";
+	else
+		e.keyUsage << "keyCertSign" << "cRLSign";
+	try {
+		return certs()->newCert(ctx, s);
+	} catch (errorEx &err) {
+		qWarning() << "newCert failed:" << err.getString();
+		return nullptr;
+	}
+}
+
+pki_x509 *test_service_crl_settings::renew(pki_x509 *old,
+			const QString &validity, pki_key *key)
+{
+	RenewalSpec r;
+	r.predecessor = old;
+	r.newKey = key;
+	r.notBefore = a1time(now().addSecs(-60));
+	r.validity = IsoDuration::parse(validity);
+	r.hashAlgo = digest(NID_sha256);
+	try {
+		return certs()->renew(ctx, { r })[0];
+	} catch (errorEx &err) {
+		qWarning() << "renew failed:" << err.getString();
+		return nullptr;
+	}
+}
+
+pki_crl *test_service_crl_settings::crlAt(pki_x509 *ca,
+			const QDateTime &thisUpdate, int days)
+{
+	try {
+		crljob job(ca);
+		job.lastUpdate = a1time(thisUpdate);
+		job.nextUpdate = a1time(thisUpdate.addDays(days));
+		return Database.model<db_crl>()->newCrl(ctx, job);
+	} catch (errorEx &err) {
+		qWarning() << "newCrl failed:" << err.getString();
+		return nullptr;
+	}
+}
+
+void test_service_crl_settings::store(pki_x509 *ca, const QString &validity,
+			qint64 budget)
+{
+	CrlPolicy p;
+	p.validity = IsoDuration::parse(validity);
+	p.sizeBudget = budget;
+	p.store(ctx, ca);
+}
+
+QString test_service_crl_settings::code(const std::function<void()> &f)
+{
+	try {
+		f();
+	} catch (serviceError &err) {
+		return err.code;
+	} catch (errorEx &err) {
+		return "untyped: " + err.getString();
+	}
+	return QString();
+}
+
+QVariant test_service_crl_settings::value(const QString &statement,
+			const QVariantList &args)
+{
+	QSqlQuery q(QSqlDatabase::database());
+	q.prepare(statement);
+	for (const QVariant &a : args)
+		q.addBindValue(a);
+	if (!q.exec())
+		qWarning() << statement << q.lastError().text();
+	return q.first() ? q.value(0) : QVariant();
+}
+
+void test_service_crl_settings::sql(const QString &statement,
+			const QVariantList &args)
+{
+	QSqlQuery q(QSqlDatabase::database());
+	q.prepare(statement);
+	for (const QVariant &a : args)
+		q.addBindValue(a);
+	QVERIFY2(q.exec(), CCHAR(statement + ": " + q.lastError().text()));
+}
+
+void test_service_crl_settings::oldSetting(pki_x509 *ca, int days,
+			qint64 budget, bool row)
+{
+	if (row)
+		sql("INSERT INTO settings (key_, value) VALUES (?, ?)",
+			{ oldKey(ca), QString("{\"reissue_fraction\":0.25,"
+			"\"size_budget\":%1,\"validity\":\"P%2D\"}")
+			.arg(budget).arg(days) });
+	sql("UPDATE authority SET crlDays=? WHERE item=?",
+		{ days, ca->getSqlItemId() });
+	ca->setCrlDays(days);
+}
+
+QList<AuditEntry> test_service_crl_settings::settingEntries()
+{
+	QList<AuditEntry> l;
+	for (const AuditEntry &e : AuditLog::entries())
+		if (e.action == CrlPolicy::actionSettings)
+			l << e;
+	return l;
+}
+
+/* one setting for all, in the command line, the dialogs and a CRL job */
+void test_service_crl_settings::sharedByTheGenerations()
+{
+	pki_x509 *ca = issue("Shared CA"), *other = issue("Other CA");
+	QVERIFY(ca && other);
+	QCOMPARE(validity(ca), QString("P7D"));
+	pki_x509 *nu = renew(ca);
+	QVERIFY(nu);
+	store(ca, "P30D", 8192);
+	QCOMPARE(validity(nu), QString("P30D"));
+	QCOMPARE(CrlPolicy::of(nu).sizeBudget, (qint64)8192);
+	QCOMPARE(CrlPolicy::days(nu), 30);
+	QCOMPARE(crljob(nu).crlDays, 30);
+	QCOMPARE(storedDays(ca), 30);
+	QCOMPARE(storedDays(nu), 30);
+	QCOMPARE(nu->getCrlDays(), 30);
+
+	/* a generation that comes later */
+	pki_x509 *third = renew(nu, "P2Y");
+	QVERIFY(third);
+	QCOMPARE(CrlPolicy::days(third), 30);
+	QCOMPARE(storedDays(third), 30);
+	QCOMPARE(settingEntries().size(), 1);
+
+	/* CA Properties of one changes all; the same days write nothing */
+	certs()->setCaProperties(ctx, third, 30, QVariant());
+	QCOMPARE(settingEntries().size(), 1);
+	certs()->setCaProperties(ctx, third, 14, QVariant());
+	QCOMPARE(settingEntries().size(), 2);
+	QCOMPARE(validity(ca), QString("P14D"));
+	QCOMPARE(CrlPolicy::of(ca).sizeBudget, (qint64)8192);
+	QCOMPARE(storedDays(ca), 14);
+	QCOMPARE(validity(other), QString("P7D"));
+	QVERIFY(issuerRow(other).isEmpty());
+
+	/* a row that names another issuer is no setting */
+	QString key = "crlset_" + IssuerState::issuerId(ca).left(13);
+	sql("UPDATE settings SET value=? WHERE key_=?", { issuerRow(ca)
+		.replace(IssuerState::issuerId(ca),
+			IssuerState::issuerId(other)), key });
+	QCOMPARE(code([&]() { CrlPolicy::of(nu); }),
+		QString("crl_settings_invalid"));
+	QVERIFY(AuditLog::verify().ok());
+}
+
+/* two generations with a setting each: that of the newest, the other is
+ * named; read the same before and after; the second time writes nothing */
+void test_service_crl_settings::oldRowOfTheNewestGeneration()
+{
+	pki_x509 *ca = issue("Old CA");
+	QVERIFY(ca);
+	pki_x509 *nu = renew(ca);
+	QVERIFY(nu && id(nu) > id(ca));
+	oldSetting(ca, 30, 8192);
+	oldSetting(nu, 14, 16384);
+	for (pki_x509 *c : { ca, nu }) {
+		QCOMPARE(validity(c), QString("P14D"));
+		QCOMPARE(CrlPolicy::of(c).sizeBudget, (qint64)16384);
+	}
+	QVERIFY(issuerRow(ca).isEmpty());
+
+	CrlPolicy::adoptOld();
+	QVERIFY(!issuerRow(ca).isEmpty());
+	QVERIFY(row(oldKey(ca)).isEmpty() && row(oldKey(nu)).isEmpty());
+	for (pki_x509 *c : { ca, nu }) {
+		QCOMPARE(validity(c), QString("P14D"));
+		QCOMPARE(CrlPolicy::of(c).sizeBudget, (qint64)16384);
+		QCOMPARE(CrlPolicy::of(c).reissueFraction, 0.25);
+		QCOMPARE(storedDays(c), 14);
+		QCOMPARE(c->getCrlDays(), 14);
+	}
+	QList<AuditEntry> l = settingEntries();
+	QCOMPARE(l.size(), 1);
+	QCOMPARE(l[0].params["crl_validity"].toString(), QString("P14D"));
+	QCOMPARE(l[0].params["settings_from"].toLongLong(), id(nu));
+	QCOMPARE(l[0].params["discarded_settings"].toString(),
+		QString("%1=P30D,0.25,8192").arg(id(ca)));
+
+	int entries = AuditLog::entries().size();
+	qint64 changes = value("SELECT total_changes()").toLongLong();
+	CrlPolicy::adoptOld();
+	QCOMPARE(value("SELECT total_changes()").toLongLong(), changes);
+	QCOMPARE(AuditLog::entries().size(), entries);
+	QVERIFY(AuditLog::verify().ok());
+}
+
+/* CA Properties of a build before BTD-219: only crlDays; a row wins over it */
+void test_service_crl_settings::oldCrlDays()
+{
+	pki_x509 *ca = issue("Days CA"), *mixed = issue("Mixed CA"),
+		*plain = issue("Plain CA");
+	QVERIFY(ca && mixed && plain);
+	pki_x509 *nu = renew(ca), *mixedNu = renew(mixed);
+	QVERIFY(nu && mixedNu);
+	oldSetting(ca, 21, 0, false);
+	oldSetting(mixed, 30, 8192);
+	oldSetting(mixedNu, 10, 0, false);
+	QCOMPARE(validity(nu), QString("P21D"));
+	QCOMPARE(validity(mixedNu), QString("P30D"));
+
+	CrlPolicy::adoptOld();
+	QCOMPARE(validity(nu), QString("P21D"));
+	QCOMPARE(CrlPolicy::of(nu).sizeBudget, CrlPolicy::defaultSizeBudget);
+	QCOMPARE(storedDays(nu), 21);
+	QCOMPARE(validity(mixedNu), QString("P30D"));
+	QCOMPARE(storedDays(mixedNu), 30);
+	QVERIFY(issuerRow(plain).isEmpty());
+	QList<AuditEntry> l = settingEntries();
+	QCOMPARE(l.size(), 2);
+	QStringList discarded;
+	for (const AuditEntry &e : l)
+		discarded << e.params["discarded_settings"].toString();
+	discarded.sort();
+	QCOMPARE(discarded, QStringList({ "",
+		QString("%1=P10D").arg(id(mixedNu)) }));
+}
+
+/* never the defaults, and never the problem of another CA */
+void test_service_crl_settings::damagedOldRow()
+{
+	pki_x509 *bad = issue("Bad CA"), *good = issue("Good CA");
+	QVERIFY(bad && good);
+	oldSetting(bad, 30, 8192);
+	oldSetting(good, 14, 8192);
+	sql("UPDATE settings SET value='{\"validity\":' WHERE key_=?",
+		{ oldKey(bad) });
+	CrlPolicy::adoptOld();
+	QCOMPARE(validity(good), QString("P14D"));
+	QVERIFY(!issuerRow(good).isEmpty());
+	QCOMPARE(row(oldKey(bad)), QString("{\"validity\":"));
+	QCOMPARE(code([&]() { CrlPolicy::of(bad); }),
+		QString("crl_settings_invalid"));
+	/* the dialog still opens */
+	QCOMPARE(CrlPolicy::days(bad), 30);
+	int entries = AuditLog::entries().size();
+	CrlPolicy::adoptOld();
+	QCOMPARE(AuditLog::entries().size(), entries);
+
+	store(bad, "P3D");
+	QCOMPARE(validity(bad), QString("P3D"));
+	QVERIFY(row(oldKey(bad)).isEmpty());
+}
+
+/* the newest row holds although it is damaged: the setting of the older
+ * generation neither replaces it nor disappears without a trace */
+void test_service_crl_settings::damagedRowOfTheNewestGeneration()
+{
+	pki_x509 *ca = issue("Two CA");
+	QVERIFY(ca);
+	pki_x509 *nu = renew(ca);
+	QVERIFY(nu && id(nu) > id(ca));
+	oldSetting(ca, 30, 8192);
+	oldSetting(nu, 14, 16384);
+	sql("UPDATE settings SET value='{\"validity\":' WHERE key_=?",
+		{ oldKey(nu) });
+	QString older = row(oldKey(ca));
+	int entries = AuditLog::entries().size();
+	CrlPolicy::adoptOld();
+	QVERIFY(issuerRow(ca).isEmpty());
+	QCOMPARE(row(oldKey(ca)), older);
+	QCOMPARE(row(oldKey(nu)), QString("{\"validity\":"));
+	QCOMPARE(AuditLog::entries().size(), entries);
+	for (pki_x509 *c : { ca, nu })
+		QCOMPARE(code([&]() { CrlPolicy::of(c); }),
+			QString("crl_settings_invalid"));
+
+	/* the administrator replaces them: both are named */
+	store(ca, "P3D");
+	for (pki_x509 *c : { ca, nu }) {
+		QCOMPARE(validity(c), QString("P3D"));
+		QVERIFY(row(oldKey(c)).isEmpty());
+	}
+	QCOMPARE(settingEntries().last().params["discarded_settings"]
+		.toString(), QString("%1=invalid %2=P30D,0.25,8192")
+		.arg(id(nu)).arg(id(ca)));
+	store(ca, "P4D");
+	QVERIFY(!settingEntries().last().params.contains(
+		"discarded_settings"));
+}
+
+/* the second CA fails: nothing of the first is left, and the next time
+ * takes both over */
+void test_service_crl_settings::failureKeepsTheOldRows()
+{
+	pki_x509 *a = issue("First CA"), *b = issue("Second CA");
+	QVERIFY(a && b);
+	oldSetting(a, 30, 8192);
+	oldSetting(b, 14, 8192);
+	int entries = AuditLog::entries().size();
+	sql(QString("CREATE TRIGGER btd355_fault BEFORE INSERT ON settings "
+		"WHEN NEW.key_='crlset_%1' BEGIN "
+		"SELECT RAISE(ABORT, 'fault'); END")
+		.arg(IssuerState::issuerId(b).left(13)));
+	CrlPolicy::adoptOld();
+	QVERIFY(issuerRow(a).isEmpty() && issuerRow(b).isEmpty());
+	QVERIFY(!row(oldKey(a)).isEmpty() && !row(oldKey(b)).isEmpty());
+	QCOMPARE(validity(a), QString("P30D"));
+	QCOMPARE(validity(b), QString("P14D"));
+	QCOMPARE(AuditLog::entries().size(), entries);
+	QVERIFY(!DbTransaction::active());
+
+	sql("DROP TRIGGER btd355_fault");
+	CrlPolicy::adoptOld();
+	QVERIFY(!issuerRow(a).isEmpty() && !issuerRow(b).isEmpty());
+	QCOMPARE(validity(a), QString("P30D"));
+	QCOMPARE(validity(b), QString("P14D"));
+	QVERIFY(AuditLog::verify().ok());
+}
+
+/* the row of the issuer is the setting, whatever comes later */
+void test_service_crl_settings::writtenByAnOlderBuildAfterwards()
+{
+	pki_x509 *ca = issue("Later CA");
+	QVERIFY(ca);
+	store(ca, "P30D");
+	oldSetting(ca, 5, 8192);
+	int entries = AuditLog::entries().size();
+	CrlPolicy::adoptOld();
+	QCOMPARE(validity(ca), QString("P30D"));
+	QCOMPARE(CrlPolicy::days(ca), 30);
+	QCOMPARE(crljob(ca).crlDays, 30);
+	QCOMPARE(AuditLog::entries().size(), entries);
+}
+
+void test_service_crl_settings::goneWithTheLastGeneration()
+{
+	pki_x509 *ca = issue("Gone CA");
+	QVERIFY(ca);
+	pki_x509 *nu = renew(ca);
+	QVERIFY(nu);
+	store(ca, "P30D");
+	QString key = "crlset_" + IssuerState::issuerId(ca).left(13);
+	certs()->deleteItems(ctx, { ca });
+	QCOMPARE(validity(nu), QString("P30D"));
+	/* a leftover of an older build must not reach the next CA that
+	 * gets the item id */
+	oldSetting(nu, 5, 8192);
+	qint64 freed = id(nu);
+	certs()->deleteItems(ctx, { nu });
+	QVERIFY(row(key).isEmpty());
+	QVERIFY(row(QString("crlpolicy_%1").arg(freed)).isEmpty());
+	AuditEntry e = AuditLog::entries().last();
+	QCOMPARE(e.action, QString("object.delete"));
+	QCOMPARE(e.params["crl_validity"].toString(), QString("P30D"));
+
+	qint64 next = value("SELECT MAX(id)+1 FROM items").toLongLong();
+	/* the key of the CA is stored before its certificate */
+	for (int i = 0; i < 3; i++)
+		sql("INSERT INTO settings (key_, value) VALUES (?, '{')",
+			{ QString("crlpolicy_%1").arg(next + i) });
+	pki_x509 *another = issue("Another CA");
+	QVERIFY(another);
+	QCOMPARE(validity(another), QString("P7D"));
+}
+
+/* a new key is a new issuer; its CRLs are to be issued like the old ones */
+void test_service_crl_settings::rekeyCopiesThem()
+{
+	pki_x509 *ca = issue("Rekey CA"), *plain = issue("Plain CA");
+	QVERIFY(ca && plain);
+	store(ca, "P30D", 8192);
+	int entries = settingEntries().size();
+	auto key = [](const QString &name) {
+		return Database.model<db_key>()->newKey(
+				keyjob("EC:prime256v1"), name);
+	};
+	pki_x509 *nu = renew(ca, "P1Y", key("new key"));
+	QVERIFY(nu);
+	QVERIFY(IssuerState::issuerId(nu) != IssuerState::issuerId(ca));
+	QCOMPARE(validity(nu), QString("P30D"));
+	QCOMPARE(CrlPolicy::of(nu).sizeBudget, (qint64)8192);
+	QCOMPARE(storedDays(nu), 30);
+	QList<AuditEntry> l = settingEntries();
+	QCOMPARE(l.size(), entries + 1);
+	QCOMPARE(l.last().params["ca_id"].toLongLong(), id(nu));
+	QCOMPARE(l.last().params["predecessor_id"].toLongLong(), id(ca));
+	/* a copy: the old one can change without the new one */
+	store(ca, "P3D");
+	QCOMPARE(validity(nu), QString("P30D"));
+
+	entries = settingEntries().size();
+	pki_x509 *plainNu = renew(plain, "P1Y", key("plain new key"));
+	QVERIFY(plainNu);
+	QVERIFY(issuerRow(plainNu).isEmpty());
+	QCOMPARE(settingEntries().size(), entries);
+}
+
+void test_service_crl_settings::reasons()
+{
+	pki_x509 *ca = issue("Due CA");
+	QVERIFY(ca);
+	pki_x509 *leaf = issue("leaf", ca);
+	QVERIFY(leaf);
+	QCOMPARE(CrlPolicy::check(ca, now()).state, CrlCheck::missing);
+
+	/* 56 hours of 7 days */
+	QVERIFY(crlAt(ca, now().addSecs(-55 * 3600)));
+	int entries = AuditLog::entries().size();
+	qint64 changes = value("SELECT total_changes()").toLongLong();
+	CrlCheck c = CrlPolicy::check(ca, now());
+	QCOMPARE(c.state, CrlCheck::notDue);
+	QVERIFY(c.reason.isEmpty() && c.code.isEmpty());
+	c = CrlPolicy::check(ca, now().addSecs(2 * 3600));
+	QCOMPARE(c.state, CrlCheck::due);
+	QCOMPARE(c.reason, QString("reissue_due"));
+	QCOMPARE(c.ca, ca);
+	/* it writes nothing */
+	QCOMPARE(value("SELECT total_changes()").toLongLong(), changes);
+	QCOMPARE(AuditLog::entries().size(), entries);
+
+	x509rev rev;
+	rev.setReason("Key Compromise");
+	certs()->revoke(ctx, leaf, rev);
+	c = CrlPolicy::check(ca, now());
+	QCOMPARE(c.state, CrlCheck::due);
+	QCOMPARE(c.reason, QString("incomplete"));
+	QVERIFY(crlAt(ca, now()));
+	QCOMPARE(CrlPolicy::check(ca, now()).state, CrlCheck::notDue);
+
+	/* all issuers, the CRL that ends first in front, none at the end */
+	pki_x509 *none = issue("No CRL CA"), *first = issue("First CA");
+	QVERIFY(none && first);
+	QVERIFY(crlAt(first, now(), 2));
+	QList<CrlCheck> all = CrlPolicy::checkAll(now());
+	QCOMPARE(all.size(), 3);
+	QCOMPARE(all[0].ca, first);
+	QCOMPARE(all[1].ca, ca);
+	QCOMPARE(all[2].ca, none);
+}
+
+/* one issuer, one check: the generation that ends last */
+void test_service_crl_settings::whoSigns()
+{
+	pki_x509 *ca = issue("Signing CA");
+	QVERIFY(ca);
+	pki_x509 *nu = renew(ca, "P5Y"), *shorter = renew(ca, "P10D");
+	QVERIFY(nu && shorter);
+	QVERIFY(crlAt(ca, now().addDays(-6)));
+	QCOMPARE(CrlPolicy::checkAll(now()).size(), 1);
+	for (pki_x509 *c : { ca, nu, shorter }) {
+		CrlCheck r = CrlPolicy::check(c, now());
+		QCOMPARE(r.state, CrlCheck::due);
+		QCOMPARE(r.ca, nu);
+	}
+}
+
+/* An expired CA with its key: no CRL is due, and none is reported missing */
+void test_service_crl_settings::expiredCa()
+{
+	QDateTime end = now().addSecs(4);
+	pki_x509 *ca = issue("Expired CA", nullptr, end);
+	QVERIFY(ca);
+	QVERIFY(crlAt(ca, now().addDays(-6)));
+	QTRY_VERIFY_WITH_TIMEOUT(now() > end, 10000);
+	CrlCheck c = CrlPolicy::check(ca, now());
+	QCOMPARE(c.state, CrlCheck::skipped);
+	QCOMPARE(c.code, QString("issuer_expired"));
+}
+
+void test_service_crl_settings::blocked()
+{
+	pki_x509 *ca = issue("Blocked CA");
+	QVERIFY(ca);
+	QVERIFY(crlAt(ca, now().addDays(1)));
+	CrlCheck c = CrlPolicy::check(ca, now());
+	QCOMPARE(c.state, CrlCheck::blocked);
+	QCOMPARE(c.code, QString("clock_behind"));
+	/* within the tolerated difference it is just not due */
+	QCOMPARE(CrlPolicy::check(ca, now().addDays(1).addSecs(-200)).state,
+		CrlCheck::notDue);
+	/* the way out: the CRL of now has the higher number */
+	QVERIFY(crlAt(ca, now()));
+	QCOMPARE(CrlPolicy::check(ca, now()).state, CrlCheck::notDue);
+
+	QString key = "crlset_" + IssuerState::issuerId(ca).left(13);
+	store(ca, "P3D");
+	sql("UPDATE settings SET value='[]' WHERE key_=?", { key });
+	c = CrlPolicy::check(ca, now());
+	QCOMPARE(c.state, CrlCheck::blocked);
+	QCOMPARE(c.code, QString("crl_settings_invalid"));
+	sql("DELETE FROM settings WHERE key_=?", { key });
+
+	Database.model<db_key>()->deleteItems(ctx, { ca->getRefKey() });
+	c = CrlPolicy::check(ca, now().addDays(6));
+	QCOMPARE(c.state, CrlCheck::skipped);
+	QCOMPARE(c.code, QString("no_private_signing_key"));
+}
+
+/* a CRL of the database that this process has not loaded */
+void test_service_crl_settings::issuedByAnotherProcess()
+{
+	pki_x509 *ca = issue("Parallel CA");
+	QVERIFY(ca);
+	QVERIFY(crlAt(ca, now().addDays(-6)));
+	QVERIFY(!CrlPolicy::issuedElsewhere(ca));
+	QByteArray next;
+	{
+		Transaction;
+		TransThrow();
+		pki_crl *crl = crlAt(ca, now());
+		QVERIFY(crl);
+		next = crl->i2d().toBase64();
+		TransRollback();
+	}
+	QVERIFY(!CrlPolicy::issuedElsewhere(ca));
+	auto add = [&](int item, const QByteArray &b64) {
+		sql("INSERT INTO items (id, name, type, source, date, comment) "
+			"VALUES (?, 'other', 4, 1, '20260101000000Z', '')",
+			{ item });
+		sql("INSERT INTO crls (item, hash, num, iss_hash, issuer, crl) "
+			"VALUES (?, 1, 0, 1, ?, ?)", { item,
+			ca->getSqlItemId(), QString::fromLatin1(b64) });
+	};
+	/* a row that cannot be read is no CRL */
+	add(900, "AAAA");
+	QVERIFY(!CrlPolicy::issuedElsewhere(ca));
+	add(901, next);
+	QVERIFY(CrlPolicy::issuedElsewhere(ca));
+}
+
+/* The ids are stored: rows of the settings, saved queries, the audit log. The
+ * values are those of the builds before x509name::idText() */
+void test_service_crl_settings::issuerIdStays_data()
+{
+	QTest::addColumn<QList<NamePart>>("parts");
+	QTest::addColumn<QString>("text");
+	QTest::addColumn<QString>("id");
+
+	QTest::newRow("ordinary") << QList<NamePart>{
+			{ "C", "DE", V_ASN1_PRINTABLESTRING },
+			{ "O", "BxC, \"Lab\"" }, { "CN", "Root CA M\xc3\xbcller" } }
+		<< QString::fromUtf8("CN=Root CA M\xc3\xbcller,O=BxC\\, \\\"Lab\\\",C=DE")
+		<< "1d10721fd4752222727f97fb612651893d42ccb4c396fbc532923ae43569441b";
+	/* not sorted, unlike in searchText() */
+	QTest::newRow("two values in one RDN") << QList<NamePart>{
+			{ "O", "x" }, { "CN", "ab" },
+			{ "serialNumber", "123", V_ASN1_UTF8STRING, -1 } }
+		<< "serialNumber=123+CN=ab,O=x"
+		<< "692b5680c751fec9092a6cfe7bfb29fe6f9f4ae4c1ec31620a583c067a752247";
+	QTest::newRow("type without a name") << QList<NamePart>{
+			{ "O", "x" }, { "1.3.6.1.4.1.99999.7", "abc" } }
+		<< "1.3.6.1.4.1.99999.7=#0C03616263,O=x"
+		<< "6111f49063b785a4191f832c3d6bdc1b3da8095a6317100045d92483c4ffe001";
+	/* the CA id of a Merkle Tree CA (BTD-338): 32473.1 as RELATIVE-OID */
+	QTest::newRow("RELATIVE-OID") << QList<NamePart>{
+			{ "1.3.6.1.5.5.7.25.3", QByteArray("\x81\xfd\x59\x01"), 13 } }
+		<< "1.3.6.1.5.5.7.25.3=#0D0481FD5901"
+		<< "75d0379b768f8e54b1fd34c5970cefdf51a8dbd45a0a8de2aad66e231225842e";
+}
+
+void test_service_crl_settings::issuerIdStays()
+{
+	QFETCH(QList<NamePart>, parts);
+	QFETCH(QString, text);
+	QFETCH(QString, id);
+	x509name name = nameOf(parts);
+	QCOMPARE(name.rfc4514(), text);
+	QCOMPARE(idOf(name), id);
+}
+
+/* A name for the type in oids.txt of one host: the CA is the same one */
+void test_service_crl_settings::issuerIdWithoutOidNames()
+{
+	const QList<NamePart> parts { { "O", "x" }, { "1.2.3.355", "abc" },
+			{ "CN", "ab", V_ASN1_UTF8STRING, -1 } };
+	x509name name = nameOf(parts);
+	const QString text = name.rfc4514(), id = idOf(name);
+	QVERIFY(OBJ_create("1.2.3.355", "plantId355", "Plant ID 355") != NID_undef);
+	x509name named = nameOf(parts);
+	QVERIFY(named.rfc4514().contains("plantId355=abc"));
+	QCOMPARE(idOf(named), id);
+	QCOMPARE(idOf(name), id);
+	QCOMPARE(named.idText(), text);
+}
+
+XCA_SERVICE_TEST_MAIN(test_service_crl_settings)
+#include "test_service_crl_settings.moc"

@@ -930,8 +930,7 @@ void IssuerState::certificateStored(pki_x509 *ca)
 		saveMarker();
 }
 
-/* One CA per issuer, with the number of its generations */
-static QList<QPair<pki_x509 *, int> > issuers()
+QList<QPair<pki_x509 *, int> > IssuerState::issuers()
 {
 	QList<QPair<pki_x509 *, int> > list;
 	QSet<pki_x509 *> seen;

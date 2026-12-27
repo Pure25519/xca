@@ -384,6 +384,7 @@ pki_base *db_x509::insert(pki_base *item)
 	TransThrow();
 	pki_base *stored = insertPKI(cert);
 	IssuerState::certificateStored(cert);
+	CrlPolicy::certificateStored(cert);
 	TransCommitThrow();
 	return stored;
 }
@@ -1320,6 +1321,7 @@ pki_x509 *db_x509::issue(const IssuanceSpec &spec, AuditParams &params,
 	    EVP_PKEY_eq(X509_get0_pubkey(spec.predecessor->getCert()),
 			X509_get0_pubkey(stored->getCert())) != 1) {
 		ProfileStore::inherit(ctx, spec.predecessor, stored);
+		CrlPolicy::inherit(ctx, spec.predecessor, stored);
 		/* the old URLs serve what the old key signed (BTD-354) */
 		notes.notInherited = CaUrls::stored(spec.predecessor);
 		if (notes.notInherited)
@@ -1974,7 +1976,7 @@ void db_x509::setCaProperties(const ServiceContext &ctx, pki_x509 *ca,
 	if (!ca)
 		throw serviceError("issuer_not_ca",
 			tr("No CA certificate given"));
-	bool daysChanged = crlDays != ca->getCrlDays();
+	bool daysChanged = crlDays != CrlPolicy::days(ca);
 	bool templateChanged = templateId != ca->getTemplateSqlId();
 	if (!daysChanged && !templateChanged)
 		return;
