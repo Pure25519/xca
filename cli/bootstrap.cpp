@@ -817,8 +817,9 @@ void Run::references(const CaDef &c) const
 				"of the database is retired").arg(kind, id))), ptr);
 		/* assign() and every issuance refuse a stored document with a
 		 * mistake (BTD-347, BTD-374): said by --plan and when nothing
-		 * changes */
-		if (inFile(kind, id))
+		 * changes. issued_with only records a name: issuedWithFits()
+		 * warns */
+		if (!assigned || inFile(kind, id))
 			return;
 		try {
 			if (kind == "policy")
@@ -854,8 +855,17 @@ void Run::issuedWithFits(const CaDef &c)
 	for (const DocDef &d : f.docs)
 		if (d.kind == "profile" && d.id == c.issuedWith)
 			doc = d.doc;
-	if (doc.isEmpty())
+	QString ptr = jsonMember(c.pointer, "issued_with");
+	if (doc.isEmpty()) {
 		doc = ProfileStore::show("profile", c.issuedWith).document;
+		try {
+			ProfileStore::profile(c.issuedWith);
+		} catch (serviceError &err) {
+			warningList << qMakePair(err.code, QString("%1: %2")
+				.arg(ptr, err.getString()));
+			return;
+		}
+	}
 	Profile p;
 	QDateTime from, to;
 	try {
@@ -870,7 +880,6 @@ void Run::issuedWithFits(const CaDef &c)
 	} catch (errorEx &) {
 		return;  // the profile entry or the CA reports it
 	}
-	QString ptr = jsonMember(c.pointer, "issued_with");
 	for (const auto &m : p.caMismatches(c.key, c.pathLen, from, to))
 		warningList << qMakePair(QString("issued_with_mismatch"),
 			QString("%1: %2 (%3)").arg(ptr, m.second, m.first));

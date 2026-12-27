@@ -316,7 +316,7 @@ static void checkPresence(const QJsonObject &doc, const char *key, bool wanted)
 /* The checks of schemas/profile.schema.json v1/v1.1 of bxc-pki (BTD-374): the
  * same members, values and combinations (document_reader.h), so that a
  * mistake never switches a rule off. Beyond the schema: whole numbers fit an
- * int, and checkValidity(). */
+ * int, a duration has at most 9 digits per part, and checkValidity(). */
 Profile Profile::fromJson(const QJsonObject &doc)
 {
 	const DocumentReader r = reader();
@@ -438,6 +438,8 @@ QJsonObject Profile::fromTemplate(const TemplateSpec &t, const QString &id)
 	/* fixed values a profile cannot hold: refused, never dropped */
 	if (t.subject.entryCount() > 0)
 		throw notMigratable(t, "subject");
+	bool isInt;
+	e.pathLen.toInt(&isInt);
 	const QList<std::pair<QString, bool>> fixed {
 		{ "subjectAltName", !e.subjectAltName.isEmpty() &&
 			e.subjectAltName.simplified() != "DNS:copycn" },
@@ -459,8 +461,7 @@ QJsonObject Profile::fromTemplate(const TemplateSpec &t, const QString &id)
 		{ "reqEku", e.ekuMerge != ExtensionSpec::merge_legacy },
 		{ "pathLen", e.basicCA == ExtensionSpec::bc_ca &&
 			!e.pathLen.isEmpty() &&
-			!QRegularExpression(QRegularExpression::anchoredPattern(
-				"[0-9]+")).match(e.pathLen).hasMatch() },
+			(!isInt || !DocumentReader::full("[0-9]+", e.pathLen)) },
 		{ "noWellDefinedExpDate", t.noWellDefinedExpDate },
 	};
 	for (const auto &f : fixed) {

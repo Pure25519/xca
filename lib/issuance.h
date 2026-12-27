@@ -253,6 +253,9 @@ class IssuanceSpec
 	QStringList keyUsageRemoved{};
 	QString profile{};          // profile id the spec came from (BTD-54)
 	int profileVersion{};       // stored version (BTD-167); 0: a file
+	/* renewal: the member that is wrong in the profile version of the
+	 * predecessor; a newer version is right (BTD-374) */
+	QString profileFault{};
 	/* a validity above the profile's validity.max, capped to it */
 	QDateTime profileCappedFrom{};
 	/* the ids of the profile's device warnings, for the audit entry */

@@ -46,6 +46,10 @@ file(WRITE "${BS}/b.json" "{\"schema\": \"urn:bxc-pki:schema:bootstrap:v1\",
  \"profiles\": [${docs}], \"policies\": [\"policies/ot-lab-names.json\"],
  \"cas\": [${cas}]}\n")
 bxc("bootstrap" 0 bootstrap --file "${BS}/b.json" --db "${DB}")
+# for the end of the test: the same CAs, the profile in the file again; the
+# policy is damaged by then too
+file(READ "${BS}/b.json" b)
+file(WRITE "${BS}/fixed.json" "${b}")
 fixture("retire" retire profile xca-tls-client)
 
 # --- helpers ---------------------------------------------------------------
@@ -494,5 +498,29 @@ foreach(plan --plan "")
     fail("faulty profile ${plan}: the error names not profile and member: '${detail}'")
   endif()
 endforeach()
+
+# nor does it renew one, until a newer version is right; then with a warning
+foreach(plan --plan "")
+  bxc("renewal under a faulty profile ${plan}" 1 renew short --db "${DB}" ${PW}
+      --name "short 2" ${plan})
+  expect_error("renewal under a faulty profile ${plan}" invalid_profile)
+  jget(rule "${_edoc}" rule)
+  if(NOT rule STREQUAL "subject.cnsource" OR
+     NOT detail MATCHES "store a corrected version")
+    fail("renewal under a faulty profile ${plan}: '${rule}' '${detail}'")
+  endif()
+endforeach()
+bxc("bootstrap with the corrected profile" 0 bootstrap --file "${BS}/fixed.json" --db "${DB}")
+foreach(plan --plan "")
+  bxc("renewal after the correction ${plan}" 0 renew short --db "${DB}" ${PW}
+      --name "short 2" ${plan})
+  one_doc("renewal after the correction" "${out}" cli-result r)
+  warning_detail("${r}" profile_version_faulty d)
+  if(NOT d MATCHES "'short'.*version 1 .*'tls-server-web'.*'subject.cnsource'")
+    fail("renewal after the correction ${plan}: '${d}'")
+  endif()
+endforeach()
 audit_entries(entries)
+audit_has("${entries}" "\"action\":\"certificate.renew\".*\"profile_fault\":\"subject.cnsource\".*\"warning\":\"profile_version_faulty\""
+  "renewal after the correction")
 message(STATUS "profiles: all checks passed")

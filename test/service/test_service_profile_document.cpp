@@ -302,6 +302,10 @@ void test_service_profile_document::silentMistakes_data()
 	row(keygen, "base_profile", "-", "base_profile");
 	row(ca, "schema", "\"urn:bxc-pki:schema:profile:v1\"", "schema");
 	row(ca, "basic_constraints/ca", "false", "basic_constraints.path_len");
+	/* any backdate, and the longest maximum */
+	for (const char *v : { "\"PT0S\"", "\"P30D\"", "\"P5Y\"" })
+		row(opc, "validity/backdate", v, "");
+	row(opc, "validity/max", "\"P999999999D\"", "");
 	/* stricter than the schema */
 	row(opc, "validity/default", "\"P0D\"", "validity.default");
 	row(opc, "validity/default", "\"P100Y\"", "validity.default");
@@ -356,7 +360,8 @@ QList<test_service_profile_document::Change>
 			for (const QJsonValue &n : values)
 				list << Change{ with(n), path,
 					QString::fromUtf8(QJsonDocument(QJsonArray{ n })
-					.toJson(QJsonDocument::Compact)), n.isNull() };
+					.toJson(QJsonDocument::Compact)),
+					n.type() != v.type() };
 		if (v.isObject()) {
 			const QJsonObject o = v.toObject();
 			auto put = [=](const QString &key, const QJsonValue &n) {
@@ -427,6 +432,15 @@ void test_service_profile_document::sameVerdictAsSchema_data()
 		load(dir + "profiles/generic/email.json");
 }
 
+/* The members the allOf blocks of the schema ask for */
+static bool deciding(const QString &path)
+{
+	static const QStringList members { "schema", "family", "key_source",
+		"key_types", "eku_default", "csr_eku", "basic_constraints.ca",
+		"san.uri.count" };
+	return members.contains(path.section('[', 0, 0));
+}
+
 void test_service_profile_document::sameVerdictAsSchema()
 {
 	QFETCH(QJsonObject, doc);
@@ -438,10 +452,20 @@ void test_service_profile_document::sameVerdictAsSchema()
 		bool good = schema.valid(c.doc);
 		(good ? valid : invalid)++;
 		QString member = refused(c.doc);
+		/* the error names the changed member or one in it, for an
+		 * entry that repeats another one the later of the two;
+		 * another member only where the changed one decides about it */
+		QString list = c.path.endsWith(']') ?
+			c.path.left(c.path.lastIndexOf('[')) : c.path;
+		bool here = member == c.path || (!c.exact &&
+			(member.startsWith(c.path + ".") ||
+			 member.startsWith(list + "[")));
 		/* the validity must also make sense (profile.cpp) */
-		if (good ? !member.isEmpty() && !member.startsWith("validity.") :
-			   member.isEmpty() || member.startsWith("without") ||
-			   (c.exact && member != c.path))
+		bool stricter = c.path.startsWith("validity.") &&
+			(here || member == "validity.default");
+		if (good ? !member.isEmpty() && !stricter :
+			   !here && (c.exact || !deciding(c.path) ||
+				member.isEmpty() || member.startsWith("without")))
 			wrong << QString("%1 %2: the schema %3 it, the engine names '%4'")
 				.arg(c.path, c.what, good ? "accepts" : "refuses",
 					member);
@@ -470,13 +494,19 @@ void test_service_profile_document::templateWithNamedEku()
 	QVERIFY(schema.valid(doc));
 	QCOMPARE(refused(doc), QString());
 
-	t.extensions.extKeyUsage << "no such purpose";
-	try {
-		Profile::fromTemplate(t);
-		QFAIL("migrated");
-	} catch (serviceError &err) {
-		QCOMPARE(err.code, QString("template_not_migratable"));
-		QVERIFY(err.getString().contains("no such purpose"));
+	TemplateSpec unknown = t, big = t;
+	unknown.extensions.extKeyUsage << "no such purpose";
+	big.extensions.basicCA = ExtensionSpec::bc_ca;
+	big.extensions.pathLen = "4294967296";
+	for (const auto &c : { std::make_pair(unknown, "no such purpose"),
+			std::make_pair(big, "pathLen") }) {
+		try {
+			Profile::fromTemplate(c.first);
+			QFAIL("migrated");
+		} catch (serviceError &err) {
+			QCOMPARE(err.code, QString("template_not_migratable"));
+			QVERIFY(err.getString().contains(c.second));
+		}
 	}
 }
 

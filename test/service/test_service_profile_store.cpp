@@ -83,6 +83,8 @@ class test_service_profile_store : public ServiceTestCase
 	void invalidImport();
 	void faultyStoredPolicy();
 	void faultyStoredProfile();
+	void faultyProfileRenewal_data();
+	void faultyProfileRenewal();
 	void versionInUseIsKept();
 	void assignmentChecksSignature();
 	void retiredIsNotAssigned();
@@ -616,9 +618,6 @@ void test_service_profile_store::faultyStoredProfile()
 	ProfileStore::assign(ctx, c, "profile", name);
 	pki_x509req *req = csr("/CN=Sub CA", "");
 	QVERIFY(req);
-	pki_x509 *sub = ProfileStore::issue(ctx, c, name, req, nullptr,
-			Registration());
-	QVERIFY(sub);
 	QJsonObject bad = good;
 	QJsonObject bc = bad["basic_constraints"].toObject();
 	bc["pathlen"] = bc.take("path_len");
@@ -657,11 +656,6 @@ void test_service_profile_store::faultyStoredProfile()
 	QCOMPARE(e.last().params["profile"].toString(), name);
 	QVERIFY(refused([&]() {
 		ProfileStore::assign(ctx, other, "profile", name); }));
-	/* the renewal applies the profile version of the certificate again */
-	RenewalSpec renewal;
-	renewal.predecessor = sub;
-	QVERIFY(refused([&]() { renewal.issuanceSpec(); }));
-
 	QCOMPARE(ProfileStore::show("profile", name).document, bad);
 	QCOMPARE(ProfileStore::list("profile").size(), 1);
 	QCOMPARE(ProfileStore::csrProfiles(c), QStringList{ name });
@@ -672,6 +666,138 @@ void test_service_profile_store::faultyStoredProfile()
 	QCOMPARE(ProfileStore::update(ctx, "profile", good).version, 2);
 	ProfileStore::assign(ctx, c, "profile", name);
 	QCOMPARE(code(issue), QString());
+}
+
+/* A certificate issued under a profile version with a mistake: not renewed
+ * while the newest version has one, renewed with a warning afterwards */
+void test_service_profile_store::faultyProfileRenewal_data()
+{
+	QTest::addColumn<QString>("name");
+	QTest::addColumn<bool>("isCa");
+	QTest::newRow("end entity") << "xca-tls-client" << false;
+	QTest::newRow("CA") << "xca-sub-ca" << true;
+}
+
+void test_service_profile_store::faultyProfileRenewal()
+{
+#ifndef OPENSSL_PROGRAM
+	QSKIP("openssl program not found");
+#else
+	QFETCH(QString, name);
+	QFETCH(bool, isCa);
+	const QString member("basic_constraints.pathlen");
+	ProfileStore::importFile(ctx, "profile", QString(SERVICE_TEST_DATA
+		"/profiles/generic/%1.json").arg(name));
+	const QJsonObject good = ProfileStore::show("profile", name).document;
+	pki_x509 *c = ca("EC:prime256v1");
+	ProfileStore::assign(ctx, c, "profile", name);
+	pki_x509req *req = csr("/CN=renewed", "");
+	QVERIFY(req);
+	pki_x509 *old = ProfileStore::issue(ctx, c, name, req, nullptr,
+			Registration());
+	QVERIFY(old);
+	QCOMPARE(old->isCA(), isCa);
+
+	auto damage = [&](int version, const QString &section,
+			const QString &key, const QJsonValue &value) {
+		QJsonObject bad = good;
+		if (section.isEmpty()) {
+			bad[key] = value;
+		} else {
+			QJsonObject s = bad[section].toObject();
+			s[key] = value;
+			bad[section] = s;
+		}
+		XSqlQuery q;
+		SQL_PREPARE(q, "UPDATE profiles SET document=? "
+				"WHERE name=? AND version=?");
+		q.bindValue(0, QString::fromUtf8(QJsonDocument(bad).toJson()));
+		q.bindValue(1, name);
+		q.bindValue(2, version);
+		return q.exec() && q.numRowsAffected() == 1;
+	};
+	RenewalSpec r;
+	r.predecessor = old;
+	r.notBefore = old->getNotBefore();
+	r.notAfter = old->getNotAfter();
+	r.hashAlgo = digest(NID_sha256);
+	/* the renewed certificate, or nullptr and the error in err */
+	serviceError err("", "");
+	auto renew = [&]() -> pki_x509 * {
+		try {
+			return Database.model<db_x509>()->renew(ctx, { r })[0];
+		} catch (serviceError &e) {
+			err = e;
+		}
+		return nullptr;
+	};
+	/* refused with nothing written but the failure entry */
+	auto refused = [&](const QString &rule) {
+		int entries = AuditLog::entries().size();
+		int certs = Store.getAll<pki_x509>().size();
+		if (renew() || err.code != "invalid_profile" ||
+		    err.details["rule"].toString() != rule)
+			return false;
+		QList<AuditEntry> e = AuditLog::entries().mid(entries);
+		return Store.getAll<pki_x509>().size() == certs &&
+			e.size() == 1 && e[0].action == "certificate.renew" &&
+			e[0].result == "failure" &&
+			e[0].errorCode == "invalid_profile";
+	};
+	/* renewed with the same key, recorded under version 1 again */
+	auto renewed = [&](const QString &fault) {
+		pki_x509 *n = renew();
+		if (!n || n->isCA() != isCa || EVP_PKEY_eq(
+				X509_get0_pubkey(n->getCert()),
+				X509_get0_pubkey(old->getCert())) != 1)
+			return false;
+		AuditEntry e = AuditLog::entries().last();
+		XSqlQuery q;
+		SQL_PREPARE(q, "SELECT profile, version FROM issued_profiles "
+				"WHERE item=?");
+		q.bindValue(0, n->getSqlItemId());
+		return q.exec() && q.next() && q.value(0) == name &&
+			q.value(1).toInt() == 1 &&
+			e.action == "certificate.renew" && e.result == "success" &&
+			e.params["profile"].toString() == name &&
+			e.params["profile_version"].toInt() == 1 &&
+			e.params["warning"].toString() ==
+				(fault.isEmpty() ? "" : "profile_version_faulty") &&
+			e.params["profile_fault"].toString() == fault &&
+			r.issuanceSpec().profileFault == fault;
+	};
+	QVERIFY(renewed(""));
+
+	/* not corrected; assigned nowhere and retired as well */
+	QVERIFY(damage(1, "basic_constraints", "pathlen", 0));
+	QVERIFY(refused(member));
+	QVERIFY(err.getString().contains("store a corrected version"));
+	ProfileStore::unassign(ctx, c, "profile", name);
+	QVERIFY(refused(member));
+	ProfileStore::retire(ctx, "profile", name);
+	QVERIFY(refused(member));
+
+	/* corrected: the way out the message names works for that one too */
+	QCOMPARE(ProfileStore::update(ctx, "profile", good).version, 2);
+	QVERIFY(renewed(member));
+	/* retired after that: the certificates of it are still renewed */
+	ProfileStore::retire(ctx, "profile", name);
+	QVERIFY(renewed(member));
+
+	/* the newest version counts, also when the recorded one is right */
+	QVERIFY(damage(2, "san", "keep_csr_order", "yes"));
+	QVERIFY(refused("san.keep_csr_order"));
+	QCOMPARE(ProfileStore::update(ctx, "profile", good).version, 3);
+	QVERIFY(renewed(member));
+
+	/* the chain rules follow the family of the recorded version */
+	QCOMPARE(r.issuanceSpec().chainRules, IssuanceSpec().chainRules);
+	QVERIFY(damage(1, "", "family", "opcua"));
+	QCOMPARE(r.issuanceSpec().chainRules, IssuanceSpec::chain_opcua);
+	QVERIFY(damage(1, "", "family", "opc"));
+	QVERIFY(refused("family"));
+	QVERIFY(err.getString().contains("issue a new certificate"));
+#endif
 }
 
 /* A document that fails its checks is not stored */

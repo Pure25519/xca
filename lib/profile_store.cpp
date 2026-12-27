@@ -80,14 +80,20 @@ static ProfileStore::Document read(XSqlQuery &q, const QString &kind)
 
 /* A stored document as rules. One that an earlier build stored with a
  * mistake is refused wherever it would decide (policies BTD-347, profiles
- * BTD-374); show(), update(), retire() and unassign() do not ask for it. */
+ * BTD-374); show(), update(), retire() and unassign() do not ask for it.
+ * update() is the way out, for a retired profile or one assigned nowhere as
+ * well; only one whose id is wrong has none, and bootstrap never assigned
+ * such a profile, so it issued nothing. */
 template <class Rules> static Rules rules(const ProfileStore::Document &d)
 {
 	try {
 		return Rules::fromJson(d.document);
 	} catch (serviceError &err) {
-		serviceError e(err.code, tr("The stored %1 '%2' (version %3) is faulty, replace or unassign it: %4")
-			.arg(d.kind, d.name).arg(d.version).arg(err.getString()));
+		QString text = d.kind == "profile" ?
+			tr("The stored %1 '%2' (version %3) is faulty, store a corrected version of it: %4") :
+			tr("The stored %1 '%2' (version %3) is faulty, replace or unassign it: %4");
+		serviceError e(err.code, text.arg(d.kind, d.name)
+			.arg(d.version).arg(err.getString()));
 		e.details = err.details;
 		throw e;
 	}

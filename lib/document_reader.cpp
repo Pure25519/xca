@@ -17,8 +17,9 @@ serviceError DocumentReader::invalid(const QString &field,
 		const QString &why) const
 {
 	QString t = text.arg(field);
-	return serviceError(code, why.isEmpty() ? t : t + ": " + why)
-		.with("rule", field);
+	serviceError err(code, why.isEmpty() ? t : t + ": " + why);
+	/* a member "" at the top has no path */
+	return field.isEmpty() ? err : err.with("rule", field);
 }
 
 QString DocumentReader::member(const QString &where, const QString &name)
