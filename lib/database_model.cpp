@@ -166,7 +166,8 @@ static unsigned bxcSchemaVersion()
 {
 	XSqlQuery q;
 
-	SQL_PREPARE(q, "SELECT value FROM settings WHERE key_='bxc_schema'");
+	SQL_PREPARE(q, "SELECT value FROM settings" + noIndex() +
+			" WHERE key_='bxc_schema'");
 	execOrThrow(q);
 	return nextOrThrow(q) ? q.value(0).toUInt() : 0;
 }
@@ -801,7 +802,15 @@ void database_model::timerEvent(QTimerEvent *event)
 	XSqlQuery q;
 	SQL_PREPARE(q, "SELECT MAX(stamp) from items");
 	q.exec();
-	if (!q.first())
+	bool found = q.first();
+	/* a read that fails changes nothing: the next tick asks again
+	 * (BTD-372) */
+	if (q.lastError().isValid()) {
+		qWarning() << "Database changes not read:"
+				<< q.lastError().text();
+		return;
+	}
+	if (!found)
 		return;
 	stamp = q.value(0).toULongLong();
 	q.finish();
@@ -814,6 +823,12 @@ void database_model::timerEvent(QTimerEvent *event)
 		QList<enum pki_type> typelist;
 		while (q.next())
 			typelist << (enum pki_type)q.value(0).toInt();
+		/* neither a reload of a part of the types nor the stamp */
+		if (q.lastError().isValid()) {
+			qWarning() << "Database changes not read:"
+					<< q.lastError().text();
+			return;
+		}
 
 		q.finish();
 		qDebug() << "CHANGED" << typelist;

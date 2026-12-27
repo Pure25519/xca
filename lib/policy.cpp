@@ -761,8 +761,8 @@ void Policy::check(const IssuanceSpec &spec, const pki_x509 *cert,
 			signers << id.toLongLong();
 	}
 	SQL_PREPARE(q, "SELECT c.item, c.issuer, c.serial, c.cert, i.name "
-			"FROM certs c JOIN items i ON i.id = c.item "
-			"WHERE i.del = 0");
+			"FROM certs c" + noIndex() + " JOIN items i" +
+			noIndex() + " ON i.id = c.item WHERE i.del = 0");
 	execOrThrow(q);
 	while (nextOrThrow(q)) {
 		/* the certificate a renewal or rekey replaces does not count

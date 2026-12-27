@@ -92,8 +92,8 @@ Policy ProfileStore::policy(const QString &name)
 static int newestVersion(const QString &kind, const QString &name)
 {
 	XSqlQuery q;
-	SQL_PREPARE(q, QString("SELECT MAX(version) FROM %1 WHERE name=?")
-			.arg(table(kind)));
+	SQL_PREPARE(q, QString("SELECT MAX(version) FROM %1%2 WHERE name=?")
+			.arg(table(kind), noIndex()));
 	q.bindValue(0, name);
 	q.exec();
 	throwOnError(q);

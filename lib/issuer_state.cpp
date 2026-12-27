@@ -1023,7 +1023,8 @@ static QString caSet(const pki_x509 *without = nullptr)
 static QString marker()
 {
 	XSqlQuery q;
-	SQL_PREPARE(q, "SELECT value FROM settings WHERE key_=?");
+	SQL_PREPARE(q, "SELECT value FROM settings" + noIndex() +
+			" WHERE key_=?");
 	q.bindValue(0, markerKey);
 	execOrThrow(q);
 	return q.first() ? q.value(0).toString() : QString();
@@ -1061,7 +1062,7 @@ bool IssuerState::markerCurrent(const pki_x509 *without)
 void IssuerState::saveMarker()
 {
 	XSqlQuery q;
-	SQL_PREPARE(q, "DELETE FROM settings WHERE key_=?");
+	SQL_PREPARE(q, "DELETE FROM settings" + noIndex() + " WHERE key_=?");
 	q.bindValue(0, markerKey);
 	execOrThrow(q);
 	SQL_PREPARE(q, "INSERT INTO settings (key_, value) VALUES (?, ?)");

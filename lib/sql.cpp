@@ -368,8 +368,9 @@ bool XSqlQuery::hasSettings()
 	if (db.driverName() != "QSQLITE")
 		return db.tables().contains(table_prefix + "settings");
 	QSqlQuery q(db);
-	if (!q.prepare("SELECT 1 FROM sqlite_master WHERE type='table' "
-			"AND name=?"))
+	/* SQLite takes names without regard to case (BTD-372) */
+	if (!q.prepare("SELECT 1 FROM sqlite_master WHERE lower(type)='table' "
+			"AND lower(name)=lower(?)"))
 		throwSqlError(q.lastError(),
 			QObject::tr("The database cannot be read"));
 	q.addBindValue(table_prefix + "settings");

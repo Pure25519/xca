@@ -514,7 +514,12 @@ void db_key::changeDatabasePassword(const Passwd &pass)
 	/* a key whose row was left out on open (BTD-95) is not in the
 	 * store and would keep the old password under the new hash */
 	XSqlQuery q("SELECT COUNT(*) FROM private_keys WHERE ownPass=0");
-	if (q.first() && q.value(0).toInt() != key_list.size())
+	bool counted = q.first();
+	/* without the count nobody knows that all keys are here */
+	if (q.lastError().isValid())
+		throwSqlError(q.lastError(), tr("The private keys "
+			"cannot be counted"));
+	if (counted && q.value(0).toInt() != key_list.size())
 		throw serviceError("database_incomplete", tr("%1 private "
 			"key(s) of the database could not be loaded; the "
 			"password is not changed").arg(q.value(0).toInt() -

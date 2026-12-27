@@ -1579,7 +1579,8 @@ static QByteArray publicKey(const QString &id)
 {
 	XSqlQuery q;
 
-	SQL_PREPARE(q, "SELECT public_key FROM audit_keys WHERE key_id=?");
+	SQL_PREPARE(q, "SELECT public_key FROM audit_keys" + noIndex() +
+			" WHERE key_id=?");
 	q.bindValue(0, id);
 	q.exec();
 	throwOnError(q);

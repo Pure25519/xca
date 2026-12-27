@@ -139,7 +139,8 @@ bool CaUrls::operator==(const CaUrls &other) const
 static bool readRow(const QString &key, QString *value)
 {
 	XSqlQuery q;
-	SQL_PREPARE(q, "SELECT value FROM settings WHERE key_=?");
+	SQL_PREPARE(q, "SELECT value FROM settings" + noIndex() +
+			" WHERE key_=?");
 	q.bindValue(0, key);
 	execOrThrow(q);
 	if (!q.first())
@@ -203,7 +204,7 @@ bool CaUrls::stored(const pki_x509 *ca)
 static void deleteRow(const QString &key)
 {
 	XSqlQuery q;
-	SQL_PREPARE(q, "DELETE FROM settings WHERE key_=?");
+	SQL_PREPARE(q, "DELETE FROM settings" + noIndex() + " WHERE key_=?");
 	q.bindValue(0, key);
 	execOrThrow(q);
 }
@@ -240,7 +241,7 @@ static QMap<QString, QPair<QString, QString> > issuersByKey()
 	XSqlQuery q;
 	SQL_PREPARE(q, "SELECT item FROM certs");
 	execOrThrow(q);
-	while (q.next())
+	while (nextOrThrow(q))
 		if (!Store.find(q.value(0).toULongLong()))
 			missing << q.value(0);
 	SQL_PREPARE(q, "SELECT cert FROM certs WHERE item=?");
@@ -279,10 +280,10 @@ void CaUrls::checkNames(const pki_x509 *ca,
 		skip << keyOf(IssuerState::issuerId(c));
 	QMap<QString, QString> rows;
 	XSqlQuery q;
-	SQL_PREPARE(q, "SELECT key_, value FROM settings WHERE key_ LIKE "
-			"'caurl%'");
+	SQL_PREPARE(q, "SELECT key_, value FROM settings" + noIndex() +
+			" WHERE key_ LIKE 'caurl%'");
 	execOrThrow(q);
-	while (q.next()) {
+	while (nextOrThrow(q)) {
 		QString key = q.value(0).toString().trimmed();
 		if (!skip.contains(key) && key.startsWith(prefixKey))
 			rows[key] = q.value(1).toString();
