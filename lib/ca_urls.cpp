@@ -348,20 +348,19 @@ bool CaUrls::store(const ServiceContext &ctx, const pki_x509 *ca,
 		if (!changed)
 			return;
 		checkNames(ca, sameRun);
-		deleteRow(key);
-		if (!isEmpty()) {
+		if (isEmpty()) {
+			deleteRow(key);
+		} else {
 			QJsonObject o;
 			o["issuer_id"] = id;
 			for (enum kind k : kinds)
 				o[members[k]] = QJsonArray::fromStringList(
 							list[k]);
-			XSqlQuery q;
-			SQL_PREPARE(q, "INSERT INTO settings (key_, value) "
-					"VALUES (?, ?)");
-			q.bindValue(0, key);
-			q.bindValue(1, QString::fromUtf8(QJsonDocument(o)
-					.toJson(QJsonDocument::Compact)));
-			execOrThrow(q);
+			QSqlError e = storeSettingsRow(key, QString::fromUtf8(
+				QJsonDocument(o).toJson(
+						QJsonDocument::Compact)));
+			if (e.isValid())
+				throwSqlError(e, QObject::tr("Database error"));
 		}
 		old.auditParams(params, "old_");
 		AuditLog::append(ctx, actionUrls, "certificate",

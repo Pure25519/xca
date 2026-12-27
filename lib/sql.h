@@ -177,4 +177,9 @@ bool nextOrThrow(XSqlQuery &q, const QString &what = QString());
  * (BTD-156, BTD-371). Empty for the other databases. */
 QString noIndex();
 
+/* Stores a row of settings, in the caller's transaction: looked up in the
+ * table and updated, else inserted. A DELETE of a row that an index lacks
+ * fails (BTD-372) */
+QSqlError storeSettingsRow(const QString &key, const QString &value);
+
 #endif

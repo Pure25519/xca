@@ -504,7 +504,7 @@ IssuanceSpec RenewalSpec::issuanceSpec() const
 						predecessor->getSerial()))
 			throw serviceError("key_compromised",
 				QCoreApplication::translate("RenewalSpec",
-				"'%1' is revoked for key compromise; its key is never used again, only a re-key renews it")
+				"'%1' is revoked for a compromise of its key; it is not renewed with that key, only a re-key renews it")
 				.arg(predecessor->getIntName()));
 		IssuerState::refuseDamagedRows();
 	}

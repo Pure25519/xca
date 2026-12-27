@@ -10,6 +10,7 @@
 #include "db_x509.h"
 #include "exception.h"
 #include "func.h"
+#include "issuance.h"
 #include "pki_crl.h"
 #include "pki_x509.h"
 #include "sql.h"
@@ -222,8 +223,12 @@ static QString storedSerial(const QVariant &caId, const QString &hex)
 static QHash<QString, revocationRow> rowMap(const QVariant &caId)
 {
 	QHash<QString, revocationRow> map;
-	for (const revocationRow &r : IssuerState::rows(caId))
-		map.insert(IssuerState::normalized(r.serial), r);
+	/* of two rows for one serial the first one, as in crlEntries() */
+	for (const revocationRow &r : IssuerState::rows(caId)) {
+		QString hex = IssuerState::normalized(r.serial);
+		if (!map.contains(hex))
+			map.insert(hex, r);
+	}
 	return map;
 }
 
@@ -325,14 +330,20 @@ bool IssuerState::isRevoked(const pki_x509 *ca, const a1int &serial)
 	return false;
 }
 
+bool IssuerState::compromisesKey(int reason)
+{
+	return reason == CRL_REASON_KEY_COMPROMISE ||
+		reason == CRL_REASON_CA_COMPROMISE ||
+		reason == CRL_REASON_AA_COMPROMISE;
+}
+
 bool IssuerState::keyCompromised(const pki_x509 *ca, const a1int &serial)
 {
 	const QString hex = serial.toHex();
 	for (const QVariant &id : primaryFirst(ca)) {
 		for (const revocationRow &r : rows(id)) {
 			if (normalized(r.serial) == hex &&
-			    r.record.value(4).toInt() ==
-						CRL_REASON_KEY_COMPROMISE)
+			    compromisesKey(r.record.value(4).toInt()))
 				return true;
 		}
 	}
@@ -498,21 +509,46 @@ void IssuerState::storeCrlNumber(pki_x509 *ca, qint64 number,
 	}
 }
 
+/* The state of cert from its row in own, else in all; undone by a
+ * rollback */
+static void show(pki_x509 *cert, const QHash<QString, revocationRow> &own,
+		const QHash<QString, revocationRow> &all)
+{
+	const QString hex = cert->getSerial().toHex();
+	const x509rev old = cert->getRevocation();
+	cert->setRevoked(own.contains(hex) ? own[hex].rev() :
+			all.contains(hex) ? all[hex].rev() : x509rev());
+	DbTransaction::onRollback([cert, old]() {
+		cert->setRevoked(old);
+	});
+}
+
 void IssuerState::refresh(const pki_x509 *ca)
 {
-	for (pki_x509 *g : generations(ca)) {
-		QHash<QString, revocationRow> map = rowMap(g->getSqlItemId());
+	const QList<pki_x509 *> list = generations(ca);
+	/* as loadContainer(): a row of any generation counts */
+	QHash<QString, revocationRow> all;
+	QList<QHash<QString, revocationRow> > maps;
+	for (pki_x509 *g : list) {
+		maps << rowMap(g->getSqlItemId());
+		for (auto i = maps.last().cbegin(); i != maps.last().cend(); ++i)
+			if (!all.contains(i.key()))
+				all.insert(i.key(), i.value());
+	}
+	/* certificates whose issuer column is empty hang below no CA */
+	for (pki_x509 *cert : Store.getAll<pki_x509>()) {
+		if (cert->getSigner() || (!cert->isRevoked() &&
+		    !all.contains(cert->getSerial().toHex())))
+			continue;
+		if (list.contains(RenewalSpec::issuerOf(cert)))
+			show(cert, all, all);
+	}
+	for (int k = 0; k < list.size(); k++) {
+		pki_x509 *g = list[k];
 		foreach(pki_base *p, g->getChildItems()) {
 			pki_x509 *cert = dynamic_cast<pki_x509 *>(p);
-			if (!cert)
-				continue;
-			QString hex = cert->getSerial().toHex();
-			x509rev old = cert->getRevocation();
-			cert->setRevoked(map.contains(hex) ? map[hex].rev() :
-							x509rev());
-			DbTransaction::onRollback([cert, old]() {
-				cert->setRevoked(old);
-			});
+			if (cert)
+				show(cert, maps[k], all);
 		}
 		qint64 n = storedNumber(g->getSqlItemId());
 		a1int num;
@@ -1075,14 +1111,9 @@ bool IssuerState::markerCurrent(const pki_x509 *without)
 
 void IssuerState::saveMarker()
 {
-	XSqlQuery q;
-	SQL_PREPARE(q, "DELETE FROM settings" + noIndex() + " WHERE key_=?");
-	q.bindValue(0, markerKey);
-	execOrThrow(q);
-	SQL_PREPARE(q, "INSERT INTO settings (key_, value) VALUES (?, ?)");
-	q.bindValue(0, markerKey);
-	q.bindValue(1, caSet());
-	execOrThrow(q);
+	QSqlError e = storeSettingsRow(markerKey, caSet());
+	if (e.isValid())
+		throwSqlError(e, QObject::tr("Database error"));
 }
 
 bool IssuerState::incomplete()

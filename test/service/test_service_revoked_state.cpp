@@ -6,6 +6,7 @@
  */
 
 #include <QFile>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QSqlError>
 #include <QSqlQuery>
@@ -17,6 +18,8 @@
 #include "lib/database_model.h"
 #include "lib/db_key.h"
 #include "lib/db_x509.h"
+#include "lib/func_base.h"
+#include "lib/issuer_state.h"
 #include "lib/importexport.h"
 #include "lib/issuance.h"
 #include "lib/json_report.h"
@@ -49,7 +52,7 @@ class test_service_revoked_state : public ServiceTestCase
 		return dynamic_cast<pki_x509 *>(certs()->getByName(name));
 	}
 	pki_x509 *issue(const QString &cn, pki_x509 *signer,
-			pki_key *key = nullptr);
+			pki_key *key = nullptr, bool ca = false);
 	QString issueCode(const QString &cn, pki_x509 *signer,
 			pki_key *key = nullptr);
 	QString renewCode(pki_x509 *old, bool rekey = false);
@@ -63,13 +66,19 @@ class test_service_revoked_state : public ServiceTestCase
 	void rowUnderAnotherGeneration_data();
 	void rowUnderAnotherGeneration();
 	void damagedRowIsWarnedAtTheOpening();
+	void damagedRowIsAMessageBoxInTheGui();
+	void refreshLooksAtEveryGeneration_data();
+	void refreshLooksAtEveryGeneration();
+	void firstOfTwoRowsCounts();
+	void everyCompromiseProtectsTheKey_data();
+	void everyCompromiseProtectsTheKey();
 	void noIndexFileWithADamagedRow();
 	void uniquenessReadsTheSerialAsNumber_data();
 	void uniquenessReadsTheSerialAsNumber();
 };
 
 pki_x509 *test_service_revoked_state::issue(const QString &cn,
-		pki_x509 *signer, pki_key *key)
+		pki_x509 *signer, pki_key *key, bool ca)
 {
 	QDateTime now = QDateTime::currentDateTimeUtc();
 	IssuanceSpec spec;
@@ -83,7 +92,7 @@ pki_x509 *test_service_revoked_state::issue(const QString &cn,
 	spec.hashAlgo = digest(NID_sha256);
 	spec.extensions.subjectKeyId = true;
 	spec.extensions.authorityKeyId = true;
-	if (signer) {
+	if (signer && !ca) {
 		spec.extensions.basicCA = ExtensionSpec::bc_not_ca;
 		spec.extensions.keyUsage << "digitalSignature";
 	} else {
@@ -214,7 +223,9 @@ void test_service_revoked_state::rowUnderAnotherGeneration()
 void test_service_revoked_state::damagedRowIsWarnedAtTheOpening()
 {
 	revokedAlice(1);
-	QVERIFY(sql("UPDATE revocations SET caId='x' || caId"));
+	/* the text of the row goes to stderr and into a message box */
+	QVERIFY(sql("UPDATE revocations SET caId='x' || caId, "
+		"serial=char(10) || char(27) || '<b>&'"));
 	warning->takeNotices();
 	reopenDatabase();
 	QStringList warned = warning->takeNotices()
@@ -222,11 +233,119 @@ void test_service_revoked_state::damagedRowIsWarnedAtTheOpening()
 	QCOMPARE(warned.size(), 1);
 	QVERIFY2(warned[0].contains("may be shown as not revoked"),
 		qPrintable(warned[0]));
+	for (QChar c : { QChar('\n'), QChar(27), QChar('<'), QChar('&') })
+		QVERIFY2(!warned[0].contains(c), qPrintable(warned[0]));
 	/* a reload of the certificates does not repeat it */
 	certs()->reloadContainer(QList<enum pki_type>() << x509);
 	QVERIFY(warning->takeNotices().filter("database_damaged").isEmpty());
 	/* certificates are still issued */
 	QCOMPARE(issueCode("carol", cert("Root")), QString("<issued>"));
+}
+
+void test_service_revoked_state::damagedRowIsAMessageBoxInTheGui()
+{
+	revokedAlice(1);
+	QVERIFY(sql("UPDATE revocations SET caId='x' || caId"));
+	struct Gui {
+		Gui() { is_gui_app = true; }
+		~Gui() { is_gui_app = false; }
+	} gui;
+	warning->expectMessage("may be shown as not revoked");
+	reopenDatabase();
+}
+
+void test_service_revoked_state::refreshLooksAtEveryGeneration_data()
+{
+	QTest::addColumn<bool>("heal");
+
+	QTest::newRow("restored by the repair of the issuer") << true;
+	QTest::newRow("added and released by hand") << false;
+}
+
+/* alice without issuer column: hers is no CA's child, but the state in memory
+ * follows the table in the same session */
+void test_service_revoked_state::refreshLooksAtEveryGeneration()
+{
+	QFETCH(bool, heal);
+	revokedAlice(1);
+	pki_x509 *old = cert("Root");
+	issue("Root", nullptr, old->getRefKey());
+	QString alice = cert("alice")->getSqlItemId().toString();
+	QVERIFY(sql("UPDATE certs SET issuer=NULL WHERE item=" + alice));
+	QVERIFY(sql("DELETE FROM revocations"));
+	/* a changed set of CAs: the full repair */
+	QVERIFY(sql("UPDATE settings SET value='' WHERE key_ LIKE "
+			"'bxc_issuer%'"));
+	reopenDatabase();
+	QVERIFY(!cert("alice")->isRevoked());
+	QVERIFY(!cert("alice")->getSigner());
+
+	if (heal) {
+		IssuerState::heal(ctx);
+		QVERIFY(cert("alice")->isRevoked());
+		QJsonArray entries = JsonReport::index()["items"].toArray();
+		int revoked = 0;
+		for (const QJsonValue &v : entries)
+			if (v.toObject()["serial"] == JsonReport::serial(
+					cert("alice")->getSerial()))
+				revoked += v.toObject()["status"] == "revoked";
+		QCOMPARE(revoked, 1);
+		return;
+	}
+	x509rev rev;
+	rev.setSerial(cert("alice")->getSerial());
+	rev.setDate(a1time());
+	auto replace = [this](const QList<x509rev> &list) {
+		Transaction;
+		TransThrow();
+		IssuerState::replace(ctx, cert("Root"), list);
+		IssuerState::refresh(cert("Root"));
+		TransCommitThrow();
+	};
+	replace({ rev });
+	QVERIFY(cert("alice")->isRevoked());
+	replace({});
+	QVERIFY(!cert("alice")->isRevoked());
+}
+
+void test_service_revoked_state::firstOfTwoRowsCounts()
+{
+	revokedAlice(1);
+	QVERIFY(sql("INSERT INTO revocations (caId, serial, date, invaldate, "
+		"crlNo, reasonBit) SELECT caId, lower(serial), date, "
+		"invaldate, crlNo, 6 FROM revocations"));
+	reopenDatabase();
+	QCOMPARE(cert("alice")->getRevocation().getReasonBit(), 1);
+	/* and after a change of the rows of this issuer */
+	certs()->revoke(ctx, cert("bob"), x509rev());
+	QCOMPARE(cert("alice")->getRevocation().getReasonBit(), 1);
+}
+
+void test_service_revoked_state::everyCompromiseProtectsTheKey_data()
+{
+	QTest::addColumn<int>("reason");
+	QTest::addColumn<QString>("code");
+
+	QTest::newRow("keyCompromise") << 1 << "key_compromised";
+	QTest::newRow("cACompromise") << 2 << "key_compromised";
+	QTest::newRow("aACompromise") << 10 << "key_compromised";
+	QTest::newRow("superseded") << 4 << "<renewed>";
+}
+
+/* a sub CA revoked for a compromise is not renewed with its key */
+void test_service_revoked_state::everyCompromiseProtectsTheKey()
+{
+	QFETCH(int, reason);
+	QFETCH(QString, code);
+	pki_x509 *root = issue("Root", nullptr);
+	pki_x509 *sub = issue("Sub", root, nullptr, true);
+	x509rev rev;
+	rev.setReason(x509rev::crlreasons().value(reason == 10 ? 9 : reason));
+	certs()->revoke(ctx, sub, rev);
+	QCOMPARE(sub->getRevocation().getReasonBit(), reason);
+
+	QCOMPARE(renewCode(sub), code);
+	QCOMPARE(renewCode(sub, true), QString("<renewed>"));
 }
 
 void test_service_revoked_state::noIndexFileWithADamagedRow()

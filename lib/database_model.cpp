@@ -76,7 +76,9 @@ void database_model::damagedRevocation(const QString &caId,
 		QString row = tr("CA '%1', serial '%2'")
 				.arg(caId.left(40), serial.left(40));
 		for (QChar &c : row)
-			if (!c.isPrint())
+			/* '<' and '&': the message box would take the text
+			 * for rich text */
+			if (!c.isPrint() || c == '<' || c == '&')
 				c = '?';
 		damagedRevocationRow = row;
 	}
@@ -403,6 +405,10 @@ QSqlError database_model::initSqlDB()
 				return q.lastError();
 			}
 		}
+		/* a step that does not raise the version read back would be
+		 * run again for ever: the check below refuses (BTD-372) */
+		if (static_cast<unsigned>(XSqlQuery::schemaVersion()) <= i)
+			break;
 	}
 
 	if (i < MAX_SCHEMAS)
@@ -431,6 +437,10 @@ QSqlError database_model::initSqlDB()
 		}
 		if (i == 0)
 			auditCreated = true;
+		/* as above: the step writes the row through the index, the
+		 * version is read from the table */
+		if (bxcSchemaVersion() <= i)
+			break;
 	}
 
 	if (i < BXC_MAX_SCHEMAS)

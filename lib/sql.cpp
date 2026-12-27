@@ -336,6 +336,23 @@ void throwSqlError(const QSqlError &e, const QString &what)
 				QString("%1: %2").arg(what, reason));
 }
 
+QSqlError storeSettingsRow(const QString &key, const QString &value)
+{
+	XSqlQuery q;
+	SQL_PREPARE(q, "SELECT 1 FROM settings" + noIndex() + " WHERE key_=?");
+	q.bindValue(0, key);
+	bool stored = q.exec() && q.next();
+	if (q.lastError().isValid())
+		return q.lastError();
+	SQL_PREPARE(q, stored ?
+		"UPDATE settings" + noIndex() + " SET value=? WHERE key_=?" :
+		QString("INSERT INTO settings (value, key_) VALUES (?, ?)"));
+	q.bindValue(0, value);
+	q.bindValue(1, key);
+	q.exec();
+	return q.lastError();
+}
+
 QString noIndex()
 {
 	return QSqlDatabase::database().driverName() == "QSQLITE" ?

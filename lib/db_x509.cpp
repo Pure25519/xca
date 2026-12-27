@@ -60,6 +60,7 @@ void db_x509::loadContainer()
 	 * a number. view_certs joins the text of the serial, and a lookup
 	 * may go through a damaged index (BTD-372). "CA:serial" to row */
 	QHash<QString, x509rev> revoked;
+	QSet<QString> serials;
 	/* as in db_base::loadContainer(): the first row of an item counts */
 	QSet<qlonglong> seen;
 	SQL_PREPARE(q, "SELECT caId, serial, date, invaldate, crlNo, "
@@ -71,9 +72,14 @@ void db_x509::loadContainer()
 				q.value(0).toString(), q.value(1).toString());
 			continue;
 		}
-		revoked[QString::number(q.value(0).toLongLong()) + ":" +
-			IssuerState::normalized(q.value(1).toString())] =
-					x509rev(q.record(), 1);
+		/* of two rows the first one, as in crlEntries() */
+		const QString serial =
+			IssuerState::normalized(q.value(1).toString());
+		const QString key = QString::number(q.value(0).toLongLong()) +
+				":" + serial;
+		serials << serial;
+		if (!revoked.contains(key))
+			revoked.insert(key, x509rev(q.record(), 1));
 	}
 	SQL_PREPARE(q, "SELECT item, issuer FROM certs "
 			"WHERE issuer is NOT NULL");
@@ -107,9 +113,9 @@ void db_x509::loadContainer()
 	 * whose issuer column is empty since its generation was deleted */
 	QHash<pki_x509 *, QList<QVariant> > generations;
 	for (pki_x509 *cert : Store.getAll<pki_x509>()) {
-		if (revoked.isEmpty())
-			break;
-		if (cert->isRevoked())
+		/* issuerOf() walks the store: only for a revoked serial */
+		if (cert->isRevoked() ||
+		    !serials.contains(cert->getSerial().toHex()))
 			continue;
 		pki_x509 *issuer = cert->getSigner();
 		if (!issuer)
@@ -544,9 +550,8 @@ static AuditParams issuanceParams(const IssuanceSpec &spec)
 		p.set("rekey", rekey);
 		if (spec.keepSerial)
 			p.set("serial_kept", true);
-		if (rekey && old->isRevoked() &&
-		    old->getRevocation().getReasonBit() ==
-				CRL_REASON_KEY_COMPROMISE)
+		if (rekey && old->isRevoked() && IssuerState::compromisesKey(
+				old->getRevocation().getReasonBit()))
 			p.warn("predecessor_key_compromised");
 	}
 	QStringList policies;

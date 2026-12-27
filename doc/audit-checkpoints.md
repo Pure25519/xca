@@ -300,12 +300,14 @@ is a mismatch of the field `row`. While it exists (BTD-372):
 A command that has to create a CRL (`init`, `bootstrap`, `revoke`, `crl`, or `sign` and `renew` when
 the CRL is due or lacks an entry) fails as a whole; otherwise certificates are still issued.
 
-Repair: restore a backup. Without one, revoke the certificate again in XCA (this writes a new row)
+Repair: close the database and stop `xca-server` first, and open it again afterwards: an index made
+before that shows the state of the last opening. Restore a backup. Without one, revoke the certificate again in XCA (this writes a new row)
 and then delete the damaged row. With `bxc-pki` only, delete the row and then revoke again before
 anything is renewed. A deleted row, or one changed to another CA, serial or reason, is found by
-`--audit-verify` only. `list --status` compares the serial as text: a certificate whose serial is
-spelled differently in the table is shown as revoked but listed as `valid`, and so is the
-certificate of a damaged row.
+`--audit-verify` only. `list --status` compares the serial as text and reads the issuer column: a
+certificate whose serial is spelled differently in the table, or whose issuer column is empty since
+its generation of the CA was deleted, is shown as revoked but listed as `valid`. The certificate of
+a damaged row may be shown as not revoked and is then listed as `valid`, too.
 
 When a read of the items stops with an SQL error, XCA reports it and signs no certificate, request or
 CRL until the database is opened again; audit checkpoints are still signed. A row that only does not

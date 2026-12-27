@@ -209,7 +209,6 @@ void db_base::loadContainer()
 				<< sqlHashTable << "ignored";
 			continue;
 		}
-		ids << id;
 
 		enum pki_type t;
 		QSqlRecord rec = q.record();
@@ -241,6 +240,8 @@ void db_base::loadContainer()
 				ex.getString() };
 			continue;
 		}
+		/* only a row that loaded: else the next one may */
+		ids << id;
 		rootItem->insert(pki);
 		treeItem->insert(pki);
 		if (!reuse)

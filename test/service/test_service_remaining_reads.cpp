@@ -480,7 +480,7 @@ void test_service_remaining_reads::failingReads()
 		next.set(CaUrls::crl, { "http://pki.example/c/new.crl" });
 		if (reader == "ca urls rows") {
 			QString key = value("SELECT key_ FROM settings WHERE "
-				"key_ LIKE 'caurl%' ORDER BY key_ DESC LIMIT 1")
+				"key_ LIKE 'caurl%' ORDER BY rowid DESC LIMIT 1")
 				.toString();
 			QVERIFY(failingSettings(key, "value"));
 		} else {

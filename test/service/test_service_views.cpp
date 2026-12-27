@@ -51,6 +51,7 @@ class test_service_views : public ServiceTestCase
 	void alteredViewHidesNothing();
 	void secondRowOfAnItem_data();
 	void secondRowOfAnItem();
+	void unreadableFirstRow();
 };
 
 pki_x509 *test_service_views::issue(const QString &cn, pki_x509 *signer)
@@ -139,6 +140,7 @@ void test_service_views::secondRowOfAnItem_data()
 
 	QTest::newRow("revocation") << "revocations";
 	QTest::newRow("authority") << "authority";
+	QTest::newRow("certificate, another issuer") << "certs";
 }
 
 /* A second row of a joined table makes a second row of the view result */
@@ -149,7 +151,17 @@ void test_service_views::secondRowOfAnItem()
 	pki_x509 *alice = issue("alice", ca);
 	certs()->revoke(ctx, alice, x509rev());
 	qint64 id = alice->getSqlItemId().toLongLong();
-	QVERIFY(sql(QString("INSERT INTO %1 SELECT * FROM %1").arg(table)));
+	if (table == "certs") {
+		qint64 other = issue("Other", nullptr)->getSqlItemId()
+				.toLongLong();
+		QVERIFY(sql("CREATE TEMP TABLE zz AS SELECT * FROM certs "
+			"WHERE item=" + QString::number(id)));
+		QVERIFY(sql("UPDATE zz SET issuer=" + QString::number(other)));
+		QVERIFY(sql("INSERT INTO certs SELECT * FROM zz"));
+	} else {
+		QVERIFY(sql(QString("INSERT INTO %1 SELECT * FROM %1")
+				.arg(table)));
+	}
 	if (table == "authority")
 		QVERIFY(sql(QString("INSERT INTO authority (item) VALUES (%1), "
 			"(%1)").arg(id)));
@@ -159,12 +171,29 @@ void test_service_views::secondRowOfAnItem()
 	alice = static_cast<pki_x509 *>(certs()->getByName("alice"));
 	QVERIFY(ca);
 	QVERIFY(alice);
-	QCOMPARE(Store.getAll<pki_x509>().size(), 2);
+	const int certificates = table == "certs" ? 3 : 2;
+	QVERIFY(alice->isRevoked());
+	QCOMPARE(Store.getAll<pki_x509>().size(), certificates);
 	QCOMPARE(alice->getParent(), static_cast<pki_base *>(ca));
 	/* and after a reload */
 	certs()->reloadContainer(QList<enum pki_type>() << x509);
-	QCOMPARE(Store.getAll<pki_x509>().size(), 2);
+	QCOMPARE(Store.getAll<pki_x509>().size(), certificates);
 	QCOMPARE(alice->getParent(), static_cast<pki_base *>(ca));
+}
+
+/* The first of two rows of a certificate does not decode: the second one is
+ * loaded */
+void test_service_views::unreadableFirstRow()
+{
+	pki_x509 *ca = issue("Root", nullptr);
+	pki_x509 *alice = issue("alice", ca);
+	QString id = alice->getSqlItemId().toString();
+	QVERIFY(sql("INSERT INTO certs SELECT * FROM certs WHERE item=" + id));
+	QVERIFY(sql("UPDATE certs SET cert='AAAA' WHERE rowid=(SELECT "
+		"MIN(rowid) FROM certs WHERE item=" + id + ")"));
+	warning->expectMessage("cannot be read");
+	reopenDatabase();
+	QVERIFY(certs()->getByName("alice"));
 }
 
 XCA_SERVICE_TEST_MAIN(test_service_views)
