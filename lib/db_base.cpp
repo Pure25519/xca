@@ -8,6 +8,7 @@
 #include <QHash>
 #include <QSet>
 #include "db_base.h"
+#include "index_check.h"
 #include "ca_urls.h"
 #include "crl_policy.h"
 #include "database_model.h"
@@ -134,16 +135,94 @@ static QString rowType(enum pki_type t)
 	}
 }
 
+/* The result of the view "view_<view>". The program reads with this text of
+ * its own, not through the view of the database file, which anybody who can
+ * write the file can replace (BTD-372). The schema creates the views from it
+ * for other readers of the file. */
+QString db_base::viewSelect(const QString &view)
+{
+	static const QHash<QString, QString> selects {
+		{ "public_keys", "SELECT "
+			"items.id, items.name, items.type AS item_type, items.date, "
+			"items.source, items.comment, "
+			"public_keys.type as key_type, public_keys.len, public_keys.\"public\", "
+			"private_keys.ownPass, "
+			"tokens.card_manufacturer, tokens.card_serial, tokens.card_model, "
+			"tokens.card_label, tokens.slot_label, tokens.object_id "
+			"FROM public_keys LEFT JOIN items ON public_keys.item = items.id "
+			"LEFT JOIN private_keys ON private_keys.item = public_keys.item "
+			"LEFT JOIN tokens ON public_keys.item = tokens.item" },
+		{ "certs", "SELECT "
+			"items.id, items.name, items.type, items.date AS item_date, "
+			"items.source, items.comment, "
+			"x509super.pkey, "
+			"certs.serial AS certs_serial, certs.issuer, certs.ca, certs.cert, "
+			"authority.template, authority.crlExpire, "
+			"authority.crlNo AS auth_crlno, authority.crlDays, authority.dnPolicy, "
+			"revocations.serial, revocations.date, revocations.invaldate, "
+			"revocations.crlNo, revocations.reasonBit "
+			"FROM certs LEFT JOIN items ON certs.item = items.id "
+			"LEFT JOIN x509super ON x509super.item = certs.item "
+			"LEFT JOIN authority ON authority.item = certs.item "
+			"LEFT JOIN revocations ON revocations.caId = certs.issuer "
+			"AND revocations.serial = certs.serial" },
+		{ "requests", "SELECT "
+			"items.id, items.name, items.type, items.date, "
+			"items.source, items.comment, "
+			"x509super.pkey, "
+			"requests.request, requests.signed "
+			"FROM requests LEFT JOIN items ON requests.item = items.id "
+			"LEFT JOIN x509super ON x509super.item = requests.item" },
+		{ "crls", "SELECT "
+			"items.id, items.name, items.type, items.date, "
+			"items.source, items.comment, "
+			"crls.num, crls.issuer, crls.crl "
+			"FROM crls LEFT JOIN items ON crls.item = items.id " },
+		{ "templates", "SELECT "
+			"items.id, items.name, items.type, items.date, "
+			"items.source, items.comment, "
+			"templates.version, templates.template "
+			"FROM templates LEFT JOIN items ON templates.item = items.id" },
+		{ "private", "SELECT "
+			"name, private FROM private_keys JOIN items ON "
+			"items.id = private_keys.item" },
+	};
+	Q_ASSERT(selects.contains(view));
+	return selects[view];
+}
+
 void db_base::loadContainer()
 {
 	XSqlQuery q;
 	QString stmt;
 
 	try {
-	SQL_PREPARE(q, QString("SELECT * FROM view_") + sqlHashTable);
+	QString select = viewSelect(sqlHashTable);
+	/* A damaged index must not join a key to another certificate
+	 * (BTD-372): every table but items, which is read by its rowid, is
+	 * then read as it is. The subquery gets an index of its own */
+	if (IndexCheck::anyProblem()) {
+		select.replace(QRegularExpression("LEFT JOIN (?!items)(\\w+) ON"),
+			"LEFT JOIN (SELECT * FROM \\1 NOT INDEXED "
+			"LIMIT -1 OFFSET 0) AS \\1 ON");
+		select.replace(QRegularExpression("FROM (\\w+) LEFT JOIN"),
+			"FROM \\1 NOT INDEXED LEFT JOIN");
+	}
+	SQL_PREPARE(q, select);
 	execOrThrow(q);
+	/* an item with two rows (two rows of a joined table) */
+	QSet<quint64> ids;
 
 	while (nextOrThrow(q)) {
+		/* the first row counts; a second one would take the object
+		 * of the first out of the tree (BTD-372) */
+		quint64 id = q.value(VIEW_item_id).toULongLong();
+		if (ids.contains(id)) {
+			qWarning() << "Second row of item" << id << "in"
+				<< sqlHashTable << "ignored";
+			continue;
+		}
+
 		enum pki_type t;
 		QSqlRecord rec = q.record();
 		t = (enum pki_type)q.value(VIEW_item_type).toInt();
@@ -151,7 +230,6 @@ void db_base::loadContainer()
 		/* a reload refreshes the object of a known row in place, so
 		 * a pointer held across it stays the object of its row
 		 * (BTD-238); restoreSql() replaces every loaded field */
-		quint64 id = q.value(VIEW_item_id).toULongLong();
 		pki_base *known = Store.find(id);
 		bool reuse = known && typeid(*known) == typeid(*pki);
 		if (reuse) {
@@ -175,6 +253,8 @@ void db_base::loadContainer()
 				ex.getString() };
 			continue;
 		}
+		/* only a row that loaded: else the next one may */
+		ids << id;
 		rootItem->insert(pki);
 		treeItem->insert(pki);
 		if (!reuse)
@@ -495,7 +575,8 @@ void db_base::inToCont(pki_base *pki)
 pki_base *db_base::getByName(QString desc)
 {
 	QList<pki_base*> list = Store.sqlSELECTpki<pki_base>(
-		QString("SELECT id FROM items WHERE name=? AND del=0 AND ") +
+		QString("SELECT id FROM items%1 WHERE name=? AND del=0 AND ")
+			.arg(IndexCheck::avoidIndex()) +
 			sqlItemSelector(),
 		QList<QVariant>() << QVariant(desc));
 	return list.isEmpty() ? NULL : list[0];
@@ -506,7 +587,8 @@ pki_base *db_base::getByReference(pki_base *refpki)
 	if (refpki == NULL)
 		return NULL;
 	QList<pki_base*> list = Store.sqlSELECTpki<pki_base>(
-		QString("SELECT item FROM %1 WHERE hash=?").arg(sqlHashTable),
+		QString("SELECT item FROM %1%2 WHERE hash=?")
+			.arg(sqlHashTable, IndexCheck::avoidIndex()),
 		QList<QVariant>() << QVariant(refpki->hash()));
 	foreach(pki_base *pki, list) {
 		if (refpki->compare(pki))
@@ -701,7 +783,8 @@ void db_base::writeNameComment(pki_base *pki)
 {
 	XSqlQuery q;
 
-	SQL_PREPARE(q, "UPDATE items SET name=?, comment=? WHERE id=?");
+	SQL_PREPARE(q, "UPDATE items" + IndexCheck::avoidIndex() +
+			" SET name=?, comment=? WHERE id=?");
 	q.bindValue(0, pki->getIntName());
 	q.bindValue(1, pki->getComment());
 	q.bindValue(2, pki->getSqlItemId());
@@ -865,6 +948,9 @@ DeleteResult db_base::deleteItems(const ServiceContext &ctx,
 				throw serviceError("missing_object",
 					tr("The item is not in the database"));
 		}
+		/* a deletion through a damaged index removes the row of
+		 * another item (BTD-372) */
+		IndexCheck::gateDeletion();
 		/* After every check, so a rejected call never touches the
 		 * token, and before the transaction: the question and the
 		 * login of the token run while no database lock is held

@@ -86,7 +86,7 @@ Members of part 2 (BTD-42), present only when a command sets them:
 | `ca_urls` | ca-urls (BTD-354) | `ca_id`, `ca_name`, `issuer_id`, the lists `crl_distribution_points`, `ca_issuers` and `ocsp` after the command (with `--plan`: as they would be), `changed` |
 | `crl_checks` | crl --if-due (BTD-355) | one entry per CA: `ca_id`, `ca_name`, `result`, `reason`, `crl_id`, `reissue_at`, `next_update`, `code`, `detail`; see crl --if-due |
 | `trust_list` | export trustlist | `target_format`, `size` (DER bytes of the CA certificates, CRLs and leaves), `budget`, `within_budget`, `on_budget_exceeded`, `ca_count`, `leaf_count` |
-| `warnings` | any | `code` and `detail` of what was accepted but must be seen: `budget_exceeded`, `crl_expired`, `crl_reissue_due`, `crl_missing` (trustlist with `--allow-stale-crl`, crl --if-due), `cleanup_incomplete` (trustlist), `crl_not_issued` (init of a CA not valid now, a CA that failed in crl --if-due), `predecessor_key_compromised` (renew --rekey of a certificate revoked for keyCompromise), `no_cdp`, `ca_url_replaced`, `ca_url_kept`, `csr_extensions_ignored`, `ca_urls_not_inherited`, `crl_settings_not_inherited`, `ca_urls_invalid` (see URLs of a CA), `revocations_restored` and `revocations_incomplete` (see Revocations of an issuer); also printed on stderr |
+| `warnings` | any | `code` and `detail` of what was accepted but must be seen: `budget_exceeded`, `crl_expired`, `crl_reissue_due`, `crl_missing` (trustlist with `--allow-stale-crl`, crl --if-due), `cleanup_incomplete` (trustlist), `crl_not_issued` (init of a CA not valid now, a CA that failed in crl --if-due), `predecessor_key_compromised` (renew --rekey of a certificate revoked for keyCompromise, cACompromise or aACompromise), `no_cdp`, `ca_url_replaced`, `ca_url_kept`, `csr_extensions_ignored`, `ca_urls_not_inherited`, `crl_settings_not_inherited`, `ca_urls_invalid` (see URLs of a CA), `revocations_restored` and `revocations_incomplete` (see Revocations of an issuer); also printed on stderr |
 
 `--plan` (writing commands): nothing is generated, signed or stored. The handlers run the checks
 that need no signature — key type, inputs, `IssuanceChecks::preflight()` (spec, issuer chain,
@@ -257,7 +257,7 @@ released certificateHold may come back. Commands that only read write nothing an
   written `\00`.
 - The filters of certificates read columns that are written with the certificate. For
   certificates of an older build or upstream XCA the next command with the database password
-  writes them; until then `list` warns `filter_index_incomplete` with their ids on stderr.
+  writes them, unless the database has a problem (BTD-372); until then `list` warns `filter_index_incomplete` with their ids on stderr.
 - `--status` counts a revocation that stands under any generation of the issuer, also while the
   command warns `revocations_incomplete`.
 - A wrong value, or a filter that does not apply to the type, is `invalid_filter` (exit code 2);
@@ -303,7 +303,8 @@ released certificateHold may come back. Commands that only read write nothing an
   all or none, one `ca.crl_settings` entry per CA with `settings_from` (the item) and
   `discarded_settings`. Of several generations the newest one with a row wins, without a row the newest
   one whose `crlDays` is not 7; a `crlDays` that differs from the row of the same certificate (the
-  dialogs used it) is named in `discarded_settings`, too. If it fails, the old settings stay and are read by the same rule. A
+  dialogs used it) is named in `discarded_settings`, too. If it fails, or while the
+  database is damaged (`database_index_damaged`), the old settings stay and are read by the same rule. A
   damaged row of the newest one holds, too: nothing is taken over for that CA, every command that reads
   its settings ends with `crl_settings_invalid`, and an older generation's row is not used instead.
   Giving all three options replaces them; the entry names all of them in `discarded_settings`. An older
@@ -347,7 +348,7 @@ database, so the command then ends with `database_in_use`.
 | `not_due` | nothing to do, nothing written |
 | `already_issued` | another process issued one after this one read the database |
 | `skipped` | `no_private_signing_key`, `issuer_expired`, or `crl_missing`: a CA without any CRL never gets its first one automatically, because an imported CA may have CRLs with higher numbers elsewhere. `crl --ca` issues it |
-| `failed` | `code` says why, e.g. `clock_behind`, `crl_settings_invalid`, `database_damaged` or a wrong key password; warning `crl_not_issued` and a failure entry `crl.generate` (one for all CAs when a damaged row of the revocations is the reason, none for a certificate that does not decode when no other one of the CA can be read: the opening writes `database.rows_skipped`) |
+| `failed` | `code` says why, e.g. `clock_behind`, `crl_settings_invalid`, `database_damaged`, `database_index_damaged` (a due CRL only: what is due is read without the indexes) or a wrong key password; warning `crl_not_issued` and a failure entry `crl.generate` (one for all CAs when a damaged row of the revocations is the reason, none for a certificate that does not decode when no other one of the CA can be read: the opening writes `database.rows_skipped`) |
 
 - A damaged row in the table of revocations (`database_damaged`) fails every CA that has a CRL and a key,
   due or not: no CRL can be issued, and the row may be the revocation that the latest one lacks. A CA whose
@@ -581,8 +582,14 @@ export password, PKCS#12 included; `--interactive` asks for a new password twice
 - `--rekey` makes a new key of the predecessor's key type, or of `--key`; `--use-key` takes a key
   of the database. A new key gets its own subject key identifier (and, self-signed, authority
   key identifier); all other extensions are copied as they are.
-- A predecessor revoked for keyCompromise is never renewed with its own key (`key_compromised`);
-  with a new key the result carries the warning `predecessor_key_compromised`.
+- A predecessor revoked for keyCompromise, cACompromise or aACompromise is never renewed with its
+  own key (`key_compromised`);
+  with a new key the result carries the warning `predecessor_key_compromised`. While a row of the
+  revocations table cannot be read no certificate is renewed with its own key (`database_damaged`,
+  see `doc/audit-checkpoints.md`).
+- A command that signs is refused while a table it signs from is damaged or the database has a
+  trigger (`database_index_damaged`, `database_index_unchecked`, BTD-372); the opening repairs a
+  damaged index where it can and warns `database_reindexed`. See `doc/audit-checkpoints.md`.
 - Only a certificate whose signature verifies with the key of its issuer is renewed or re-keyed
   (`signature_not_verified`, BTD-344). One that cannot be checked (signature that is no valid
   encoding, algorithm this build has disabled or cannot compute) stays listed under the issuer it

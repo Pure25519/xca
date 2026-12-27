@@ -9,6 +9,7 @@
 #include <QtEndian>
 
 #include "pki_key.h"
+#include "index_check.h"
 #include "pki_x509super.h"
 #include "sql.h"
 #include "func.h"
@@ -429,7 +430,8 @@ QSqlError pki_key::insertSqlData()
 	XSqlQuery q;
 	QList<pki_x509super*> list;
 
-	SQL_PREPARE(q, "SELECT item FROM x509super WHERE key_hash=? AND "
+	SQL_PREPARE(q, "SELECT item FROM x509super" + IndexCheck::avoidIndex() +
+			" WHERE key_hash=? AND "
 			"pkey IS NULL");
 	q.bindValue(0, myhash);
 	q.exec();
@@ -458,7 +460,8 @@ QSqlError pki_key::insertSqlData()
 	}
 	q.finish();
 
-	SQL_PREPARE(q, "UPDATE x509super SET pkey=? WHERE item=?");
+	SQL_PREPARE(q, "UPDATE x509super" + IndexCheck::avoidIndex() +
+			" SET pkey=? WHERE item=?");
 	q.bindValue(0, sqlItemId);
 	foreach(pki_x509super* x, list) {
 		q.bindValue(1, x->getSqlItemId());

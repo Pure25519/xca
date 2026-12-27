@@ -365,11 +365,15 @@ void test_service_renewal::keyCompromise_data()
 
 	QTest::newRow("keyCompromise") << "Key Compromise"
 		<< "key_compromised" << "<renewed>";
+	QTest::newRow("cACompromise") << "CA Compromise"
+		<< "key_compromised" << "<renewed>";
+	QTest::newRow("aACompromise") << "AA Compromise"
+		<< "key_compromised" << "<renewed>";
 	QTest::newRow("superseded") << "Superseded"
 		<< "<renewed>" << "<renewed>";
 }
 
-/* AC 2: a key revoked for keyCompromise is refused with a typed error
+/* AC 2: a key revoked for a compromise is refused with a typed error
  * (audited); a re-key works and carries the warning */
 void test_service_renewal::keyCompromise()
 {
@@ -402,8 +406,8 @@ void test_service_renewal::keyCompromise()
 	e = AuditLog::entries().last();
 	QCOMPARE(e.result, QString("success"));
 	QCOMPARE(e.params.value("warning").toString(),
-		reason == "Key Compromise" ? QString("predecessor_key_compromised")
-					   : QString());
+		sameKey == "key_compromised" ?
+			QString("predecessor_key_compromised") : QString());
 	QVERIFY(AuditLog::verify().ok());
 }
 

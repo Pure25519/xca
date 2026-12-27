@@ -23,6 +23,7 @@
 #include "exception.h"
 #include "func.h"
 #include "issuance_checks.h"
+#include "index_check.h"
 #include "pki_crl.h"
 #include "pki_evp.h"
 #include "pki_key.h"
@@ -52,7 +53,8 @@ static QString oldKey(const QVariant &item)
 static bool readRow(const QString &key, QString *value)
 {
 	XSqlQuery q;
-	SQL_PREPARE(q, "SELECT value FROM settings WHERE key_=?");
+	SQL_PREPARE(q, "SELECT value FROM settings" + noIndex() +
+			" WHERE key_=?");
 	q.bindValue(0, key);
 	execOrThrow(q);
 	if (!q.first())
@@ -64,7 +66,7 @@ static bool readRow(const QString &key, QString *value)
 static void deleteRow(const QString &key, const QString &what = QString())
 {
 	XSqlQuery q;
-	SQL_PREPARE(q, "DELETE FROM settings WHERE key_=?");
+	SQL_PREPARE(q, "DELETE FROM settings" + noIndex() + " WHERE key_=?");
 	q.bindValue(0, key);
 	execOrThrow(q, what);
 }
@@ -192,7 +194,8 @@ class OldSetting
 		QMap<qint64, QString> rows;
 		QMap<qint64, int> dayValues, allDays;
 		XSqlQuery q;
-		SQL_PREPARE(q, "SELECT crlDays FROM authority WHERE item=?");
+		SQL_PREPARE(q, "SELECT crlDays FROM authority" +
+			IndexCheck::avoidIndex() + " WHERE item=?");
 		for (const QVariant &id : ids) {
 			QString v;
 			if (readRow(oldKey(id), &v))
@@ -370,12 +373,14 @@ static void setDays(const QVariant &item, int days, const QString &what)
 {
 	XSqlQuery q;
 	/* an unchanged row gets no new stamp */
-	SQL_PREPARE(q, "SELECT crlDays FROM authority WHERE item=?");
+	SQL_PREPARE(q, "SELECT crlDays FROM authority" +
+			IndexCheck::avoidIndex() + " WHERE item=?");
 	q.bindValue(0, item);
 	execOrThrow(q, what);
 	if (!nextOrThrow(q) || q.value(0).isNull() ||
 	    q.value(0).toLongLong() != days) {
-		SQL_PREPARE(q, "UPDATE authority SET crlDays=? WHERE item=?");
+		SQL_PREPARE(q, "UPDATE authority" + IndexCheck::avoidIndex() +
+				" SET crlDays=? WHERE item=?");
 		q.bindValue(0, days);
 		q.bindValue(1, item);
 		AffectedItems(item);
@@ -398,14 +403,10 @@ void CrlPolicy::write(pki_x509 *ca) const
 	QString id = IssuerState::issuerId(ca);
 	QJsonObject o = toJson();
 	o["issuer_id"] = id;
-	deleteRow(keyOf(id), what);
-	XSqlQuery q;
-	SQL_PREPARE(q, "INSERT INTO settings (key_, value) "
-			"VALUES (?, ?)");
-	q.bindValue(0, keyOf(id));
-	q.bindValue(1, QString::fromUtf8(QJsonDocument(o)
-			.toJson(QJsonDocument::Compact)));
-	execOrThrow(q, what);
+	QSqlError e = storeSettingsRow(keyOf(id), QString::fromUtf8(
+			QJsonDocument(o).toJson(QJsonDocument::Compact)));
+	if (e.isValid())
+		throwSqlError(e, what);
 	for (const QVariant &item : IssuerState::ids(ca)) {
 		deleteRow(oldKey(item), what);
 		setDays(item, wholeDays(), what);
@@ -420,14 +421,14 @@ static QList<pki_x509 *> withOldSetting()
 	QSet<QString> seen;
 	QList<quint64> items;
 	XSqlQuery q;
-	SQL_PREPARE(q, "SELECT key_ FROM settings WHERE key_ LIKE "
-			"'crlpolicy%'");
+	SQL_PREPARE(q, "SELECT key_ FROM settings" + noIndex() +
+			" WHERE key_ LIKE 'crlpolicy%'");
 	execOrThrow(q);
 	while (nextOrThrow(q))
 		items << q.value(0).toString().trimmed()
 				.mid(sizeof oldPrefix - 1).toULongLong();
-	SQL_PREPARE(q, "SELECT item FROM authority WHERE crlDays > 0 AND "
-			"crlDays <> ?");
+	SQL_PREPARE(q, "SELECT item FROM authority" + IndexCheck::avoidIndex() +
+			" WHERE crlDays > 0 AND crlDays <> ?");
 	q.bindValue(0, pki_x509::defaultCrlDays);
 	execOrThrow(q);
 	while (nextOrThrow(q))
@@ -641,9 +642,10 @@ template <class T> static bool decodes(const QVariant &b64)
 static bool keyUnreadable(const pki_x509 *ca)
 {
 	XSqlQuery q;
+	QString raw = IndexCheck::avoidIndex();
 	SQL_PREPARE(q, "SELECT x509super.pkey, public_keys.\"public\" "
-		"FROM x509super LEFT JOIN public_keys "
-		"ON public_keys.item=x509super.pkey WHERE x509super.item=?");
+		"FROM x509super" + raw + " LEFT JOIN public_keys" + raw +
+		" ON public_keys.item=x509super.pkey WHERE x509super.item=?");
 	q.bindValue(0, ca->getSqlItemId());
 	execOrThrow(q);
 	return q.first() && q.value(0).toULongLong() &&
@@ -655,7 +657,8 @@ static bool keyUnreadable(const pki_x509 *ca)
 static bool generationUnreadable(const pki_x509 *ca)
 {
 	XSqlQuery q;
-	SQL_PREPARE(q, "SELECT cert FROM certs WHERE item=?");
+	SQL_PREPARE(q, "SELECT cert FROM certs" + IndexCheck::avoidIndex() +
+			" WHERE item=?");
 	for (const QVariant &id : IssuerState::ids(ca)) {
 		if (Store.find(id.toULongLong()))
 			continue;
@@ -672,7 +675,8 @@ static bool crlsUnreadable(const pki_x509 *ca)
 {
 	bool found = false;
 	XSqlQuery q;
-	SQL_PREPARE(q, "SELECT crl FROM crls WHERE issuer=?");
+	SQL_PREPARE(q, "SELECT crl FROM crls" + IndexCheck::avoidIndex() +
+			" WHERE issuer=?");
 	for (const QVariant &id : IssuerState::ids(ca)) {
 		q.bindValue(0, id);
 		execOrThrow(q);
@@ -810,10 +814,11 @@ QList<QPair<qint64, QString> > CrlPolicy::unreadableCas()
 	QList<Row> rows;
 	QSet<QString> known;
 	XSqlQuery q;
+	QString raw = IndexCheck::avoidIndex();
 	SQL_PREPARE(q, "SELECT certs.item, items.name, certs.cert, "
-		"x509super.subj_hash, x509super.key_hash FROM certs "
-		"JOIN items ON items.id=certs.item "
-		"LEFT JOIN x509super ON x509super.item=certs.item "
+		"x509super.subj_hash, x509super.key_hash FROM certs" + raw +
+		" JOIN items" + raw + " ON items.id=certs.item "
+		"LEFT JOIN x509super" + raw + " ON x509super.item=certs.item "
 		"WHERE certs.ca=1 AND items.del=0 ORDER BY certs.item");
 	execOrThrow(q);
 	while (nextOrThrow(q)) {
@@ -841,7 +846,8 @@ bool CrlPolicy::issuedElsewhere(const pki_x509 *ca)
 		latest->getCrlNumber(&known);
 	QList<QVariant> unseen;
 	XSqlQuery q;
-	SQL_PREPARE(q, "SELECT item FROM crls WHERE issuer=?");
+	SQL_PREPARE(q, "SELECT item FROM crls" + IndexCheck::avoidIndex() +
+			" WHERE issuer=?");
 	for (const QVariant &id : IssuerState::ids(ca)) {
 		q.bindValue(0, id);
 		execOrThrow(q);
@@ -849,7 +855,8 @@ bool CrlPolicy::issuedElsewhere(const pki_x509 *ca)
 			if (!Store.find(q.value(0).toULongLong()))
 				unseen << q.value(0);
 	}
-	SQL_PREPARE(q, "SELECT crl FROM crls WHERE item=?");
+	SQL_PREPARE(q, "SELECT crl FROM crls" + IndexCheck::avoidIndex() +
+			" WHERE item=?");
 	for (const QVariant &item : unseen) {
 		q.bindValue(0, item);
 		execOrThrow(q);

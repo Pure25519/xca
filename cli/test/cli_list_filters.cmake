@@ -163,7 +163,13 @@ expect_ids("completed" "${rootA};${rootB};${a1};${b1}"
 # a row the database refuses: this command had the password, the advice to
 # run one with it would be wrong (R3)
 sql("a1 without a row again" "DELETE FROM cert_index WHERE item=${a1}")
-sql("a1 refused" "CREATE TRIGGER refuse BEFORE INSERT ON cert_index WHEN NEW.item = ${a1} BEGIN SELECT RAISE(ABORT, 'refused'); END")
+execute_process(COMMAND "${SQL_EXEC}" "${DB}"
+  -c "PRAGMA writable_schema=ON"
+  -c "UPDATE sqlite_master SET sql=substr(sql, 1, length(sql) - 1) || ', CONSTRAINT refused CHECK (item <> ${a1}))' WHERE name='cert_index'"
+  RESULT_VARIABLE rc ERROR_VARIABLE e TIMEOUT ${T60})
+if(NOT rc EQUAL 0)
+  fail("a1 refused: sql_exec failed (${rc}): ${e}")
+endif()
 bxc("refused" 0 list --db "${DB}" ${PW} --type certificate --status valid)
 if(NOT err MATCHES "warning filter_index_incomplete: 1 [^\n]*\\(${a1}\\)")
   fail("no warning about the refused row: ${err}")
@@ -171,8 +177,21 @@ endif()
 if(err MATCHES "a command with the database password")
   fail("advice that does not help: ${err}")
 endif()
+# with a finding nothing is written, and the warning says so
+sql("a finding" "CREATE TRIGGER zz AFTER INSERT ON settings BEGIN SELECT 1; END")
+bxc("finding" 0 list --db "${DB}" ${PW} --type certificate --status valid)
+if(NOT err MATCHES "warning filter_index_incomplete: [^\n]*not written while the database has a problem")
+  fail("no word about the problem: ${err}")
+endif()
+sql("finding gone" "DROP TRIGGER zz")
 # a certificate that does not load is in no list, nothing is missing here
-sql("a1 accepted" "DROP TRIGGER refuse")
+execute_process(COMMAND "${SQL_EXEC}" "${DB}"
+  -c "PRAGMA writable_schema=ON"
+  -c "UPDATE sqlite_master SET sql=replace(sql, ', CONSTRAINT refused CHECK (item <> ${a1})', '') WHERE name='cert_index'"
+  RESULT_VARIABLE rc ERROR_VARIABLE e TIMEOUT ${T60})
+if(NOT rc EQUAL 0)
+  fail("a1 accepted: sql_exec failed (${rc}): ${e}")
+endif()
 sql("a1 damaged" "UPDATE certs SET cert='AAAA' WHERE item=${a1}")
 bxc("damaged" 0 list --db "${DB}" ${PW} --type certificate --status valid)
 if(err MATCHES "filter_index_incomplete")

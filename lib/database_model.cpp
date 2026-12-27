@@ -39,6 +39,7 @@
 #include "audit.h"
 #include "cert_index.h"
 #include "crl_policy.h"
+#include "index_check.h"
 #include "staged_file.h"
 #include "test_seams.h"
 
@@ -63,6 +64,27 @@ bool database_model::load_incomplete = false;
 
 /* of the first failed load, until reportLoadFailure() has shown it */
 static QString unreportedLoadFailure;
+/* the first damaged revocation row of this opening */
+static QString damagedRevocationRow;
+static bool damagedRevocationShown;
+
+void database_model::damagedRevocation(const QString &caId,
+		const QString &serial)
+{
+	if (damagedRevocationRow.isEmpty())
+	{
+		/* both are whatever the file holds: no line breaks or escape
+		 * sequences on stderr */
+		QString row = tr("CA '%1', serial '%2'")
+				.arg(caId.left(40), serial.left(40));
+		for (QChar &c : row)
+			/* '<' and '&': the message box would take the text
+			 * for rich text */
+			if (!c.isPrint() || c == '<' || c == '&')
+				c = '?';
+		damagedRevocationRow = row;
+	}
+}
 
 void database_model::loadFailed(const QString &reason)
 {
@@ -76,6 +98,20 @@ void database_model::reportLoadFailure()
 {
 	QString reason;
 	reason.swap(unreportedLoadFailure);
+	if (!damagedRevocationRow.isEmpty() && !damagedRevocationShown) {
+		damagedRevocationShown = true;
+		QString text = tr(
+			"A row of the table revocations cannot be read (%1). A "
+			"certificate that this row revokes may be shown as not "
+			"revoked. Until the database is repaired no CRL is "
+			"created and no certificate is renewed with the same "
+			"key.").arg(damagedRevocationRow);
+		/* the status bar would cut it off */
+		if (IS_GUI_APP)
+			XCA_WARN(text);
+		else
+			xcaWarning::codeWarning("database_damaged", text);
+	}
 	if (load_incomplete && !reason.isEmpty())
 		XCA_WARN(tr("Items of the database could not be loaded: %1\n"
 			"Nothing is signed until the database is opened "
@@ -167,7 +203,8 @@ static unsigned bxcSchemaVersion()
 {
 	XSqlQuery q;
 
-	SQL_PREPARE(q, "SELECT value FROM settings WHERE key_='bxc_schema'");
+	SQL_PREPARE(q, "SELECT value FROM settings" + noIndex() +
+			" WHERE key_='bxc_schema'");
 	execOrThrow(q);
 	return nextOrThrow(q) ? q.value(0).toUInt() : 0;
 }
@@ -337,11 +374,13 @@ QSqlError database_model::initSqlDB()
 
 	bool existing = XSqlQuery::schemaVersion() > 0;
 	bool auditCreated = false;
+	bool older = existing && (XSqlQuery::schemaVersion() < MAX_SCHEMAS ||
+			 bxcSchemaVersion() < BXC_MAX_SCHEMAS);
+	bool reindexed = false;
 
 	/* An older database: an audit check does not migrate what it
 	 * checks; any other open keeps a copy of the old file (BTD-70) */
-	if (existing && (XSqlQuery::schemaVersion() < MAX_SCHEMAS ||
-			 bxcSchemaVersion() < BXC_MAX_SCHEMAS)) {
+	if (older) {
 		if (refuse_schema_upgrade) {
 			TransRollback();
 			throw serviceError("schema_upgrade_required", tr(
@@ -358,6 +397,36 @@ QSqlError database_model::initSqlDB()
 #endif
 	}
 
+	/* The indexes of the tables with a problem are built anew, before
+	 * anything is read through them or migrated (BTD-372). Checked again
+	 * under the write lock: clean tables count as checked, the objects
+	 * are loaded later */
+	if (existing && !IndexCheck::problems().isEmpty()) {
+		IndexCheck::recheck();
+		IndexCheck::Repair repair = IndexCheck::nothing;
+		if (ServiceContext::processPasswordVerified && !read_only &&
+		    !refuse_schema_upgrade)
+			repair = IndexCheck::repair();
+		reindexed = repair == IndexCheck::repaired;
+		if (!reindexed && !IndexCheck::problems().isEmpty()) {
+			/* an older one is not upgraded */
+			if (older)
+				IndexCheck::refuse(XSqlQuery::programTables());
+			/* a current one opens with what it has, and nothing
+			 * is committed: after an I/O error there is no
+			 * transaction to commit */
+			TransRollback();
+			return QSqlError();
+		}
+	}
+
+	/* an audit check writes nothing: the commit would stamp the rows
+	 * that have no stamp (BTD-372). An older schema is refused above */
+	if (existing && refuse_schema_upgrade) {
+		TransRollback();
+		return QSqlError();
+	}
+
 	for (;;) {
 		i = XSqlQuery::schemaVersion();
 		if (i >= ARRAY_SIZE(schemas))
@@ -370,6 +439,10 @@ QSqlError database_model::initSqlDB()
 				return q.lastError();
 			}
 		}
+		/* a step that does not raise the version read back would be
+		 * run again for ever: the check below refuses (BTD-372) */
+		if (static_cast<unsigned>(XSqlQuery::schemaVersion()) <= i)
+			break;
 	}
 
 	if (i < MAX_SCHEMAS)
@@ -398,6 +471,10 @@ QSqlError database_model::initSqlDB()
 		}
 		if (i == 0)
 			auditCreated = true;
+		/* as above: the step writes the row through the index, the
+		 * version is read from the table */
+		if (bxcSchemaVersion() <= i)
+			break;
 	}
 
 	if (i < BXC_MAX_SCHEMAS)
@@ -407,12 +484,37 @@ QSqlError database_model::initSqlDB()
 	 * revocations, so that rows added later without an entry show */
 	if (auditCreated && existing)
 		AuditLog::writeBaseline();
+	/* a current database opens without the repair if it cannot be
+	 * stored, with its findings */
+	if (reindexed) {
+		IndexCheck::Repaired done = IndexCheck::lastRepair();
+		try {
+			AuditLog::append(ServiceContext::localUser(
+					ServiceContext::processChannel),
+				AuditLog::actionReindex, "database", QString(),
+				AuditParams()
+					.set("tables", done.tables.join(","))
+					.set("findings",
+						done.findings.join("; "))
+					.set("count",
+						(qint64)done.tables.size()));
+		} catch (errorEx &err) {
+			if (older)
+				throw;
+			qWarning() << "Repair not stored:" << err.getString();
+			TransRollback();
+			return QSqlError();
+		}
+	}
 
 	if (!TransCommit())
-		return QSqlError(DbTransaction::lastFailure().databaseText(),
+		return reindexed && !older ? QSqlError() :
+			QSqlError(DbTransaction::lastFailure().databaseText(),
 			QObject::tr("Failed to commit the database schema "
 			"update"), QSqlError::TransactionError);
 	copy.name.clear();
+	if (reindexed)
+		IndexCheck::committed();
 	return QSqlError();
 }
 
@@ -567,6 +669,9 @@ database_model::database_model(const QString &name, const Passwd &pass)
 
 	read_only = false;
 	load_incomplete = false;
+	IndexCheck::reset();
+	damagedRevocationRow.clear();
+	damagedRevocationShown = false;
 #ifndef APPSTORE_COMPLIANT
 	dbName = name;
 #else
@@ -660,9 +765,13 @@ database_model::database_model(const QString &name, const Passwd &pass)
 				"version, which needs the database password. Open "
 				"it with its password.")
 				.arg(compressFilename(dbName)));
+		/* before anything is read through an index (BTD-372) */
+		if (existing)
+			IndexCheck::checkAll();
 		if (existing)
 			initSchema();
-		if (verified && !read_only) {
+		/* an audit check writes nothing (BTD-372) */
+		if (verified && !read_only && !refuse_schema_upgrade) {
 			Settings.migrateOptionflags();
 			migratePkcs12Default(existing);
 		}
@@ -683,7 +792,9 @@ database_model::database_model(const QString &name, const Passwd &pass)
 		models << new db_crl();
 		models << new db_temp();
 
-		if (dbkey && !read_only)
+		/* nothing is rewritten in a damaged database (BTD-372) */
+		if (dbkey && !read_only && !refuse_schema_upgrade &&
+		    !IndexCheck::anyProblem())
 			dbkey->updateKeyEncryptionScheme();
 		/* Certificates without their filter columns (BTD-162): of a
 		 * database before bxc_schema 6, or stored by an older fork
@@ -691,19 +802,22 @@ database_model::database_model(const QString &name, const Passwd &pass)
 		 * a large database is not locked for long; an audit check and
 		 * an unverified or read-only open write nothing. */
 		if (ServiceContext::processPasswordVerified && !read_only &&
-		    !refuse_schema_upgrade && CertIndex::missing() > 0) {
+		    !refuse_schema_upgrade && !IndexCheck::anyProblem() &&
+		    CertIndex::missing() > 0) {
 			int n = CertIndex::backfill();
 			if (n > 0)
 				qInfo().noquote() << "Filter columns written for"
 					<< n << "certificates";
 		}
-		/* the CRL settings of a build before BTD-355 */
+		/* the CRL settings of a build before BTD-355; they are read by
+		 * the same rule while a damaged database keeps them */
 		if (ServiceContext::processPasswordVerified && !read_only &&
-		    !refuse_schema_upgrade)
+		    !refuse_schema_upgrade && !IndexCheck::anyProblem())
 			CrlPolicy::adoptOld();
 		reportSkippedRows(ServiceContext::processPasswordVerified &&
-				  !read_only);
+				  !read_only && !refuse_schema_upgrade);
 		reportLoadFailure();
+		IndexCheck::report();
 
 		foreach(db_base *m, models) {
 			Q_CHECK_PTR(m);
@@ -734,6 +848,7 @@ database_model::database_model(const QString &name, const Passwd &pass)
 		DbTransaction::setHasTransaction(false);
 		read_only = false;
 		load_incomplete = false;
+		IndexCheck::reset();
 		QString connName = QSqlDatabase::database().connectionName();
 		QSqlDatabase::database().close();
 		endKeySession();
@@ -804,21 +919,37 @@ void database_model::timerEvent(QTimerEvent *event)
 	if (event->timerId() != dbTimer)
 		return;
 	XSqlQuery q;
-	SQL_PREPARE(q, "SELECT MAX(stamp) from items");
+	SQL_PREPARE(q, "SELECT MAX(stamp) from items" +
+			IndexCheck::avoidIndex());
 	q.exec();
-	if (!q.first())
+	bool found = q.first();
+	/* a read that fails changes nothing: the next tick asks again
+	 * (BTD-372) */
+	if (q.lastError().isValid()) {
+		qWarning() << "Database changes not read:"
+				<< q.lastError().text();
+		return;
+	}
+	if (!found)
 		return;
 	stamp = q.value(0).toULongLong();
 	q.finish();
 
 	if (stamp > DbTransaction::DatabaseStamp) {
-		SQL_PREPARE(q, "SELECT DISTINCT type FROM items WHERE stamp=?");
+		SQL_PREPARE(q, "SELECT DISTINCT type FROM items" +
+				IndexCheck::avoidIndex() + " WHERE stamp=?");
 		q.bindValue(0, stamp);
 		q.exec();
 
 		QList<enum pki_type> typelist;
 		while (q.next())
 			typelist << (enum pki_type)q.value(0).toInt();
+		/* neither a reload of a part of the types nor the stamp */
+		if (q.lastError().isValid()) {
+			qWarning() << "Database changes not read:"
+					<< q.lastError().text();
+			return;
+		}
 
 		q.finish();
 		qDebug() << "CHANGED" << typelist;
@@ -958,6 +1089,9 @@ database_model::~database_model()
 	DbTransaction::setHasTransaction(false);
 	read_only = false;
 	load_incomplete = false;
+	/* a damaged file is not rewritten (BTD-372) */
+	bool damaged = IndexCheck::anyProblem();
+	IndexCheck::reset();
 	if (!QSqlDatabase::database().isOpen()) {
 		endKeySession();
 		QSqlDatabase::removeDatabase(connName);
@@ -983,7 +1117,7 @@ database_model::~database_model()
 		wrote = openChangeCounter < 0 || now < 0 ||
 			now != openChangeCounter;
 	}
-	if (wrote) {
+	if (wrote && !damaged) {
 		XSqlQuery v;
 		if (!v.exec("VACUUM"))
 			qWarning() << "VACUUM after the writes of this run "

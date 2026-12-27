@@ -11,6 +11,7 @@
 #include "db_base.h"
 #include "XcaPresentation.h"
 #include "exception.h"
+#include "index_check.h"
 
 QString certBuild::injected;
 
@@ -53,7 +54,8 @@ QSqlError pki_x509super::lookupKey()
 	XSqlQuery q;
 	unsigned hash = pubHash();
 
-	SQL_PREPARE(q, "SELECT item FROM public_keys WHERE hash=?");
+	SQL_PREPARE(q, "SELECT item FROM public_keys" +
+			IndexCheck::avoidIndex() + " WHERE hash=?");
 	q.bindValue(0, hash);
 	q.exec();
 	if (q.lastError().isValid())

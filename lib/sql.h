@@ -156,6 +156,12 @@ class XSqlQuery: public QSqlQuery
 		{
 			table_prefix.clear();
 		}
+		static const QString &tablePrefix()
+		{
+			return table_prefix;
+		}
+		/* The names of the tables of the program, without prefix */
+		static const QStringList &programTables();
 		QString query_details();
 		QSqlError lastError();
 		bool exec(QString q);
@@ -176,5 +182,10 @@ bool nextOrThrow(XSqlQuery &q, const QString &what = QString());
  * the content of an index can differ from the table and from its own text
  * (BTD-156, BTD-371). Empty for the other databases. */
 QString noIndex();
+
+/* Stores a row of settings, in the caller's transaction: looked up in the
+ * table and updated, else inserted. A DELETE of a row that an index lacks
+ * fails (BTD-372) */
+QSqlError storeSettingsRow(const QString &key, const QString &value);
 
 #endif

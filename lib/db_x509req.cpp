@@ -11,6 +11,7 @@
 #include "pki_x509req.h"
 #include "audit.h"
 #include "exception.h"
+#include "index_check.h"
 #include "func.h"
 #include "issuance_checks.h"
 #include "request.h"
@@ -198,5 +199,6 @@ void db_x509req::resetX509count()
 
 QList<pki_x509req *> db_x509req::getAllRequests()
 {
-	return Store.sqlSELECTpki<pki_x509req>("SELECT item FROM requests");
+	return Store.sqlSELECTpki<pki_x509req>("SELECT item FROM requests" +
+			IndexCheck::avoidIndex());
 }

@@ -56,6 +56,7 @@ class test_service_revocation_table : public ServiceTestCase
 	{
 		return Database.model<db_crl>();
 	}
+	qint64 failed{};
 	static bool sql(const QString &statement)
 	{
 		QSqlQuery q;
@@ -82,8 +83,10 @@ class test_service_revocation_table : public ServiceTestCase
 	QString crl(pki_x509 *ca);
 	/* a view replaces the table, for this connection only */
 	bool failingRevocations(const QString &serial);
-	/* a persisted view that fails: certificates load partly */
-	bool failingCertificateView(qint64 item);
+	/* the column cert of one row fails: certificates load partly */
+	bool failingCertificateColumn(qint64 item);
+	/* the column as before */
+	bool workingCertificateColumn();
 	/* a view hides the table certs; reading column of item fails */
 	bool failingCertificates(const QString &column, pki_x509 *item);
 	template<class F> static QString errorCode(F f);
@@ -362,20 +365,37 @@ void test_service_revocation_table::failingReadOfSettings()
 	Settings.clear();
 }
 
-bool test_service_revocation_table::failingCertificateView(qint64 item)
+/* The declaration of the table certs, and that of the one with a column
+ * cert that fails on one row; the stored values are those of the old one.
+ * Kept in the file, so it holds after the database is opened again */
+static const char certColumn[] = "cert TEXT";
+
+static QString failingColumn(qint64 item)
 {
-	QSqlQuery q("SELECT sql FROM sqlite_master WHERE name='view_certs'");
-	if (!q.next())
-		return false;
-	QString create = q.value(0).toString();
-	q.finish();
-	/* the view as it is, plus one column that fails on one row */
-	QString body = create.mid(create.indexOf(" AS ",
-			0, Qt::CaseInsensitive) + 4);
-	return sql("DROP VIEW view_certs") && sql(QString(
-		"CREATE VIEW view_certs AS SELECT v.*, CASE WHEN v.id=%1 "
-		"THEN %2 END AS fault FROM (%3) v").arg(item)
-		.arg(overflow, body));
+	return QString("cert_raw TEXT, cert TEXT AS (CASE WHEN item=%1 THEN "
+		"%2 ELSE cert_raw END)").arg(item).arg(overflow);
+}
+
+static bool replaceInSchema(const QString &from, const QString &to)
+{
+	auto quoted = [](QString s) { return "'" + s.replace("'", "''") + "'"; };
+	QSqlQuery q;
+	return q.exec("PRAGMA writable_schema=ON") &&
+		q.exec(QString("UPDATE sqlite_master SET sql=replace(sql, %1, %2) "
+			"WHERE type='table' AND name='certs'")
+			.arg(quoted(from), quoted(to))) &&
+		q.exec("PRAGMA writable_schema=RESET");
+}
+
+bool test_service_revocation_table::failingCertificateColumn(qint64 item)
+{
+	failed = item;
+	return replaceInSchema(certColumn, failingColumn(item));
+}
+
+bool test_service_revocation_table::workingCertificateColumn()
+{
+	return replaceInSchema(failingColumn(failed), certColumn);
 }
 
 /* The database opens and the keys can be saved, but nothing is signed
@@ -385,7 +405,7 @@ void test_service_revocation_table::loadFailureRefusesSignatures()
 	pki_x509 *ca = issue("Root", nullptr);
 	issue("alice", ca);
 	pki_x509 *bob = issue("bob", ca);
-	QVERIFY(failingCertificateView(bob->getSqlItemId().toLongLong()));
+	QVERIFY(failingCertificateColumn(bob->getSqlItemId().toLongLong()));
 
 	warning->expectMessage("could not be loaded");
 	reopenDatabase();
@@ -403,6 +423,8 @@ void test_service_revocation_table::loadFailureRefusesSignatures()
 	QVERIFY2(result.startsWith("error: database_damaged "), CCHAR(result));
 	QCOMPARE(errorCode([this, ca] { issue("carol", ca); }),
 		QString("database_damaged"));
+	/* the checks after each test read every certificate */
+	QVERIFY(workingCertificateColumn());
 }
 
 void test_service_revocation_table::reloadFailureKeepsObjects()
@@ -415,7 +437,7 @@ void test_service_revocation_table::reloadFailureKeepsObjects()
 	};
 	int before = count();
 	QCOMPARE(before, 3);
-	QVERIFY(failingCertificateView(bob->getSqlItemId().toLongLong()));
+	QVERIFY(failingCertificates("cert", bob));
 
 	/* the message must not come while the model is being reset: a
 	 * dialog there lets the views paint a part of it */
@@ -436,6 +458,7 @@ void test_service_revocation_table::reloadFailureKeepsObjects()
 	QCOMPARE(certs()->getByName("bob"), static_cast<pki_base *>(bob));
 	QString result = crl(ca);
 	QVERIFY2(result.startsWith("error: database_damaged "), CCHAR(result));
+	QVERIFY(sql("DROP VIEW temp.certs"));
 }
 
 /* The objects that a failed reload keeps stay where the tree had them */
@@ -444,7 +467,7 @@ void test_service_revocation_table::reloadFailureKeepsTree()
 	pki_x509 *ca = issue("Root", nullptr);
 	pki_x509 *alice = issue("alice", ca);
 	pki_x509 *bob = issue("bob", ca);
-	QVERIFY(failingCertificateView(alice->getSqlItemId().toLongLong()));
+	QVERIFY(failingCertificates("cert", alice));
 
 	warning->expectMessage("could not be loaded");
 	certs()->reloadContainer(QList<enum pki_type>() << x509);
@@ -456,6 +479,7 @@ void test_service_revocation_table::reloadFailureKeepsTree()
 		QCOMPARE(c->getParent(), static_cast<pki_base *>(ca));
 		QCOMPARE(certs()->parent(certs()->index(c)), root);
 	}
+	QVERIFY(sql("DROP VIEW temp.certs"));
 }
 
 /* A CRL or certificate that comes in while a part is missing may find no
@@ -468,7 +492,7 @@ void test_service_revocation_table::importRefusedAfterLoadFailure()
 	pki_crl *stored = crls()->newCrl(ctx, crljob(ca));
 	QByteArray der = stored->i2d();
 	QByteArray certDer = alice->i2d();
-	QVERIFY(failingCertificateView(alice->getSqlItemId().toLongLong()));
+	QVERIFY(failingCertificateColumn(alice->getSqlItemId().toLongLong()));
 	warning->expectMessage("could not be loaded");
 	reopenDatabase();
 
@@ -482,6 +506,7 @@ void test_service_revocation_table::importRefusedAfterLoadFailure()
 	QCOMPARE(errorCode([cert] { certs()->insert(cert); }),
 		QString("database_damaged"));
 	delete cert;
+	QVERIFY(workingCertificateColumn());
 }
 
 /* SQLite alone has storage classes of its own; MariaDB hands out the text

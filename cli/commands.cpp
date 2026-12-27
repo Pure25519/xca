@@ -16,6 +16,7 @@
 #include <openssl/evp.h>
 #include <openssl/objects.h>
 
+#include "lib/index_check.h"
 #include "lib/BioByteArray.h"
 #include "lib/cert_index.h"
 #include "lib/crl_policy.h"
@@ -232,6 +233,7 @@ void unlockCheck(const pki_key *key)
 {
 	/* the run refuses every signature then, and so does its plan */
 	database_model::refuseIncomplete();
+	IndexCheck::refuse({ "private_keys", "tokens" });
 	if (!key)
 		return;
 	EVP_PKEY *pkey = key->decryptKey();
@@ -252,6 +254,7 @@ static CaUrlNotes planCertificate(CommandContext &ctx, IssuanceSpec &spec)
 		throw serviceError("no_private_signing_key", QObject::tr(
 			"The key you selected for signing is not a private one."));
 	IssuanceChecks::preflight(spec, params);
+	IndexCheck::gateCertificate();
 	unlockCheck(signkey);
 	bool capped;
 	a1time end = spec.effectiveNotAfter(&capped);
@@ -671,11 +674,11 @@ static void cmdRenew(CommandContext &ctx)
 	renewal["predecessor"] = ref(old);
 	renewal["rekey"] = r.rekey();
 	ctx.step = QObject::tr("renewal of '%1'").arg(old->getIntName());
-	if (old->isRevoked() && r.rekey() &&
-	    old->getRevocation().getReasonBit() == CRL_REASON_KEY_COMPROMISE)
+	if (old->isRevoked() && r.rekey() && IssuerState::compromisesKey(
+			old->getRevocation().getReasonBit()))
 		ctx.result->warning("predecessor_key_compromised", QObject::tr(
-			"'%1' is revoked for key compromise; it is renewed "
-			"with a new key").arg(old->getIntName()));
+			"'%1' is revoked for a compromise of its key; it is "
+			"renewed with a new key").arg(old->getIntName()));
 	if (ctx.plan) {
 		/* every check of the real run (review of the CLI chain on
 		 * BTD-56: a green plan must not fail for real): renew() runs
@@ -904,7 +907,12 @@ static void cmdList(CommandContext &ctx)
 				!database_model::read_only;
 			QString ids = missing.mid(0, 10).join(", ") +
 				(missing.size() > 10 ? ", ..." : "");
-			readerWarning("filter_index_incomplete", (tried ?
+			readerWarning("filter_index_incomplete", (
+				IndexCheck::anyProblem() ?
+				QObject::tr("%1 certificates (%2) have no filter "
+				"columns, the list may lack them; they are not "
+				"written while the database has a problem") :
+				tried ?
 				QObject::tr("%1 certificates (%2) have no filter "
 				"columns, the list may lack them; writing them "
 				"failed") :
@@ -1099,8 +1107,9 @@ void registerCommands(Registry &r)
 		"serial; the same\n  checks as sign. The certificate is "
 		"chosen as by revoke: a reference, --serial\n  with --ca, or "
 		"--fingerprint. Default validity: the period of the "
-		"predecessor,\n  from now. A key revoked for keyCompromise is "
-		"never used again: --rekey.\n  The predecessor stays; revoke "
+		"predecessor,\n  from now. A certificate revoked for "
+		"keyCompromise,\n  cACompromise or aACompromise is not renewed with its key: "
+		"--rekey.\n  The predecessor stays; revoke "
 		"it with 'bxc-pki revoke'.");
 	c.options = QList<OptionSpec> {
 		opt("serial", OptionSpec::string, "<serial>", QObject::tr(
