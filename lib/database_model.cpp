@@ -783,7 +783,8 @@ database_model::database_model(const QString &name, const Passwd &pass)
 		models << new db_crl();
 		models << new db_temp();
 
-		if (dbkey && !read_only)
+		/* nothing is rewritten in a damaged database (BTD-372) */
+		if (dbkey && !read_only && !IndexCheck::damagedFound())
 			dbkey->updateKeyEncryptionScheme();
 		/* Certificates without their filter columns (BTD-162): of a
 		 * database before bxc_schema 6, or stored by an older fork
@@ -791,7 +792,8 @@ database_model::database_model(const QString &name, const Passwd &pass)
 		 * a large database is not locked for long; an audit check and
 		 * an unverified or read-only open write nothing. */
 		if (ServiceContext::processPasswordVerified && !read_only &&
-		    !refuse_schema_upgrade && CertIndex::missing() > 0) {
+		    !refuse_schema_upgrade && !IndexCheck::damagedFound() &&
+		    CertIndex::missing() > 0) {
 			int n = CertIndex::backfill();
 			if (n > 0)
 				qInfo().noquote() << "Filter columns written for"

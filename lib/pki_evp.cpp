@@ -10,6 +10,7 @@
 #include "pki_evp.h"
 #include "pass_info.h"
 #include "func.h"
+#include "index_check.h"
 #include "entropy.h"
 #include "BioByteArray.h"
 #include "XcaProgress.h"
@@ -221,6 +222,9 @@ bool pki_evp::sqlUpdatePrivateKey()
 	q.bindValue(2, sqlItemId);
 	AffectedItems(sqlItemId);
 	try {
+		/* an UPDATE through a damaged index changes the row of
+		 * another key and reports one row (BTD-372) */
+		IndexCheck::refuse({ "private_keys" });
 		checkPasswordHash();
 	} catch (...) {
 		/* the stored one counts */

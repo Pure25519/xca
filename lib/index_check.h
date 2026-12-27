@@ -31,6 +31,9 @@ namespace IndexCheck
 	void checkAll();
 	/* What is known to be wrong; it stays until reset() */
 	QList<Problem> problems();
+	/* A table or the file is damaged: nothing rewrites what the database
+	 * holds */
+	bool damagedFound();
 	/* Under the write lock: checks the tables with a problem again */
 	void recheck();
 

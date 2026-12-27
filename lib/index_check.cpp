@@ -31,6 +31,10 @@ static QHash<QString, State> states;
 /* of the last repair(), and whether it is committed */
 static IndexCheck::Repaired lastRepaired;
 static bool reindexed;
+/* what stands in the way of a repair: a trigger of the file, or the repair
+ * that failed */
+static QString trigger;
+static bool tried;
 
 static const char damaged[] = "database_index_damaged";
 static const char unchecked[] = "database_index_unchecked";
@@ -119,9 +123,10 @@ static QPair<QString, QString> checkSchema()
 			"FROM main.sqlite_master")) {
 		while (q.next()) {
 			QString type = q.value(0).toString();
-			if (type == "trigger")
-				broken = QString("trigger '%1'")
-						.arg(q.value(2).toString());
+			if (type == "trigger") {
+				trigger = q.value(2).toString();
+				broken = QString("trigger '%1'").arg(trigger);
+			}
 			else if (type != "table" &&
 				 names.contains(q.value(1).toString()))
 				broken = QString("'%1' is no table")
@@ -187,6 +192,8 @@ void IndexCheck::reset()
 	states.clear();
 	lastRepaired = Repaired();
 	reindexed = false;
+	trigger.clear();
+	tried = false;
 }
 
 void IndexCheck::checkAll()
@@ -222,6 +229,7 @@ IndexCheck::Repair IndexCheck::repair()
 		return nothing;
 
 	QSqlQuery q(QSqlDatabase::database());
+	tried = true;
 	for (const QString &table : todo.tables) {
 		if (!q.exec(QString("REINDEX main.\"%1\"")
 				.arg(XSqlQuery::tablePrefix() + table))) {
@@ -268,6 +276,14 @@ void IndexCheck::committed()
 	reindexed = true;
 }
 
+bool IndexCheck::damagedFound()
+{
+	for (const Problem &p : problems())
+		if (p.code == damaged)
+			return true;
+	return false;
+}
+
 QList<IndexCheck::Problem> IndexCheck::problems()
 {
 	QList<Problem> list;
@@ -281,7 +297,26 @@ QList<IndexCheck::Problem> IndexCheck::problems()
 	return list;
 }
 
-static QString describe(const IndexCheck::Problem &p)
+/* What the user can do about p */
+static QString wayOut(const IndexCheck::Problem &p)
+{
+	if (p.code == unchecked)
+		return QObject::tr("Another program held the database: open "
+			"it again.");
+	if (!trigger.isEmpty())
+		return QObject::tr("Remove the trigger with DROP TRIGGER "
+			"\"%1\" and open the database again.")
+			.arg(printable(trigger).replace("\"", "\"\""));
+	if (p.table.isEmpty())
+		return QObject::tr("Restore a backup.");
+	if (tried)
+		return QObject::tr("The repair failed: restore a backup, or "
+			"remove the duplicate as the documentation says.");
+	return QObject::tr("Open the database with its password to repair "
+		"it.");
+}
+
+static QString finding(const IndexCheck::Problem &p)
 {
 	if (p.code == unchecked)
 		return p.table.isEmpty() ?
@@ -293,6 +328,11 @@ static QString describe(const IndexCheck::Problem &p)
 		QObject::tr("The database is damaged (%1)").arg(p.message) :
 		QObject::tr("The table %1 of the database is damaged (%2)")
 			.arg(p.table, p.message);
+}
+
+static QString describe(const IndexCheck::Problem &p)
+{
+	return finding(p) + ". " + wayOut(p);
 }
 
 void IndexCheck::refuse(const QStringList &tables)
@@ -340,6 +380,6 @@ void IndexCheck::report()
 				lines << describe(p);
 		if (lines.isEmpty())
 			continue;
-		warnUser(code, lines.join("; "));
+		warnUser(code, lines.join(" "));
 	}
 }

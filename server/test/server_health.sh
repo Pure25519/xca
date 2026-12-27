@@ -341,6 +341,25 @@ timeout -s KILL 30 "$SERVER" --config "$WORK/second.json" > "$WORK/second.out" 2
 [ "$rc" -ne 0 ] && [ "$rc" -ne 137 ] || fail "a server with a half-loaded database: exit $rc"
 grep -q database_damaged "$WORK/second.err" || fail "a server with a half-loaded database: $(cat "$WORK/second.err")"
 ok "14. no server on a database that does not load"
+
+# 15. a duplicate that REINDEX cannot repair: no server, and the table is
+# named (BTD-372)
+"$BXC_PKI" init --db "$WORK/third.xdb" --password env:XCA_SERVER_DB_PASSWORD \
+    --cn "Third CA" --validity P1Y > "$WORK/init3.json" 2> "$WORK/init3.err" ||
+    die "bxc-pki init of the third database: $(cat "$WORK/init3.err")"
+row="INSERT INTO revocations (caId, serial) VALUES (1, '0A')"
+"$SQL_EXEC" "$WORK/third.xdb" -c "$row" -c "$row" \
+    -c "PRAGMA writable_schema=ON" \
+    -c "UPDATE sqlite_master SET sql='CREATE UNIQUE INDEX i_revocations_caId_serial ON revocations (caId, serial)' WHERE name='i_revocations_caId_serial'" \
+    || die "sql_exec"
+config "{ \"address\": \"127.0.0.1\", \"port\": $((PORT + 3)) }" listen/port $((PORT + 2)) \
+    database/path "$(xs_str "$WORK/third.xdb")" > "$WORK/third.json" || die "no configuration"
+rc=0
+timeout -s KILL 30 "$SERVER" --config "$WORK/third.json" > "$WORK/third.out" 2> "$WORK/third.err" || rc=$?
+[ "$rc" -ne 0 ] && [ "$rc" -ne 137 ] || fail "a server with a damaged index: exit $rc"
+grep -q database_index_damaged "$WORK/third.err" && grep -q revocations "$WORK/third.err" ||
+    fail "a server with a damaged index: $(cat "$WORK/third.err")"
+ok "15. no server on a database with a damaged index"
 stop
 
 # 9. the database is locked at the start

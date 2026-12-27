@@ -13,16 +13,23 @@
 #include "lib/audit.h"
 #include "lib/database_model.h"
 #include "lib/db_key.h"
+#include "lib/db_x509.h"
 #include "lib/exception.h"
 #include "lib/func_base.h"
 #include "lib/index_check.h"
+#include "lib/issuance.h"
+#include "lib/issuer_state.h"
+#include "lib/pki_x509.h"
 #include "lib/pki_evp.h"
+#include "lib/sql.h"
 #include "lib/test_seams.h"
 #include "ServiceTestCase.h"
 
 class test_service_index_check : public ServiceTestCase
 {
 	Q_OBJECT
+
+	ServiceContext ctx{ ServiceContext::cli, "os:service-test" };
 
 	static bool sql(const QString &statement,
 			const QSqlDatabase &db = QSqlDatabase::database())
@@ -51,6 +58,8 @@ class test_service_index_check : public ServiceTestCase
 	/* two rows that an index of revocations calls unique */
 	static bool duplicates(const QSqlDatabase &db =
 					QSqlDatabase::database());
+	pki_x509 *issue(const QString &cn, pki_x509 *signer,
+			pki_key *key = nullptr);
 	bool loadDump(const QString &dump, const QString &file);
 	static QString refused(const QStringList &tables);
 
@@ -70,6 +79,9 @@ class test_service_index_check : public ServiceTestCase
 	void repairThatFailsChangesNothing_data();
 	void repairThatFailsChangesNothing();
 	void olderDatabaseIsNotUpgraded();
+	void messageNamesTheWayOut();
+	void nothingIsRewrittenWithAFinding();
+	void passwordChangeWithALyingIndex();
 	void dumpsAreClean_data();
 	void dumpsAreClean();
 };
@@ -456,6 +468,124 @@ void test_service_index_check::olderDatabaseIsNotUpgraded()
 		QCOMPARE(q.value(0).toString(), QString("3"));
 	}
 	QSqlDatabase::removeDatabase("old");
+}
+
+pki_x509 *test_service_index_check::issue(const QString &cn,
+		pki_x509 *signer, pki_key *key)
+{
+	QDateTime now = QDateTime::currentDateTimeUtc();
+	IssuanceSpec spec;
+	spec.name = cn;
+	spec.subject.addEntryByNid(NID_commonName, cn);
+	spec.key = key ? key : Database.model<db_key>()->newKey(
+			keyjob("EC:prime256v1"), cn + " key");
+	spec.signer = signer;
+	spec.notBefore = a1time(now.addDays(-1));
+	spec.notAfter = a1time(now.addDays(signer ? 90 : 3650));
+	spec.hashAlgo = digest(NID_sha256);
+	spec.extensions.basicCA = signer ? ExtensionSpec::bc_not_ca :
+					ExtensionSpec::bc_ca;
+	spec.extensions.keyUsage << (signer ? "digitalSignature" :
+						"keyCertSign");
+	return Database.model<db_x509>()->newCert(ctx, spec);
+}
+
+static QString messageOf(const QStringList &tables)
+{
+	try {
+		IndexCheck::refuse(tables);
+	} catch (serviceError &err) {
+		return err.getString();
+	}
+	return QString();
+}
+
+/* The table, the first message and what to do about it */
+void test_service_index_check::messageNamesTheWayOut()
+{
+	QVERIFY(duplicates());
+	reopenDatabase();
+	QString message = messageOf({ "revocations" });
+	QVERIFY2(message.contains("table revocations") &&
+		message.contains("non-unique entry") &&
+		message.contains("The repair failed"), qPrintable(message));
+	QVERIFY(sql("CREATE TRIGGER \"a\"\"b\" AFTER INSERT ON items "
+			"BEGIN SELECT 1; END"));
+	reopenDatabase();
+	message = messageOf({});
+	QVERIFY2(message.contains("DROP TRIGGER \"a\"\"b\""),
+		qPrintable(message));
+}
+
+/* Neither the repair of the issuer state nor the filter columns are
+ * written */
+void test_service_index_check::nothingIsRewrittenWithAFinding()
+{
+	pki_x509 *root = issue("Root", nullptr);
+	pki_x509 *alice = issue("alice", root);
+	Database.model<db_x509>()->revoke(ctx, alice, x509rev());
+	pki_x509 *second = issue("Root", nullptr, root->getRefKey());
+	QVERIFY(sql("DELETE FROM revocations WHERE caId=" +
+			second->getSqlItemId().toString()));
+	QVERIFY(sql("DELETE FROM cert_index"));
+	QVERIFY(sql("CREATE TRIGGER zz AFTER INSERT ON items BEGIN "
+			"SELECT 1; END"));
+	reopenDatabase();
+	IssuerState::heal(ctx);
+	QCOMPARE(value("SELECT COUNT(*) FROM revocations").toInt(), 1);
+	QCOMPARE(value("SELECT COUNT(*) FROM cert_index").toInt(), 0);
+	/* both happen without the finding */
+	QVERIFY(sql("DROP TRIGGER zz"));
+	reopenDatabase();
+	IssuerState::heal(ctx);
+	QCOMPARE(value("SELECT COUNT(*) FROM revocations").toInt(), 2);
+	QVERIFY(value("SELECT COUNT(*) FROM cert_index").toInt() > 0);
+}
+
+/* Changed by another program after the opening: the UPDATE of one key would
+ * go to the row of the other one */
+void test_service_index_check::passwordChangeWithALyingIndex()
+{
+	db_key *keys = Database.model<db_key>();
+	for (const char *name : { "one", "two" })
+		QVERIFY(keys->newKey(keyjob("EC:prime256v1"), name));
+	QSqlQuery q("SELECT item FROM private_keys ORDER BY item");
+	QStringList items;
+	while (q.next())
+		items << q.value(0).toString();
+	q.finish();
+	QCOMPARE(items.size(), 2);
+	QString swapped = QString("(CASE item WHEN %1 THEN %2 WHEN %2 THEN "
+			"%1 ELSE item END)").arg(items[0], items[1]);
+	QString before = value("SELECT group_concat(private) FROM "
+			"private_keys NOT INDEXED").toString();
+	{
+		QSqlDatabase other = QSqlDatabase::addDatabase("QSQLITE",
+							"other");
+		other.setDatabaseName(dbFile);
+		QVERIFY(other.open());
+		QVERIFY(lyingIndex("i_private_keys_item", "private_keys",
+			swapped, "(item)", other));
+	}
+	QSqlDatabase::removeDatabase("other");
+	QString code;
+	try {
+		keys->changeDatabasePassword(Passwd("another password"));
+	} catch (serviceError &err) {
+		code = err.code;
+	}
+	QCOMPARE(code, QString("database_index_damaged"));
+	QCOMPARE(value("SELECT group_concat(private) FROM private_keys "
+			"NOT INDEXED").toString(), before);
+	/* the old password still decrypts both, read without the damage */
+	QVERIFY(sql("REINDEX private_keys"));
+	for (const char *name : { "one", "two" }) {
+		pki_evp *key = dynamic_cast<pki_evp *>(keys->getByName(name));
+		QVERIFY(key);
+		EVP_PKEY *clear = key->decryptKey();
+		QVERIFY(clear);
+		EVP_PKEY_free(clear);
+	}
 }
 
 void test_service_index_check::dumpsAreClean_data()

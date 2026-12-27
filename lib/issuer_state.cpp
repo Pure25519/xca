@@ -10,6 +10,7 @@
 #include "db_x509.h"
 #include "exception.h"
 #include "func.h"
+#include "index_check.h"
 #include "issuance.h"
 #include "pki_crl.h"
 #include "pki_x509.h"
@@ -1101,8 +1102,9 @@ QStringList IssuerState::heal(const ServiceContext &ctx)
 {
 	QStringList restored;
 	/* nothing is written from a part of the items, and the database
-	 * stays usable for saving its keys (BTD-371) */
-	if (database_model::load_incomplete)
+	 * stays usable for saving its keys (BTD-371); a damaged database
+	 * is not written either (BTD-372) */
+	if (database_model::load_incomplete || IndexCheck::damagedFound())
 		return restored;
 	Transaction;
 	TransThrow();
