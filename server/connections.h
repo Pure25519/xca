@@ -150,8 +150,9 @@ class ListenerServer : public httplib::Server
 			TlsContext context);
 	/* New connections get context from now on, also while the server
 	 * runs; those that are open keep the one they have. Without one
-	 * (makeTlsContext() has failed) nothing changes, and it is false. Any
-	 * thread */
+	 * (makeTlsContext() has failed) nothing changes, and it is false. It
+	 * must be one for this listener: setupTls() for REST, setupEstTls()
+	 * for EST. Any thread */
 	bool setContext(TlsContext context);
 
   private:

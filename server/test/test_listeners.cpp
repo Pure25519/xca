@@ -773,6 +773,7 @@ void test_listeners::resumptionWouldBeSeen()
 void test_listeners::refusalNamesTheListener()
 {
 	std::atomic<int> est{ 0 }, others{ 0 };
+	bool connected, reported;
 	setRefusalHook([&est, &others](const HandshakeRefusal &r) {
 		(r.listener == Listener::est ? est : others)++;
 	});
@@ -780,13 +781,13 @@ void test_listeners::refusalNamesTheListener()
 		EstServer srv(testLimits(), context("server-a"));
 		Running run(srv);
 		Client c(run.port, 2);
-		bool connected = c.tls(nullptr, TLS1_3_VERSION, nullptr, true);
-		bool reported = QTest::qWaitFor([&est, &others]() {
+		connected = c.tls(nullptr, TLS1_3_VERSION, nullptr, true);
+		reported = QTest::qWaitFor([&est, &others]() {
 					return est + others > 0; }, timeoutMs);
-		QVERIFY(!connected);
-		QVERIFY(reported);
 	}
 	setRefusalHook(nullptr);
+	QVERIFY(!connected);
+	QVERIFY(reported);
 	QCOMPARE(est.load(), 1);
 	QCOMPARE(others.load(), 0);
 }

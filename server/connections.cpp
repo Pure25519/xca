@@ -576,7 +576,7 @@ class ListenerServer::Front final : public httplib::TaskQueue
 	/* Takes out the connection that makes room, if any; the mutex is
 	 * held. One that has proved nothing: it waits without a client
 	 * certificate, for the peer, or for a worker to go on with its
-	 * handshake. Of the peer group, or else of the group with the most
+	 * handshake or to forget what follows a refusal. Of the peer group, or else of the group with the most
 	 * of these, so that a peer with one is the last to lose it; there
 	 * the oldest */
 	std::unique_ptr<Connection> evict(const std::string &group)
@@ -584,7 +584,8 @@ class ListenerServer::Front final : public httplib::TaskQueue
 		std::map<std::string, size_t> candidates;
 		auto mayGo = [&group](const Connection &c, bool queued) {
 			return !c.certificate &&
-				(!queued || c.state == Connection::handshake) &&
+				(!queued || c.refused ||
+				 c.state == Connection::handshake) &&
 				(group.empty() || c.group == group);
 		};
 		for (Held *held : { &waiting, &ready })
