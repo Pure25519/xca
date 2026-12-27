@@ -99,6 +99,7 @@ class test_service_crl_settings : public ServiceTestCase
 	void damagedCrlDays_data();
 	void damagedCrlDays();
 	void notLoadedIsNotDamaged();
+	void unreadableHeirOfAnExpiredOne();
 	void reasons();
 	void whoSigns();
 	void expiredCa();
@@ -687,6 +688,30 @@ void test_service_crl_settings::notLoadedIsNotDamaged()
 	QCOMPARE(readable, 0);
 	QCOMPARE(alone, 1);
 	QCOMPARE(withSibling, 0);
+}
+
+/* The certificate in use may be the one that does not decode */
+void test_service_crl_settings::unreadableHeirOfAnExpiredOne()
+{
+	QDateTime end = now().addSecs(4);
+	pki_x509 *ca = issue("Old CA", nullptr, end);
+	QVERIFY(ca);
+	QVERIFY(crlAt(ca, now().addDays(-6)));
+	pki_x509 *nu = renew(ca);
+	QVERIFY(nu);
+	QTRY_VERIFY_WITH_TIMEOUT(now() > end, 10000);
+	QCOMPARE(CrlPolicy::check(ca, now()).state, CrlCheck::due);
+
+	const QVariant nid = nu->getSqlItemId();
+	Store.remove(nid);
+	CrlCheck added = CrlPolicy::check(ca, now());
+	sql("UPDATE certs SET cert='/////w==' WHERE item=?", { nid });
+	CrlCheck damaged = CrlPolicy::check(ca, now());
+	Store.add(nid, nu);
+	QCOMPARE(added.state, CrlCheck::skipped);
+	QCOMPARE(added.code, QString("issuer_expired"));
+	QCOMPARE(damaged.state, CrlCheck::blocked);
+	QCOMPARE(damaged.code, QString("database_damaged"));
 }
 
 void test_service_crl_settings::rekeyCopiesThem()

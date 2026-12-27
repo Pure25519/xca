@@ -260,7 +260,7 @@ class OldSetting
 	{
 		if (days < 0)
 			throw settingsInvalid(ca, "authority.crlDays",
-				"value", QObject::tr("is no number"));
+				"value", QObject::tr("is no number of days"));
 		return key.isEmpty() ? ofDays(days) :
 			parseRow(ca, key, value, QString());
 	}
@@ -364,7 +364,7 @@ static void setDays(const QVariant &item, int days, const QString &what)
 	q.bindValue(0, item);
 	execOrThrow(q, what);
 	if (!nextOrThrow(q) || q.value(0).isNull() ||
-	    q.value(0).toInt() != days) {
+	    q.value(0).toLongLong() != days) {
 		SQL_PREPARE(q, "UPDATE authority SET crlDays=? WHERE item=?");
 		q.bindValue(0, days);
 		q.bindValue(1, item);
@@ -640,6 +640,23 @@ static bool keyUnreadable(const pki_x509 *ca)
 		!decodes<pki_evp>(q.value(1));
 }
 
+/* A generation that is not loaded because it does not decode: it may be the
+ * one that is still valid */
+static bool generationUnreadable(const pki_x509 *ca)
+{
+	XSqlQuery q;
+	SQL_PREPARE(q, "SELECT cert FROM certs WHERE item=?");
+	for (const QVariant &id : IssuerState::ids(ca)) {
+		if (Store.find(id.toULongLong()))
+			continue;
+		q.bindValue(0, id);
+		execOrThrow(q);
+		if (q.first() && !decodes<pki_x509>(q.value(0)))
+			return true;
+	}
+	return false;
+}
+
 /* None of the CRLs in the database decodes, and there is one */
 static bool crlsUnreadable(const pki_x509 *ca)
 {
@@ -708,6 +725,12 @@ CrlCheck CrlPolicy::check(const pki_x509 *ca, const QDateTime &now,
 	if (signs) {
 		c.code.clear();
 		c.detail.clear();
+	} else if (c.code == "issuer_expired" && generationUnreadable(ca)) {
+		because(serviceError("database_damaged", QObject::tr(
+			"The certificates of '%1' that can be read are "
+			"expired, another one is in the database but cannot "
+			"be read").arg(c.ca->getIntName())), CrlCheck::blocked);
+		return c;
 	} else if (c.code == noKey || c.code == "issuer_expired") {
 		c.state = CrlCheck::skipped;
 		return c;
@@ -780,7 +803,7 @@ QList<QPair<qint64, QString> > CrlPolicy::unreadableCas()
 	SQL_PREPARE(q, "SELECT certs.item, items.name, certs.cert, "
 		"x509super.subj_hash, x509super.key_hash FROM certs "
 		"JOIN items ON items.id=certs.item "
-		"JOIN x509super ON x509super.item=certs.item "
+		"LEFT JOIN x509super ON x509super.item=certs.item "
 		"WHERE certs.ca=1 AND items.del=0 ORDER BY certs.item");
 	execOrThrow(q);
 	while (nextOrThrow(q)) {
@@ -792,10 +815,10 @@ QList<QPair<qint64, QString> > CrlPolicy::unreadableCas()
 			rows << Row{ q.value(0).toLongLong(),
 				q.value(1).toString(), issuer };
 	}
-	/* another generation speaks for its issuer in checkAll() */
+	/* check() of a loaded generation answers for the issuer */
 	QList<QPair<qint64, QString> > list;
 	for (const Row &r : rows)
-		if (!known.contains(r.issuer))
+		if (r.issuer == ":" || !known.contains(r.issuer))
 			list << qMakePair(r.id, r.name);
 	return list;
 }

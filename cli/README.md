@@ -309,8 +309,8 @@ released certificateHold may come back. Commands that only read write nothing an
   Giving all three options replaces them; the entry names all of them in `discarded_settings`. An older
   build that opens the database afterwards finds the validity in `crlDays` and the default fraction
   and size budget; what it changes there is not used by this version and goes without a trace
-  with the next change of the settings or with that certificate. A `crlDays` that is no number of days counts
-  as damaged, like a row.
+  with the next change of the settings or with that certificate. A `crlDays` that is no number, or too large a
+  one, counts as damaged, like a row.
 - The row is read fail-closed
   (BTD-211): broken JSON, no object, an unknown or missing member, another issuer, a validity that the option
   would refuse, a fraction outside (0, 1/2) or a size budget below 512 or not whole is
@@ -350,8 +350,9 @@ database, so the command then ends with `database_in_use`.
 
 - A damaged row in the table of revocations (`database_damaged`) fails every CA that has a CRL and a key,
   due or not: no CRL can be issued, and the row may be the revocation that the latest one lacks. A CA whose
-  key, only CRL or only certificate is in the database but does not decode fails with the same code. (One that
-  has no private key or is expired stays `skipped`.) When reading the items stopped with an error of the database the command ends with that error
+  key, only CRL or only certificate is in the database but does not decode fails with the same code. (One
+  whose readable certificates are all expired counts as such a CA while another one of it does not decode; an
+  expired one, or one without a private key, whose CRL does not decode stays `skipped`.) When reading the items stopped with an error of the database the command ends with that error
   before it looks at any CA. Repair the database or restore a backup.
 - Exit code 0: nothing was due, or every due CRL was issued. 1: at least one CA `failed`; with `--ca`
   also when that CA was `skipped`. The result document is printed in both cases.
