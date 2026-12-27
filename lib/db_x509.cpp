@@ -543,6 +543,10 @@ static AuditParams issuanceParams(const IssuanceSpec &spec)
 		p.set("profile", spec.profile);
 	if (spec.profileVersion)
 		p.set("profile_version", spec.profileVersion);
+	if (!spec.profileFault.isEmpty()) {
+		p.warn("profile_version_faulty");
+		p.set("profile_fault", spec.profileFault);
+	}
 	/* a validity capped by the profile's validity.max (BTD-167) */
 	if (spec.profileCappedFrom.isValid()) {
 		p.set("validity_capped", true);
@@ -739,19 +743,6 @@ static void predecessorExtensions(const IssuanceSpec &spec, pki_x509 *cert,
 				"The extension %1 cannot be made for the new key.")
 				.arg(OBJ_nid2sn(nid)), take_openssl_errors()));
 	}
-}
-
-/* The subject as given, byte for byte; with a profile that adds a
- * missing O, that O after the CSR's own RDNs (BTD-65) */
-static x509name subjectOf(const IssuanceSpec &spec)
-{
-	x509name subject(spec.subject);
-	const QString &o = spec.csrPolicy.missingO;
-	if (spec.csrPolicy.profile && !o.isEmpty() &&
-	    X509_NAME_get_index_by_NID(subject.get0(),
-				NID_organizationName, -1) < 0)
-		subject.addEntryByNid(NID_organizationName, o);
-	return subject;
 }
 
 /* Under a profile the SAN is the CSR's, in its order and encoding, with
@@ -1162,6 +1153,8 @@ pki_x509 *db_x509::issue(const IssuanceSpec &spec, AuditParams &params,
 	X509V3_CTX ext_ctx{};
 
     try {
+	/* before the password or PIN is asked for */
+	IssuanceChecks::spec(spec);
 	/* the password or PIN of the signing key before the transaction:
 	 * no prompt while the database is locked (BTD-273) */
 	KeyUnlock unlock;
@@ -1173,8 +1166,6 @@ pki_x509 *db_x509::issue(const IssuanceSpec &spec, AuditParams &params,
 	Transaction;
 	TransThrow();
 	IndexCheck::gateCertificate();
-
-	IssuanceChecks::spec(spec);
 
 	// Step 1 - Subject and key
 	if (spec.request) {
@@ -1198,7 +1189,7 @@ pki_x509 *db_x509::issue(const IssuanceSpec &spec, AuditParams &params,
 	cert = new pki_x509();
 	cert->setIntName(spec.name.isEmpty() && spec.request ?
 			spec.request->getIntName() : spec.name);
-	cert->setSubject(subjectOf(spec));
+	cert->setSubject(spec.issuedSubject());
 	cert->setPubKey(clientkey);
 
 	// Step 2 - select Signing
@@ -1445,15 +1436,24 @@ pki_x509 *db_x509::issueAudited(const ServiceContext &ctx,
 			CaUrlNotes *notes)
 {
 	AuditParams params = issuanceParams(spec);
+	/* a profile may have replaced the subject: a failure is found by the
+	 * one of the request (BTD-353) */
+	auto failed = [&]() {
+		if (spec.csrPolicy.profile && spec.request)
+			params.set("subject",
+				spec.request->getSubject().rfc4514());
+	};
 	try {
 		return issue(spec, params, ctx, action, nullptr, notes);
 	} catch (serviceError &err) {
+		failed();
 		/* after the rollback, so the entry is kept (lib/audit.h) */
 		AuditLog::appendFailure(ctx, action, "certificate",
 				QString(), params, err.code);
 		throw;
 	} catch (...) {
 		/* errorEx (database, OpenSSL, key decryption) and anything else */
+		failed();
 		AuditLog::appendFailure(ctx, action, "certificate",
 				QString(), params, "internal_error");
 		throw;

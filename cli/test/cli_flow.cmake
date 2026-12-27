@@ -257,6 +257,8 @@ foreach(word init request-cert sign list show
     --legacy-key-pem --pkcs12-algorithm --mldsa-key-format --target-format
     --issuer-ca --leaf --no-reissue --trust-list-budget --on-budget-exceeded
     opcua-dir pem-bundle der-files
+    profile-list profile-show policy-list policy-show
+    --application-uri --organization --user --https-host
     rsa-2048 ec-p256 ed25519 ml-dsa-65 slh-dsa-sha2-128s)
   string(FIND "${out}" "${word}" pos)
   if(pos EQUAL -1)

@@ -1,0 +1,86 @@
+{
+  "schema": "urn:bxc-pki:schema:profile:v1.1",
+  "id": "pqc-tls-client",
+  "description": "TLS client certificates for keys that only sign (BTD-237): Ed25519/Ed448, ML-DSA and SLH-DSA with digitalSignature, clientAuth, 365 days. The issuing CA has an ML-DSA, SLH-DSA or EdDSA key, which signs without a digest, so the profile names no signature hash.",
+  "family": "generic",
+  "key_source": "csr",
+  "key_types": [
+    "ed25519",
+    "ed448",
+    "ml-dsa-44",
+    "ml-dsa-65",
+    "ml-dsa-87",
+    "slh-dsa-sha2-128s",
+    "slh-dsa-shake-256f"
+  ],
+  "ku_by_key_type": {
+    "eddsa": {
+      "bits": [
+        "digitalSignature"
+      ],
+      "critical": false
+    },
+    "ml-dsa": {
+      "bits": [
+        "digitalSignature"
+      ],
+      "critical": false
+    },
+    "slh-dsa": {
+      "bits": [
+        "digitalSignature"
+      ],
+      "critical": false
+    }
+  },
+  "eku": {
+    "purposes": [
+      "clientAuth"
+    ],
+    "critical": false
+  },
+  "csr_eku": "ignore",
+  "csr_basic_constraints": "ignore",
+  "csr_aki_ski": "ignore",
+  "basic_constraints": {
+    "ca": false,
+    "critical": true
+  },
+  "san": {
+    "uri": {
+      "count": 0
+    },
+    "dns": {
+      "min": 0,
+      "max": 0
+    },
+    "ip": {
+      "min": 0,
+      "max": 0
+    },
+    "dns_or_ip_min": 0,
+    "keep_csr_order": true,
+    "dns_from_cn": false,
+    "critical": false
+  },
+  "subject": {
+    "copy": "byte-faithful",
+    "required_attributes": [
+      "CN"
+    ],
+    "add_missing_o": false,
+    "cn_source": "csr"
+  },
+  "aki": {
+    "form": "key-id"
+  },
+  "signature": {},
+  "validity": {
+    "default": "P365D",
+    "max": "P365D",
+    "backdate": "PT0S"
+  },
+  "csr_sha1": "reject",
+  "keycertsign_request": "reject",
+  "warnings": []
+}

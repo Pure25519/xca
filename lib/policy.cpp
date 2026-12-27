@@ -16,6 +16,7 @@
 #include <openssl/err.h>
 #include <openssl/x509v3.h>
 
+#include "document_reader.h"
 #include "exception.h"
 #include "issuance.h"
 #include "issuer_state.h"
@@ -29,18 +30,9 @@ static QString tr(const char *text)
 	return QCoreApplication::translate("Policy", text);
 }
 
-/* field: the member of the document, e.g. names.dns.deny[0].value */
-static serviceError invalid(const QString &field, const QString &why = QString())
+static DocumentReader reader()
 {
-	QString text = tr("The policy has no valid '%1'").arg(field);
-	return serviceError("invalid_policy",
-		why.isEmpty() ? text : text + ": " + why)
-		.with("rule", field);
-}
-
-static QString member(const QString &where, const QString &name)
-{
-	return where.isEmpty() ? name : where + "." + name;
+	return DocumentReader("invalid_policy", tr("The policy has no valid '%1'"));
 }
 
 static const QMap<QString, int> &dnAttributes()
@@ -70,89 +62,19 @@ static bool cidr(const QString &text, QByteArray *net, int *prefix)
 	return ok && *prefix >= 0 && *prefix <= 8 * net->size();
 }
 
-static bool full(const char *pattern, const QString &text)
-{
-	return QRegularExpression(QRegularExpression::anchoredPattern(pattern))
-		.match(text).hasMatch();
-}
-
 /* The checks of schemas/policy.schema.json of bxc-pki (BTD-347): the same
- * members and values, so that no misspelled member or value is taken for a
- * rule that admits or denies nothing. The JSON types of QJsonValue convert
- * silently (toObject() of an array is an empty object), so every value is
- * read through one of these; each names the member it refuses. Beyond the
- * schema: a rule value has a normal form (lib/name_form.h) and a regular
- * expression compiles. */
-
-/* An object of the known members with at least one, the required ones
- * included */
-static QJsonObject object(const QJsonValue &v, const QString &where,
-		const QStringList &known, const QStringList &required = {})
-{
-	if (!v.isObject())
-		throw invalid(where, tr("it is no JSON object"));
-	QJsonObject o = v.toObject();
-	for (const QString &key : o.keys())
-		if (!known.contains(key))
-			throw invalid(member(where, key), tr("it is unknown"));
-	for (const QString &key : required)
-		if (!o.contains(key))
-			throw invalid(member(where, key), tr("it is missing"));
-	if (o.isEmpty())
-		throw invalid(where, tr("it is empty"));
-	return o;
-}
-
-static QJsonArray array(const QJsonValue &v, const QString &where, int min)
-{
-	if (!v.isArray())
-		throw invalid(where, tr("it is no JSON array"));
-	if (v.toArray().size() < min)
-		throw invalid(where, tr("it is empty"));
-	return v.toArray();
-}
-
-static QString string(const QJsonValue &v, const QString &where)
-{
-	if (!v.isString() || v.toString().isEmpty())
-		throw invalid(where, tr("it is no text"));
-	return v.toString();
-}
-
-static void boolean(const QJsonObject &o, const QString &where, const char *key)
-{
-	if (o.contains(key) && !o[key].isBool())
-		throw invalid(member(where, key), tr("it is neither true nor false"));
-}
-
-static void oneOf(const QJsonValue &v, const QString &where,
-		const QStringList &known)
-{
-	if (!v.isString() || !known.contains(v.toString()))
-		throw invalid(where, tr("it is none of %1").arg(known.join(", ")));
-}
-
-/* A list without repetition of known words */
-static void words(const QJsonValue &v, const QString &where,
-		const QStringList &known)
-{
-	QStringList seen;
-	for (const QJsonValue &w : array(v, where, 1)) {
-		oneOf(w, where, known);
-		if (seen.contains(w.toString()))
-			throw invalid(where, tr("it names %1 twice").arg(w.toString()));
-		seen << w.toString();
-	}
-}
+ * members and values (document_reader.h). Beyond the schema: a rule value
+ * has a normal form (lib/name_form.h) and a regular expression compiles. */
 
 static void fqdn(const QJsonValue &v, const QString &where)
 {
-	QString name = string(v, where);
-	if (!full("[a-z0-9-]+(\\.[a-z0-9-]+)+", name))
-		throw invalid(where, tr("it is no domain name in lower case with two labels"));
+	const DocumentReader r = reader();
+	QString name = r.string(v, where);
+	if (!DocumentReader::full("[a-z0-9-]+(\\.[a-z0-9-]+)+", name))
+		throw r.invalid(where, tr("it is no domain name in lower case with two labels"));
 	NameForm f = NameForm::ofHost(name);
 	if (!f.ok())
-		throw invalid(where, f.why);
+		throw r.invalid(where, f.why);
 }
 
 /* A regular expression both dialects read alike: that of the schema
@@ -161,21 +83,23 @@ static void fqdn(const QJsonValue &v, const QString &where)
  * escaped */
 static void regex(const QJsonValue &v, const QString &where)
 {
+	const DocumentReader r = reader();
 #define ESCAPE "\\\\([dDwWsSbBtnrfv^$\\\\.*+?()\\[\\]{}|/-]|x[0-9A-Fa-f]{2})"
-	QString pattern = string(v, where);
+	QString pattern = r.string(v, where);
 	if (!QRegularExpression(pattern).isValid())
-		throw invalid(where, tr("it is no regular expression"));
-	if (!full("(" ESCAPE
+		throw r.invalid(where, tr("it is no regular expression"));
+	if (!DocumentReader::full("(" ESCAPE
 		"|\\[\\^?(" ESCAPE "|[^\\[\\]\\\\])+\\]"
 		"|\\((?!\\*|\\?(?![:=!]))"
 		"|([*+?]|\\{[0-9]+(,[0-9]*)?\\})(?!\\+)"
 		"|[^\\\\(\\[*+?{}])*", pattern))
-		throw invalid(where, tr("the regular expression uses syntax that ECMA-262 and PCRE2 do not share (inline option, Unicode or POSIX class, back reference, look-behind)"));
+		throw r.invalid(where, tr("the regular expression uses syntax that ECMA-262 and PCRE2 do not share (inline option, Unicode or POSIX class, back reference, look-behind)"));
 #undef ESCAPE
 }
 
 static void rule(const QString &form, const QJsonValue &v, const QString &where)
 {
+	const DocumentReader r = reader();
 	if (form == "ip") {
 		static const char *const net =
 			"((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(\\.(?!/)|(?=/))){4}"
@@ -183,8 +107,9 @@ static void rule(const QString &form, const QJsonValue &v, const QString &where)
 			"|[0-9A-Fa-f:]*:[0-9A-Fa-f:]*/(12[0-8]|1[01][0-9]|[1-9]?[0-9])";
 		QByteArray n;
 		int prefix;
-		if (!full(net, string(v, where)) || !cidr(v.toString(), &n, &prefix))
-			throw invalid(where, tr("it is no IP network (address/prefix)"));
+		if (!DocumentReader::full(net, r.string(v, where)) ||
+		    !cidr(v.toString(), &n, &prefix))
+			throw r.invalid(where, tr("it is no IP network (address/prefix)"));
 		return;
 	}
 	/* the types of the form, the member that holds the value */
@@ -195,20 +120,20 @@ static void rule(const QString &form, const QJsonValue &v, const QString &where)
 		{ "dn", { "exact", "pattern" } },
 	};
 	if (!v.isObject())
-		throw invalid(where, tr("it is no JSON object"));
-	oneOf(v.toObject()["type"], where + ".type", types[form]);
+		throw r.invalid(where, tr("it is no JSON object"));
+	r.oneOf(v.toObject()["type"], where + ".type", types[form]);
 	QString type = v.toObject()["type"].toString();
 	QString key = type == "single-label" || type == "pattern" ?
 			"pattern" : "value";
 	QStringList known { "type", key };
 	if (type == "subtree")
 		known << "wildcard";
-	QJsonObject r = object(v, where, known, { "type", key });
-	boolean(r, where, "wildcard");
-	QString at = member(where, key);
+	QJsonObject o = r.object(v, where, known, { "type", key });
+	r.boolean(o, where, "wildcard");
+	QString at = DocumentReader::member(where, key);
 	if (key == "pattern")
-		return regex(r[key], at);
-	QString value = string(r[key], at);
+		return regex(o[key], at);
+	QString value = r.string(o[key], at);
 	NameForm f;
 	if (form == "dn")
 		f = NameForm::ofDn(value);
@@ -217,75 +142,77 @@ static void rule(const QString &form, const QJsonValue &v, const QString &where)
 	else if (type == "prefix" || (form == "uri" && type == "exact"))
 		f = NameForm::ofUri(value, type == "prefix");
 	else
-		return fqdn(r[key], at);
+		return fqdn(o[key], at);
 	if (!f.ok())
-		throw invalid(at, f.why);
+		throw r.invalid(at, f.why);
 	if (type == "mailbox")
 		fqdn(value.section('@', 1), at);
 	/* the schema has the scheme in lower case */
 	if (form == "uri" && !value.startsWith(f.text.section(':', 0, 0) + ":"))
-		throw invalid(at, tr("its scheme is not in lower case"));
+		throw r.invalid(at, tr("its scheme is not in lower case"));
 }
 
 static void rules(const QString &form, const QJsonValue &v, const QString &where)
 {
-	QJsonObject o = object(v, where, { "allow", "deny" });
+	const DocumentReader r = reader();
+	QJsonObject o = r.object(v, where, { "allow", "deny" });
 	for (const QString &list : o.keys()) {
 		/* an empty allow list admits none, an empty deny list says
 		 * nothing */
-		QJsonArray a = array(o[list], member(where, list), list == "deny");
+		QString at = DocumentReader::member(where, list);
+		QJsonArray a = r.array(o[list], at, list == "deny");
 		for (int i = 0; i < a.size(); i++)
-			rule(form, a[i], QString("%1[%2]").arg(member(where, list))
-				.arg(i));
+			rule(form, a[i], QString("%1[%2]").arg(at).arg(i));
 	}
 }
 
 Policy Policy::fromJson(const QJsonObject &doc)
 {
+	const DocumentReader r = reader();
 	QStringList attributes = dnAttributes().keys();
 	Policy p;
 	p.doc = doc;
 	if (doc["schema"].toString() != "urn:bxc-pki:schema:policy:v1")
-		throw invalid("schema");
-	if (!full("[a-z0-9][a-z0-9-]{0,62}", doc["id"].toString()))
-		throw invalid("id");
+		throw r.invalid("schema");
+	if (!DocumentReader::full("[a-z0-9][a-z0-9-]{0,62}", doc["id"].toString()))
+		throw r.invalid("id");
 	p.id = doc["id"].toString();
-	object(doc, QString(), { "schema", "id", "description", "names",
+	r.object(doc, QString(), { "schema", "id", "description", "names",
 		"uniqueness", "content", "issuer" }, { "description" });
-	string(doc["description"], "description");
+	r.string(doc["description"], "description");
 	if (doc.size() == 3)
-		throw invalid("names", tr("the policy has no rules"));
+		throw r.invalid("names", tr("the policy has no rules"));
 	if (doc.contains("names")) {
-		QJsonObject names = object(doc["names"], "names",
+		QJsonObject names = r.object(doc["names"], "names",
 				{ "dns", "ip", "uri", "email", "dn" });
 		for (const QString &form : names.keys())
 			if (form != "dn")
 				rules(form, names[form], "names." + form);
 		if (names.contains("dn")) {
-			QJsonObject dn = object(names["dn"], "names.dn", attributes);
+			QJsonObject dn = r.object(names["dn"], "names.dn", attributes);
 			for (const QString &a : dn.keys())
 				rules("dn", dn[a], "names.dn." + a);
 		}
 	}
 	if (doc.contains("uniqueness")) {
 		QStringList all { "fields", "scope", "status" };
-		QJsonObject u = object(doc["uniqueness"], "uniqueness", all, all);
-		words(u["fields"], "uniqueness.fields",
+		QJsonObject u = r.object(doc["uniqueness"], "uniqueness", all, all);
+		r.words(u["fields"], "uniqueness.fields",
 			{ "subject_dn", "public_key", "san" });
-		oneOf(u["scope"], "uniqueness.scope", { "issuer", "database" });
-		words(u["status"], "uniqueness.status",
+		r.oneOf(u["scope"], "uniqueness.scope", { "issuer", "database" });
+		r.words(u["status"], "uniqueness.status",
 			{ "valid", "not_yet_valid", "expired", "revoked" });
 	}
 	if (doc.contains("content")) {
-		QJsonObject c = object(doc["content"], "content",
+		QJsonObject c = r.object(doc["content"], "content",
 			{ "require_extensions", "required_dn_attributes" });
-		boolean(c, "content", "require_extensions");
+		r.boolean(c, "content", "require_extensions");
 		if (c.contains("required_dn_attributes"))
-			words(c["required_dn_attributes"],
+			r.words(c["required_dn_attributes"],
 				"content.required_dn_attributes", attributes);
 	}
 	if (doc.contains("issuer"))
-		boolean(object(doc["issuer"], "issuer", { "require_key_usage" }),
+		r.boolean(r.object(doc["issuer"], "issuer", { "require_key_usage" }),
 			"issuer", "require_key_usage");
 	return p;
 }
@@ -315,15 +242,6 @@ struct Name {
 	QByteArray ip{};
 	NameForm normal{};
 };
-
-/* UTF-8 as it is: QString::fromUtf8() drops a leading U+FEFF, so it gets a
- * character in front */
-QString decode(const char *utf8, int len)
-{
-	QByteArray b = "x" + QByteArray(utf8, len);
-	/* with the size: Qt 5 ends a QByteArray at the first NUL */
-	return QString::fromUtf8(b.constData(), b.size()).mid(1);
-}
 
 QString ia5(const ASN1_IA5STRING *s)
 {
@@ -634,13 +552,7 @@ void Policy::check(const IssuanceSpec &spec, const pki_x509 *cert,
 		const X509_NAME_ENTRY *e = X509_NAME_get_entry(subject, i);
 		int nid = OBJ_obj2nid(X509_NAME_ENTRY_get_object(e));
 		QString attr = dnAttributes().key(nid);
-		const ASN1_STRING *d = X509_NAME_ENTRY_get_data(e);
-		unsigned char *utf8 = nullptr;
-		int len = ASN1_STRING_to_UTF8(&utf8, d);
-		/* a value that does not decode gets no normal form */
-		QString value = len < 0 ? QString(QChar::ReplacementCharacter) :
-				decode((char *)utf8, len);
-		OPENSSL_free(utf8);
+		QString value = NameForm::dnText(X509_NAME_ENTRY_get_data(e));
 		/* the e-mail address of the subject is an e-mail address */
 		if (nid == NID_pkcs9_emailAddress)
 			names << Name{ "email", value };

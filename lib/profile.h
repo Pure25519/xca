@@ -16,8 +16,9 @@
  * hour ago issues from its own start, never refused as
  * issuer_not_yet_valid (BTD-55; boss decision 2026-10-29).
  *
- * Every key of the schema is read or checked (BTD-167): unknown keys and
- * wrong constants are refused; validity.max caps a requested validity
+ * Every member of the schema is checked (BTD-167, BTD-374): a document that
+ * profile.schema.json refuses is refused here, naming the member, so no
+ * mistake in it switches a rule off; validity.max caps a requested validity
  * (Registration::validity, the cap is reported); opc_certificate_type
  * must name the key of an OPC UA certificate; the ids of warnings go
  * into the audit entry of each issued certificate; crl_size_budget is
@@ -50,6 +51,7 @@
 #define __PROFILE_H
 
 #include <QDateTime>
+#include <QJsonArray>
 #include <QJsonObject>
 #include <QList>
 #include <QPair>
@@ -82,6 +84,13 @@ class Registration
 	 * the profile's validity.default. Capped at validity.max, which is
 	 * reported (validity_capped, requested_not_after). */
 	QString validity{};
+	/* the internal name of the certificate; empty: that of the CSR */
+	QString name{};
+	/* A value the profile has no use for (Profile::unusedValues()):
+	 * refused with profile_option_unused where someone gave it for this
+	 * certificate (command line, REST); ignored where the registration
+	 * of a device may hold more than one profile needs (EST, CMP) */
+	bool refuseUnused{};
 };
 
 class Profile
@@ -93,7 +102,8 @@ class Profile
 	QString family{};           // opcua, tls or generic (schema v1.1)
 	QString keySource{};        // csr or server
 
-	/* Throws serviceError invalid_profile naming the field */
+	/* Throws serviceError invalid_profile naming the member, e.g.
+	 * san.uri.count, in the text and as "rule" */
 	static Profile fromJson(const QJsonObject &doc);
 	static Profile fromFile(const QString &path);
 
@@ -120,9 +130,24 @@ class Profile
 			int pathLen, const QDateTime &notBefore,
 			const QDateTime &notAfter) const;
 
+	/* The values of reg this profile has no use for: application_uri,
+	 * organization, user, https_host. The member "field" of
+	 * profile_registration_missing uses the same words; the caller puts
+	 * its own there (an option, a JSON pointer). */
+	QStringList unusedValues(const Registration &reg) const;
+
+	/* The device warnings of the document: id, devices, text */
+	QJsonArray deviceWarnings() const
+	{
+		return doc["warnings"].toArray();
+	}
+
 	/* request for key_source csr, key for key_source server; the
 	 * signer is the issuing CA. Throws serviceError for anything the
-	 * profile does not allow (key type, subject, SAN counts). */
+	 * profile does not allow (key type, subject) and for a registration
+	 * without a value the profile needs or with a wrong one. The CSR is
+	 * compared with the registration by IssuanceChecks::request(), after
+	 * its signature (BTD-353). */
 	IssuanceSpec apply(pki_x509req *request, pki_key *key,
 			const Registration &reg, pki_x509 *signer) const;
 };

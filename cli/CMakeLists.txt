@@ -13,6 +13,7 @@ set(CLI_SOURCES
 	${CLI_DIR}/lifecycle.cpp
 	${CLI_DIR}/export.cpp
 	${CLI_DIR}/mtc.cpp
+	${CLI_DIR}/profiles.cpp
 	${CLI_DIR}/output.cpp
 	${CLI_DIR}/bootstrap.h
 	${CLI_DIR}/bootstrap.cpp
@@ -133,6 +134,8 @@ if(BUILD_TESTING)
   CliTest(cli_index_gate)
   # name policies: faulty documents, spellings of a name (BTD-347)
   CliTest(cli_policy_names)
+  # sign --profile, profiles and policies listed and shown (BTD-353)
+  CliTest(cli_profiles)
   # a read-only command leaves the database file byte-identical (BTD-225)
   CliTest(cli_readonly)
   # uniqueness under two parallel issuing processes (BTD-201)

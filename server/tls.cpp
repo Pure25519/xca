@@ -298,9 +298,17 @@ int verifyCallback(int ok, X509_STORE_CTX *x)
 	return ok;
 }
 
+/* EST: whether a client certificate counts is not decided here. Without
+ * X509_verify_cert(), which would check the chain of a client that has not
+ * proved its key yet */
+int acceptAnyClient(X509_STORE_CTX *, void *)
+{
+	return 1;
+}
+
 /* A fatal alert during the handshake, sent or received (SSL_CB_WRITE_ALERT
  * and SSL_CB_READ_ALERT share a bit): refused */
-void infoCallback(const SSL *ssl, int where, int ret)
+void handshakeInfo(Listener listener, const SSL *ssl, int where, int ret)
 {
 	ConnState *st = state(ssl);
 	if (!st || st->ended)
@@ -320,6 +328,7 @@ void infoCallback(const SSL *ssl, int where, int ret)
 		return;
 	st->ended = true;
 	HandshakeRefusal r;
+	r.listener = listener;
 	r.peer = st->peer;
 	r.alert = QString::fromUtf8(SSL_alert_desc_string_long(ret));
 	r.verifyError = st->verifyError;
@@ -330,6 +339,16 @@ void infoCallback(const SSL *ssl, int where, int ret)
 		refusalHook(r);
 }
 
+void infoCallback(const SSL *ssl, int where, int ret)
+{
+	handshakeInfo(Listener::rest, ssl, where, ret);
+}
+
+void infoCallbackEst(const SSL *ssl, int where, int ret)
+{
+	handshakeInfo(Listener::est, ssl, where, ret);
+}
+
 bool failed(QString *pointer, QString *message, const QString &p,
 		const QString &m)
 {
@@ -337,6 +356,61 @@ bool failed(QString *pointer, QString *message, const QString &p,
 	*message = m;
 	ERR_clear_error();
 	return false;
+}
+
+/* What both TLS listeners have: the versions, the certificate chain and the
+ * key, no resumption; base is the JSON pointer of their tls */
+bool setupServerTls(SSL_CTX *ctx, const QString &base, const QString &certFile,
+		const QString &keyFile, const Passwd &keyPassword,
+		QString *pointer, QString *message)
+{
+	if (connIndex < 0)
+		connIndex = SSL_get_ex_new_index(0, nullptr, nullptr, nullptr,
+						freeConnState);
+	if (connIndex < 0)
+		return failed(pointer, message, base, QObject::tr(
+			"no index for the connection state"));
+	/* explicit, whatever the library's default is */
+	if (SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION) != 1)
+		return failed(pointer, message, base, QObject::tr(
+			"TLS 1.2 cannot be set as the minimum version"));
+	/* never a prompt: no password, no key */
+	SSL_CTX_set_default_passwd_cb(ctx, passwordCallback);
+	SSL_CTX_set_default_passwd_cb_userdata(ctx,
+			const_cast<Passwd *>(&keyPassword));
+	QByteArray cert = certFile.toLocal8Bit();
+	QByteArray key = keyFile.toLocal8Bit();
+	bool certOk = SSL_CTX_use_certificate_chain_file(ctx,
+				cert.constData()) == 1;
+	bool keyOk = certOk && SSL_CTX_use_PrivateKey_file(ctx,
+				key.constData(), SSL_FILETYPE_PEM) == 1;
+	SSL_CTX_set_default_passwd_cb_userdata(ctx, nullptr);
+	if (!certOk)
+		return failed(pointer, message, base + "/cert", QObject::tr(
+			"the certificate '%1' cannot be loaded")
+			.arg(certFile));
+	if (!keyOk && !keyPassword.isEmpty())
+		return failed(pointer, message, base + "/key_password",
+			QObject::tr("the key '%1' cannot be loaded with "
+			"this password").arg(keyFile));
+	if (!keyOk)
+		return failed(pointer, message, base + "/key", QObject::tr(
+			"the key '%1' cannot be loaded (an encrypted key "
+			"needs %2/key_password)").arg(keyFile, base));
+	if (SSL_CTX_check_private_key(ctx) != 1)
+		return failed(pointer, message, base + "/key", QObject::tr(
+			"the key '%1' does not belong to the certificate '%2'")
+			.arg(keyFile, certFile));
+	/* no session resumption: a resumed handshake verifies nothing, so a
+	 * client would stay in after its revocation, and beyond the end of
+	 * its certificate and of the CRL (BTD-313). All three: the session
+	 * cache, the tickets of TLS 1.2, those of TLS 1.3 */
+	SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_OFF);
+	SSL_CTX_set_options(ctx, SSL_OP_NO_TICKET);
+	if (SSL_CTX_set_num_tickets(ctx, 0) != 1)
+		return failed(pointer, message, base, QObject::tr(
+			"the session tickets cannot be turned off"));
+	return true;
 }
 
 }
@@ -369,64 +443,35 @@ QString revocationReason(int code)
 bool setupTls(SSL_CTX *ctx, const Config &config, const ClientCas &cas,
 		const Passwd &keyPassword, QString *pointer, QString *message)
 {
-	if (connIndex < 0)
-		connIndex = SSL_get_ex_new_index(0, nullptr, nullptr, nullptr,
-						freeConnState);
-	if (connIndex < 0)
-		return failed(pointer, message, "/tls", QObject::tr(
-			"no index for the connection state"));
-	/* explicit, whatever the library's default is */
-	if (SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION) != 1)
-		return failed(pointer, message, "/tls", QObject::tr(
-			"TLS 1.2 cannot be set as the minimum version"));
-	/* never a prompt: no password, no key */
-	SSL_CTX_set_default_passwd_cb(ctx, passwordCallback);
-	SSL_CTX_set_default_passwd_cb_userdata(ctx,
-			const_cast<Passwd *>(&keyPassword));
-	QByteArray cert = config.tlsCert.toLocal8Bit();
-	QByteArray key = config.tlsKey.toLocal8Bit();
-	bool certOk = SSL_CTX_use_certificate_chain_file(ctx,
-				cert.constData()) == 1;
-	bool keyOk = certOk && SSL_CTX_use_PrivateKey_file(ctx,
-				key.constData(), SSL_FILETYPE_PEM) == 1;
-	SSL_CTX_set_default_passwd_cb_userdata(ctx, nullptr);
-	if (!certOk)
-		return failed(pointer, message, "/tls/cert", QObject::tr(
-			"the certificate '%1' cannot be loaded")
-			.arg(config.tlsCert));
-	if (!keyOk && !keyPassword.isEmpty())
-		return failed(pointer, message, "/tls/key_password",
-			QObject::tr("the key '%1' cannot be loaded with "
-			"this password").arg(config.tlsKey));
-	if (!keyOk)
-		return failed(pointer, message, "/tls/key", QObject::tr(
-			"the key '%1' cannot be loaded (an encrypted key "
-			"needs /tls/key_password)").arg(config.tlsKey));
-	if (SSL_CTX_check_private_key(ctx) != 1)
-		return failed(pointer, message, "/tls/key", QObject::tr(
-			"the key '%1' does not belong to the certificate '%2'")
-			.arg(config.tlsKey, config.tlsCert));
+	if (!setupServerTls(ctx, "/tls", config.tlsCert, config.tlsKey,
+				keyPassword, pointer, message))
+		return false;
 	for (X509 *c : cas.certs)
 		if (X509_STORE_add_cert(SSL_CTX_get_cert_store(ctx), c) != 1 ||
 		    SSL_CTX_add_client_CA(ctx, c) != 1)
 			return failed(pointer, message, "/tls/client_ca",
 				QObject::tr("the client CAs '%1' cannot be "
 				"loaded").arg(config.tlsClientCa));
-	/* no session resumption: a resumed handshake verifies nothing, so a
-	 * client would stay in after its revocation, and beyond the end of
-	 * its certificate and of the CRL (BTD-313). All three: the session
-	 * cache, the tickets of TLS 1.2, those of TLS 1.3 */
-	SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_OFF);
-	SSL_CTX_set_options(ctx, SSL_OP_NO_TICKET);
-	if (SSL_CTX_set_num_tickets(ctx, 0) != 1)
-		return failed(pointer, message, "/tls", QObject::tr(
-			"the session tickets cannot be turned off"));
 	SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER | (config.apiKeys ? 0 :
 				SSL_VERIFY_FAIL_IF_NO_PEER_CERT),
 				verifyCallback);
 	/* the CRLs of tls.client_crl in every chain check (BTD-313) */
 	SSL_CTX_set_cert_verify_callback(ctx, verifyHandshake, nullptr);
 	SSL_CTX_set_info_callback(ctx, infoCallback);
+	ERR_clear_error();
+	return true;
+}
+
+bool setupEstTls(SSL_CTX *ctx, const QString &cert, const QString &key,
+		const Passwd &keyPassword, QString *pointer, QString *message)
+{
+	if (!setupServerTls(ctx, "/est/tls", cert, key, keyPassword, pointer,
+				message))
+		return false;
+	/* asks for a certificate and names no CA, so the client decides */
+	SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, nullptr);
+	SSL_CTX_set_cert_verify_callback(ctx, acceptAnyClient, nullptr);
+	SSL_CTX_set_info_callback(ctx, infoCallbackEst);
 	ERR_clear_error();
 	return true;
 }

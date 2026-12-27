@@ -1,0 +1,476 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:bxc-pki:schema:profile:v1.1",
+  "title": "bxc-pki certificate profile",
+  "description": "Certificate profile (docs/PLAN.md section 14.2, BTD-64). Version 1 describes the end-entity profiles of the families opcua and tls; version 1.1 (BTD-167) adds the family generic for the profiles migrated from XCA templates (CA, TLS server and client, code signing, e-mail): basicConstraints with cA and pathLen, free key usage and EKU lists, the dNSName taken from the CN. A v1 document stays valid unchanged; generic needs schema v1.1. A profile fixes everything an issued certificate carries; the CSR contributes only the public key, the subject and the SANs within the limits set here. The profile is chosen by EST label, CMP alias or registration, never by CSR content (profiles/README.md). The field names are the contract with the profile engine of the XCA fork (BTD-54); every default value is configuration (PLAN.md E27). Checks that JSON Schema cannot express (file name equals id, golden files match the profile, keygen variants match their base) run in tests/schemas/check_profiles.py.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema", "id", "description", "family", "key_source", "key_types",
+    "ku_by_key_type", "csr_eku", "csr_basic_constraints", "csr_aki_ski",
+    "basic_constraints", "san", "subject", "aki", "signature", "validity",
+    "csr_sha1", "keycertsign_request", "warnings"
+  ],
+  "properties": {
+    "schema": {
+      "description": "Identifies the schema version this profile was written for. v1.1 is needed for the family generic only.",
+      "enum": ["urn:bxc-pki:schema:profile:v1", "urn:bxc-pki:schema:profile:v1.1"]
+    },
+    "id": {
+      "description": "Profile id, equal to the file name without .json and to the EST label or CMP alias that selects it by default.",
+      "$ref": "#/$defs/id"
+    },
+    "description": { "type": "string", "minLength": 1 },
+    "family": {
+      "description": "opcua: OPC UA certificate (OPC 10000-6 6.2.2, 10000-12 7.9.3); fixed EKU, no eku_default, RSA only with PKCS#1 v1.5. tls: plain RFC 5280 certificate (web servers of SCALANCE and S7). generic (schema v1.1): any certificate an XCA template describes, CA certificates included; the OT rules of opcua and tls (end entity only, key usage bits per key family, EKU required, no dNSName from the CN) do not apply.",
+      "enum": ["opcua", "tls", "generic"]
+    },
+    "opc_certificate_type": {
+      "description": "OPC UA CertificateType per key family (OPC 10000-12 7.8.4). Required for family opcua, absent for family tls.",
+      "type": "object",
+      "additionalProperties": false,
+      "minProperties": 1,
+      "properties": {
+        "rsa": { "enum": ["RsaSha256ApplicationCertificateType", "HttpsCertificateType", "UserCredentialCertificateType"] },
+        "ec-p256": { "enum": ["EccNistP256ApplicationCertificateType", "HttpsCertificateType", "UserCredentialCertificateType"] },
+        "ec-p384": { "enum": ["EccNistP384ApplicationCertificateType", "HttpsCertificateType", "UserCredentialCertificateType"] }
+      }
+    },
+    "key_source": {
+      "description": "csr: the device sends a CSR (EST simpleenroll, CMP p10cr/ir/cr). server: bxc-pki generates the key for devices without a CSR path (EST serverkeygen, packaging in BTD-66).",
+      "enum": ["csr", "server"]
+    },
+    "base_profile": {
+      "description": "For key_source server: the profile this variant copies apart from key_source and id.",
+      "$ref": "#/$defs/id"
+    },
+    "key_types": {
+      "description": "Allowed key types of the end-entity key (same names as the bootstrap schema). The leaf key is never longer than the issuer key (PLAN.md 14.4).",
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": { "$ref": "#/$defs/keyType" }
+    },
+    "ku_by_key_type": {
+      "description": "Key usage by key family (rsa, ec, eddsa for Ed25519/Ed448, ml-dsa, slh-dsa); the CSR never adds or removes bits. Every family of key_types needs its entry.",
+      "type": "object",
+      "additionalProperties": false,
+      "minProperties": 1,
+      "properties": {
+        "rsa": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["bits", "critical"],
+          "properties": {
+            "bits": { "$ref": "#/$defs/kuBits" },
+            "critical": { "type": "boolean" }
+          }
+        },
+        "ec": {
+          "description": "Never keyEncipherment or dataEncipherment for EC keys in the families opcua and tls (PLAN.md 8.4 rule 3).",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["bits", "critical"],
+          "properties": {
+            "bits": { "$ref": "#/$defs/kuBits" },
+            "optional_bits": {
+              "description": "Bits set only when the request asks for them.",
+              "type": "array",
+              "uniqueItems": true,
+              "items": { "enum": ["keyAgreement"] }
+            },
+            "critical": { "type": "boolean" }
+          }
+        },
+        "eddsa": { "$ref": "#/$defs/signingKu" },
+        "ml-dsa": { "$ref": "#/$defs/signingKu" },
+        "slh-dsa": { "$ref": "#/$defs/signingKu" }
+      }
+    },
+    "eku": {
+      "description": "Extended key usage, fixed per profile. Required for opcua and tls; a generic profile without it issues no extendedKeyUsage extension (CA profiles).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["purposes", "critical"],
+      "properties": {
+        "purposes": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/ekuPurpose" }
+        },
+        "critical": { "type": "boolean" }
+      }
+    },
+    "eku_default": {
+      "description": "Nexus-style EKU when the CSR requests none (clientAuth only). Only for family tls; OPC and generic profiles have a fixed EKU.",
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": { "$ref": "#/$defs/ekuPurpose" }
+    },
+    "csr_eku": {
+      "description": "EKU requested in the CSR. ignore: the profile's eku.purposes are issued whatever the CSR asks (OPC 10000-12 7.9.3). allowed: only together with eku_default (family tls): the CSR's EKU as far as eku.purposes allows it, eku_default when the CSR asks for none (lib/profile.cpp of the fork, BTD-54).",
+      "enum": ["ignore", "allowed"]
+    },
+    "csr_basic_constraints": {
+      "description": "basicConstraints requested in the CSR: ignored (OPC 10000-12 7.9.3).",
+      "const": "ignore"
+    },
+    "csr_aki_ski": {
+      "description": "AKI and SKI requested in the CSR: ignored; bxc-pki computes both.",
+      "const": "ignore"
+    },
+    "basic_constraints": {
+      "description": "opcua and tls: end-entity certificates, cA=FALSE, marked critical. generic: cA as the profile says; path_len (pathLenConstraint, RFC 5280 4.2.1.9) only with cA=TRUE, absent means no limit.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ca", "critical"],
+      "properties": {
+        "ca": { "type": "boolean" },
+        "critical": { "type": "boolean" },
+        "path_len": { "type": "integer", "minimum": 0 }
+      },
+      "if": { "properties": { "ca": { "const": false } } },
+      "then": { "not": { "required": ["path_len"] } }
+    },
+    "san": { "$ref": "#/$defs/san" },
+    "subject": { "$ref": "#/$defs/subject" },
+    "aki": {
+      "description": "Authority key identifier form. key-id is the default; key-id-issuer-serial is for old UA-.NETStandard versions (#3517), chosen per profile after the interop test BTD-67 (BTD-48).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["form"],
+      "properties": {
+        "form": { "enum": ["key-id", "key-id-issuer-serial"] }
+      }
+    },
+    "signature": {
+      "description": "Signature algorithm of the issued certificate, by the key of the issuing CA. Never SHA-1, never MD5. RSA-PSS is not allowed for family opcua. EdDSA, ML-DSA and SLH-DSA issuers sign without a digest and need no entry (BTD-164).",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "rsa": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["padding", "hashes"],
+          "properties": {
+            "padding": { "enum": ["pkcs1v15", "pss"] },
+            "hashes": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": { "$ref": "#/$defs/hash" }
+            }
+          }
+        },
+        "ec": {
+          "description": "ECDSA hash by the curve of the issuing CA key.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["hash_by_curve"],
+          "properties": {
+            "hash_by_curve": {
+              "type": "object",
+              "additionalProperties": false,
+              "minProperties": 1,
+              "properties": {
+                "ec-p256": { "$ref": "#/$defs/hash" },
+                "ec-p384": { "$ref": "#/$defs/hash" },
+                "ec-p521": { "$ref": "#/$defs/hash" },
+                "ec-brainpoolp256r1": { "$ref": "#/$defs/hash" },
+                "ec-brainpoolp384r1": { "$ref": "#/$defs/hash" },
+                "ec-brainpoolp512r1": { "$ref": "#/$defs/hash" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "validity": {
+      "description": "Lifetime of issued certificates. Never longer than the issuing CA; a shortened lifetime is reported, never silent (PLAN.md 8.4 rule 6).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["default", "max", "backdate"],
+      "properties": {
+        "default": { "$ref": "#/$defs/duration" },
+        "max": { "$ref": "#/$defs/duration" },
+        "backdate": {
+          "description": "notBefore is set this far in the past against clock skew of devices.",
+          "$ref": "#/$defs/duration"
+        }
+      }
+    },
+    "csr_sha1": {
+      "description": "CSRs signed with SHA-1: accept-with-warning accepts them after the proof-of-possession check and writes an audit warning (devices without SHA-256 CSR support); reject refuses them. MD5 CSRs are always rejected.",
+      "enum": ["accept-with-warning", "reject"]
+    },
+    "keycertsign_request": {
+      "description": "CSR asks for keyCertSign with cA=FALSE: reject (strict mode) or override (key usage from the profile, for device profiles).",
+      "enum": ["reject", "override"]
+    },
+    "crl_size_budget": {
+      "description": "Target maximum DER size in bytes of the issuing CA's CRL for devices using this profile (4096 for S7 profiles, PLAN.md 14.6, E27). Exceeding it raises a metric and a warning, it does not block issuance.",
+      "type": "integer",
+      "minimum": 512
+    },
+    "warnings": {
+      "description": "Known device incompatibilities, shown when the profile is assigned and when it issues.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "devices", "text"],
+        "properties": {
+          "id": { "$ref": "#/$defs/id" },
+          "devices": { "type": "string", "minLength": 1 },
+          "text": { "type": "string", "minLength": 1 },
+          "references": {
+            "type": "array",
+            "items": { "type": "string", "minLength": 1 }
+          }
+        }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "description": "csr_eku follows eku_default: allowed with it, ignore without it (BTD-54).",
+      "if": { "required": ["eku_default"] },
+      "then": { "properties": { "csr_eku": { "const": "allowed" } } },
+      "else": { "properties": { "csr_eku": { "const": "ignore" } } }
+    },
+    {
+      "description": "The OT families (v1): end entity only, EKU required, key usage bits per key family, no dNSName from the CN.",
+      "if": { "properties": { "family": { "enum": ["opcua", "tls"] } } },
+      "then": {
+        "required": ["eku"],
+        "properties": {
+          "basic_constraints": {
+            "properties": {
+              "ca": { "const": false },
+              "critical": { "const": true }
+            },
+            "not": { "required": ["path_len"] }
+          },
+          "ku_by_key_type": {
+            "properties": {
+              "rsa": { "properties": { "bits": { "items": { "enum": ["digitalSignature", "nonRepudiation", "keyEncipherment", "dataEncipherment"] } } } },
+              "ec": { "properties": { "bits": { "items": { "enum": ["digitalSignature", "nonRepudiation", "keyAgreement"] } } } },
+              "eddsa": { "properties": { "bits": { "items": { "enum": ["digitalSignature", "nonRepudiation"] } } } },
+              "ml-dsa": { "properties": { "bits": { "items": { "enum": ["digitalSignature", "nonRepudiation"] } } } },
+              "slh-dsa": { "properties": { "bits": { "items": { "enum": ["digitalSignature", "nonRepudiation"] } } } }
+            }
+          },
+          "san": {
+            "properties": { "dns_from_cn": { "const": false } },
+            "not": { "required": ["email"] }
+          }
+        }
+      }
+    },
+    {
+      "description": "generic needs schema v1.1 and has no Nexus-style eku_default.",
+      "if": { "properties": { "family": { "const": "generic" } } },
+      "then": {
+        "properties": { "schema": { "const": "urn:bxc-pki:schema:profile:v1.1" } },
+        "not": { "required": ["eku_default"] }
+      }
+    },
+    {
+      "description": "OPC UA profiles: CertificateType required, no eku_default, RSA only with PKCS#1 v1.5.",
+      "if": { "properties": { "family": { "const": "opcua" } } },
+      "then": {
+        "required": ["opc_certificate_type"],
+        "not": { "required": ["eku_default"] },
+        "properties": {
+          "signature": {
+            "properties": {
+              "rsa": { "properties": { "padding": { "const": "pkcs1v15" } } }
+            }
+          }
+        }
+      },
+      "else": {
+        "not": { "required": ["opc_certificate_type"] }
+      }
+    },
+    {
+      "description": "Server-side keygen variants name their base profile.",
+      "if": { "properties": { "key_source": { "const": "server" } } },
+      "then": { "required": ["base_profile"] },
+      "else": { "not": { "required": ["base_profile"] } }
+    },
+    {
+      "description": "A profile that allows RSA keys defines RSA key usage and signature, likewise for EC.",
+      "if": { "properties": { "key_types": { "contains": { "pattern": "^rsa-" } } } },
+      "then": { "properties": { "ku_by_key_type": { "required": ["rsa"] }, "signature": { "required": ["rsa"] } } }
+    },
+    {
+      "if": { "properties": { "key_types": { "contains": { "pattern": "^ec-" } } } },
+      "then": { "properties": { "ku_by_key_type": { "required": ["ec"] }, "signature": { "required": ["ec"] } } }
+    },
+    {
+      "description": "EdDSA, ML-DSA and SLH-DSA keys need their key usage (BTD-237); their signature needs no hash.",
+      "if": { "properties": { "key_types": { "contains": { "pattern": "^ed" } } } },
+      "then": { "properties": { "ku_by_key_type": { "required": ["eddsa"] } } }
+    },
+    {
+      "if": { "properties": { "key_types": { "contains": { "pattern": "^ml-dsa-" } } } },
+      "then": { "properties": { "ku_by_key_type": { "required": ["ml-dsa"] } } }
+    },
+    {
+      "if": { "properties": { "key_types": { "contains": { "pattern": "^slh-dsa-" } } } },
+      "then": { "properties": { "ku_by_key_type": { "required": ["slh-dsa"] } } }
+    }
+  ],
+  "$defs": {
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{0,62}$"
+    },
+    "keyType": {
+      "description": "A key type of the fork (lib/key_types.cpp): the same list as $defs/keyType of bootstrap.schema.json, kept equal by tests/schemas/check_key_types.py (BTD-237).",
+      "type": "string",
+      "enum": [
+        "rsa-2048", "rsa-3072", "rsa-4096",
+        "ec-p256", "ec-p384", "ec-p521",
+        "ec-brainpoolp256r1", "ec-brainpoolp384r1", "ec-brainpoolp512r1",
+        "ed25519", "ed448",
+        "ml-dsa-44", "ml-dsa-65", "ml-dsa-87",
+        "slh-dsa-sha2-128s", "slh-dsa-sha2-128f",
+        "slh-dsa-sha2-192s", "slh-dsa-sha2-192f",
+        "slh-dsa-sha2-256s", "slh-dsa-sha2-256f",
+        "slh-dsa-shake-128s", "slh-dsa-shake-128f",
+        "slh-dsa-shake-192s", "slh-dsa-shake-192f",
+        "slh-dsa-shake-256s", "slh-dsa-shake-256f"
+      ]
+    },
+    "signingKu": {
+      "description": "Key usage of a key that only signs (EdDSA, ML-DSA, SLH-DSA): never keyEncipherment, dataEncipherment or keyAgreement; keyCertSign and cRLSign only in the family generic.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["bits", "critical"],
+      "properties": {
+        "bits": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "enum": ["digitalSignature", "nonRepudiation", "keyCertSign", "cRLSign"] }
+        },
+        "critical": { "type": "boolean" }
+      }
+    },
+    "kuBits": {
+      "description": "Key usage bits (RFC 5280 4.2.1.3); the families opcua and tls allow only the end-entity bits of their key family.",
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": { "enum": ["digitalSignature", "nonRepudiation", "keyEncipherment", "dataEncipherment", "keyAgreement", "keyCertSign", "cRLSign", "encipherOnly", "decipherOnly"] }
+    },
+    "duration": {
+      "description": "ISO 8601 duration, e.g. P1Y, P90D, PT1H.",
+      "type": "string",
+      "pattern": "^P(?!$)([0-9]+Y)?([0-9]+M)?([0-9]+W)?([0-9]+D)?(T(?=[0-9])([0-9]+H)?([0-9]+M)?([0-9]+S)?)?$"
+    },
+    "hash": {
+      "description": "Signature hash. SHA-1 and MD5 are not listed and therefore never allowed.",
+      "enum": ["sha256", "sha384", "sha512"]
+    },
+    "ekuPurpose": {
+      "description": "Named purpose or a dotted OID for own purposes (PLAN.md 8.4 rule 3).",
+      "type": "string",
+      "anyOf": [
+        { "enum": ["serverAuth", "clientAuth", "codeSigning", "emailProtection", "timeStamping", "OCSPSigning"] },
+        { "pattern": "^[0-2](\\.(0|[1-9][0-9]*))+$" }
+      ]
+    },
+    "count": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["min", "max"],
+      "properties": {
+        "min": { "type": "integer", "minimum": 0 },
+        "max": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "san": {
+      "description": "Subject alternative name rules. The CN never yields a dNSName; the CSR's SAN order is kept.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["uri", "dns", "ip", "dns_or_ip_min", "keep_csr_order", "dns_from_cn", "critical"],
+      "properties": {
+        "uri": {
+          "description": "ApplicationUri. count 1: exactly one URI, taken from the registration; a URI in the CSR must equal it. count 0: never a URI (web and user profiles).",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["count"],
+          "properties": {
+            "count": { "enum": [0, 1] },
+            "source": { "const": "registration" }
+          },
+          "if": { "properties": { "count": { "const": 1 } } },
+          "then": { "required": ["source"] },
+          "else": { "not": { "required": ["source"] } }
+        },
+        "dns": {
+          "description": "Number of dNSName entries; a higher max only when the name policy allows it.",
+          "$ref": "#/$defs/count"
+        },
+        "ip": { "$ref": "#/$defs/count" },
+        "email": {
+          "description": "Number of rfc822Name entries (e-mail profiles). Only in generic profiles; absent means none.",
+          "$ref": "#/$defs/count"
+        },
+        "dns_or_ip_min": {
+          "description": "Minimum number of dNSName plus iPAddress entries (servers: 1).",
+          "type": "integer",
+          "minimum": 0
+        },
+        "keep_csr_order": { "const": true },
+        "dns_from_cn": {
+          "description": "Add the CN as a dNSName (XCA template value DNS:copycn). Only in generic profiles; opcua and tls never derive a dNSName from the CN.",
+          "type": "boolean"
+        },
+        "critical": { "type": "boolean" }
+      }
+    },
+    "subject": {
+      "description": "Subject handling. byte-faithful copies the CSR subject unchanged (RDN order, multi-valued RDNs, string types), because devices mirror the issued DN into later CSRs and IDIAL stops on a changed DN.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["copy", "required_attributes", "add_missing_o"],
+      "properties": {
+        "copy": { "enum": ["byte-faithful", "normalized"] },
+        "required_attributes": {
+          "description": "Attributes the issued subject must carry; a missing O is added only with add_missing_o.",
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "enum": ["CN", "O", "OU", "DC", "C", "L", "ST"] }
+        },
+        "add_missing_o": {
+          "description": "Add O from the registration when the CSR has none (OPC 10000-6 6.2.2 requires O). Off by default because it changes the DN the device mirrors.",
+          "type": "boolean"
+        },
+        "cn_source": {
+          "description": "csr: CN from the CSR. user: CN is the user name of the registration (opcua-user). https-host: CN is the DNS name of the HTTPS DiscoveryUrl (opcua-https).",
+          "enum": ["csr", "user", "https-host"]
+        },
+        "forbidden_characters": {
+          "description": "Characters a device class cannot handle in subject values; the request is rejected with an explanation.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["device_class", "characters"],
+            "properties": {
+              "device_class": { "type": "string", "minLength": 1 },
+              "characters": { "type": "string", "minLength": 1 },
+              "reference": { "type": "string" }
+            }
+          }
+        }
+      }
+    }
+  }
+}

@@ -78,9 +78,9 @@ class SlowJob
 	}
 };
 
-DeniedEvent refusal(const QString &peer)
+DeniedEvent refusal(const QString &peer, Listener listener = Listener::rest)
 {
-	DeniedEvent e;
+	DeniedEvent e(listener);
 	e.errorCode = "tls_handshake_failed";
 	e.objectType = "connection";
 	e.params["peer_address"] = peer;
@@ -109,6 +109,7 @@ class test_worker: public QObject
 	void stopEndsAfterAFailedKeptJob();
 	void tickDoesNotWait();
 	void refusalWithoutPlaceIsCounted();
+	void listenersAreLimitedApart();
 };
 
 /* a stop runs the queued audit entries, in order, and refuses the rest */
@@ -229,6 +230,26 @@ void test_worker::refusalWithoutPlaceIsCounted()
 	slow.end();
 	worker.call([]() { return QJsonObject(); }, 0, true);
 	QCOMPARE(err.text().count("(rate_limited_total)"), 1);
+	worker.shutdown([]() { return QJsonObject(); });
+}
+
+/* refusals on EST over the limit do not hide the one on REST (BTD-357) */
+void test_worker::listenersAreLimitedApart()
+{
+	DbWorker worker("env:XCA_TEST_NO_PASSWORD", 10);
+	worker.start();
+	Config c = config(100);
+	AuthAudit audit(worker, c);
+	Stderr err;
+	for (int i = 0; i < 5; i++)
+		audit.denied(refusal("10.0.0.1", Listener::est));
+	QCOMPARE(err.text().count("(tls_handshake_failed)"), 1);
+	audit.denied(refusal("10.0.0.1"));
+	QCOMPARE(err.text().count("(tls_handshake_failed)"), 2);
+	/* one summary: REST has nothing to sum up */
+	audit.tick(DeniedLimit::Clock::now() + DeniedLimit::window * 2);
+	worker.call([]() { return QJsonObject(); });
+	QCOMPARE(err.text().count("(rate_limited)"), 1);
 	worker.shutdown([]() { return QJsonObject(); });
 }
 

@@ -282,6 +282,19 @@ void test_dn_text::sanChecks()
 	QCOMPARE(code([]() { dntext::checkEmail("@x", "san"); }),
 		 QString("invalid_email"));
 	QCOMPARE(dntext::checkDns("*.a.example", "san"), QString("*.a.example"));
+	/* the whole text: "$" of a pattern matches before a final line feed */
+	QCOMPARE(code([]() { dntext::checkIp("10.0.0.1\n", "san"); }),
+		 QString("invalid_ip"));
+	QCOMPARE(code([]() { dntext::checkIp("2001:db8::1\n", "san"); }),
+		 QString("invalid_ip"));
+	QCOMPARE(code([]() { dntext::checkDns("a.example\n", "san"); }),
+		 QString("invalid_dns"));
+	QCOMPARE(code([]() { dntext::checkUri("urn:bxc:plc10\n", "san"); }),
+		 QString("invalid_uri"));
+	QCOMPARE(code([]() { dntext::checkEmail("a@a.example\n", "san"); }),
+		 QString("invalid_email"));
+	QCOMPARE(code([]() { dntext::checkEmail("a\n@a.example", "san"); }),
+		 QString("invalid_email"));
 }
 
 void test_dn_text::canonicalIp_data()

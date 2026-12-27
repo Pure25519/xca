@@ -1071,6 +1071,10 @@ void test_service_audit::noSecretsInEntryOrExport()
 	QCOMPARE(params.getValues().keys(), QStringList({ "format", "name" }));
 	params.set("password", transport).set("pin", pin);
 	QCOMPARE(params.getValues().keys(), QStringList({ "format", "name" }));
+	/* the listeners of xca-server (BTD-357) */
+	QCOMPARE(AuditParams().set("listener", "est").set("est_port", 8444)
+			.set("http_port", 8080).getValues().keys(),
+		QStringList({ "est_port", "http_port", "listener" }));
 
 	AuditLog::append(cliAlice, "key.export", "key",
 			key->getSqlItemId().toString(), params);

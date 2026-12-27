@@ -1,0 +1,7 @@
+{
+  "description": "The profile schema of bxc-pki, the profiles it refuses and the valid examples that no other directory here has (BTD-374), copied unchanged: test_service_profile_document gives the same documents to the schema and to Profile::fromJson(). Change them in bxc-pki and copy them again; never edit them here.",
+  "source_repository": "bxc-pki (private repository)",
+  "source_path": "schemas/profile.schema.json, tests/schemas/invalid/profile/, schemas/examples/profile/",
+  "source_commit": "9eefe6359f567cc04470a327263f0c5f0be86591",
+  "files": "profile.schema.json; invalid/*.json: all 20 files of tests/schemas/invalid/profile/; examples/pqc-tls-client.json and examples/tls-eku-from-csr.json of schemas/examples/profile/; all byte-identical at that commit"
+}

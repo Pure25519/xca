@@ -25,6 +25,8 @@
 #include <QByteArray>
 #include <QString>
 
+#include <openssl/asn1.h>
+
 struct NameForm
 {
 	QString text{};
@@ -48,6 +50,10 @@ struct NameForm
 	static NameForm ofUri(const QString &uri, bool prefix = false);
 	static NameForm ofEmail(const QString &email);
 	static NameForm ofDn(const QString &value);
+	/* A DN value of a certificate or request for ofDn(): every character
+	 * of it, a leading U+FEFF too, which x509name::getEntry() drops; one
+	 * that does not decode becomes U+FFFD, which has no normal form */
+	static QString dnText(const ASN1_STRING *value);
 
 	/* 192.0.2.10 or 2001:db8:0:0:0:0:0:1 */
 	static QString ipText(const QByteArray &address);

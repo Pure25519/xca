@@ -38,14 +38,24 @@ QJsonObject ResultCollector::entry(const pki_base *pki) const
 	return o;
 }
 
-static void addCap(QJsonObject &o, const IssuanceSpec &spec)
+/* What the certificate alone does not say */
+static void addIssuance(QJsonObject &o, const IssuanceSpec &spec)
 {
 	bool capped = false;
 	spec.effectiveNotAfter(&capped);
+	a1time requested = spec.requestedNotAfter();
+	/* the profile's validity.max comes first, as in the audit entry */
+	if (spec.profileCappedFrom.isValid()) {
+		capped = true;
+		requested = a1time(spec.profileCappedFrom);
+	}
 	o["validity_capped"] = capped;
 	if (capped)
-		o["requested_not_after"] =
-			JsonReport::timestamp(spec.requestedNotAfter());
+		o["requested_not_after"] = JsonReport::timestamp(requested);
+	if (spec.profileVersion) {
+		o["profile"] = spec.profile;
+		o["profile_version"] = spec.profileVersion;
+	}
 }
 
 void ResultCollector::written(const pki_base *pki)
@@ -57,7 +67,7 @@ void ResultCollector::writtenCertificate(const pki_x509 *cert,
 				const IssuanceSpec &spec)
 {
 	QJsonObject o = entry(cert);
-	addCap(o, spec);
+	addIssuance(o, spec);
 	objects.append(o);
 }
 
@@ -77,7 +87,9 @@ void ResultCollector::plannedCertificate(const IssuanceSpec &spec,
 {
 	planned("certificate", spec.name);
 	QJsonObject o = objects.last().toObject();
-	addCap(o, spec);
+	addIssuance(o, spec);
+	if (spec.profileVersion)
+		o["subject"] = JsonReport::dn(spec.issuedSubject());
 	if (extensions) {
 		STACK_OF(X509_EXTENSION) *sk = extensions->getStack();
 		o["extensions"] = JsonReport::extensionList(sk);
@@ -177,9 +189,13 @@ QString ResultCollector::text() const
 		if (d.contains("not_after"))
 			s += QString(" until %1").arg(d["not_after"].toString());
 		if (o["validity_capped"].toBool())
-			s += QObject::tr(" (capped at the issuer chain, "
-				"requested %1)")
+			s += QObject::tr(" (capped at the issuer chain or "
+				"the profile, requested %1)")
 				.arg(o["requested_not_after"].toString());
+		if (o.contains("profile"))
+			s += QObject::tr(" profile %1 version %2")
+				.arg(o["profile"].toString())
+				.arg(o["profile_version"].toInt());
 		s += "\n";
 		for (const QJsonValue &x : o["extensions"].toArray()) {
 			QJsonObject e = x.toObject();

@@ -431,7 +431,8 @@ class AuditLog
 	/* xca-server authentication (BTD-155), channel rest:
 	 * auth.login once per TLS connection and identity (actor_kind,
 	 * subject and issuer of a certificate or api_key_id, peer_address);
-	 * auth.denied for every refusal, result denied: error_code
+	 * auth.denied for every refusal, result denied: listener (rest, est
+	 * or http, BTD-357) and error_code
 	 * tls_handshake_failed (peer_address, tls_alert, verify_error and
 	 * subject and issuer of a refused certificate), unauthenticated (401)
 	 * or forbidden (403) with operation_id, reason and ca_ref, or
@@ -656,6 +657,10 @@ class AuditFailureCapture
 	/* Appends the captured entries again and forgets them; call it
 	 * outside any transaction. Throws errorEx like append(). */
 	QList<AuditEntry> replay();
+	/* The same for a caller that has an exception on its way: through
+	 * AuditLog::appendFailure(), which never throws and keeps the names
+	 * of the entries it could not write (BTD-274) */
+	void replayFailures();
 	void discard()
 	{
 		captured.clear();

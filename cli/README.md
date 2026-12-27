@@ -73,7 +73,9 @@ Result document of `init`, `request-cert`, `sign`, `revoke`, `crl`, `export` and
 ```
 
 `objects` lists only what was actually written, after the commit. A certificate entry carries
-`validity_capped` and, when capped at the issuer chain, `requested_not_after` (BTD-51).
+`validity_capped` and, when capped at the issuer chain (BTD-51) or by `validity.max` of its
+profile, `requested_not_after`; under a stored profile also `profile` and `profile_version`, and
+with `--plan` the `subject` the certificate would get, which a profile may change (BTD-353).
 
 Members of part 2 (BTD-42), present only when a command sets them:
 
@@ -86,7 +88,7 @@ Members of part 2 (BTD-42), present only when a command sets them:
 | `ca_urls` | ca-urls (BTD-354) | `ca_id`, `ca_name`, `issuer_id`, the lists `crl_distribution_points`, `ca_issuers` and `ocsp` after the command (with `--plan`: as they would be), `changed` |
 | `crl_checks` | crl --if-due (BTD-355) | one entry per CA: `ca_id`, `ca_name`, `result`, `reason`, `crl_id`, `reissue_at`, `next_update`, `code`, `detail`; see crl --if-due |
 | `trust_list` | export trustlist | `target_format`, `size` (DER bytes of the CA certificates, CRLs and leaves), `budget`, `within_budget`, `on_budget_exceeded`, `ca_count`, `leaf_count` |
-| `warnings` | any | `code` and `detail` of what was accepted but must be seen: `budget_exceeded`, `crl_expired`, `crl_reissue_due`, `crl_missing` (trustlist with `--allow-stale-crl`, crl --if-due), `cleanup_incomplete` (trustlist), `crl_not_issued` (init of a CA not valid now, a CA that failed in crl --if-due), `predecessor_key_compromised` (renew --rekey of a certificate revoked for keyCompromise, cACompromise or aACompromise), `no_cdp`, `ca_url_replaced`, `ca_url_kept`, `csr_extensions_ignored`, `ca_urls_not_inherited`, `crl_settings_not_inherited`, `ca_urls_invalid` (see URLs of a CA), `revocations_restored` and `revocations_incomplete` (see Revocations of an issuer); also printed on stderr |
+| `warnings` | any | `code` and `detail` of what was accepted but must be seen: `budget_exceeded`, `crl_expired`, `crl_reissue_due`, `crl_missing` (trustlist with `--allow-stale-crl`, crl --if-due), `cleanup_incomplete` (trustlist), `crl_not_issued` (init of a CA not valid now, a CA that failed in crl --if-due), `predecessor_key_compromised` (renew --rekey of a certificate revoked for keyCompromise, cACompromise or aACompromise), `no_cdp`, `ca_url_replaced`, `ca_url_kept`, `csr_extensions_ignored`, `ca_urls_not_inherited`, `crl_settings_not_inherited`, `ca_urls_invalid` (see URLs of a CA), `crl_settings_invalid` (bootstrap), `profile_not_used`, `profile_warning`, `profile_version_faulty` (see Profiles and policies), `revocations_restored` and `revocations_incomplete` (see Revocations of an issuer); also printed on stderr |
 
 `--plan` (writing commands): nothing is generated, signed or stored. The handlers run the checks
 that need no signature — key type, inputs, `IssuanceChecks::preflight()` (spec, issuer chain,
@@ -178,7 +180,8 @@ Design ideas (job validation, staged atomic output with owner-only key files, na
   key with a template that names keyEncipherment or dataEncipherment is refused with
   `key_usage_not_for_key_type`; the detail names every such bit. The default templates
   `TLS_server` and `TLS_client` are for RSA keys, `TLS_server_EC` and `TLS_client_EC` (signing
-  bits only) for EC, EdDSA, ML-DSA and SLH-DSA keys (`cli/test/cli_default_templates.cmake`). `--profile` is reserved until Phase 2.
+  bits only) for EC, EdDSA, ML-DSA and SLH-DSA keys (`cli/test/cli_default_templates.cmake`).
+  With `--profile` the profile decides them (see Profiles and policies).
 
 ## Part 2 (BTD-42): revoke, crl, export, files
 
@@ -268,6 +271,44 @@ released certificateHold may come back. Commands that only read write nothing an
   issuer when the certificate it was saved with is deleted; without any generation left it is
   `unknown_reference`. A query this build cannot run is left out of `query-list` with the
   warning `query_unreadable` on stderr and can still be deleted.
+
+### Profiles and policies (BTD-353)
+
+`sign <request> --ca <ca> --profile <name>` issues under a stored profile that is assigned to the CA
+(`bootstrap` stores and assigns them). The profile sets extensions, validity, backdating and
+digest; `--template`, `--not-before`, `--not-after`, `--backdate` and `--hash` exclude it. Key,
+subject and SAN come from the request, and these options say what is registered for the device or
+user. Without `--profile` they are `conflicting_options`:
+
+| Option | Profiles with | The request |
+|---|---|---|
+| `--application-uri <uri>` | one URI in the SAN (opcua-client, -server, -server-only) | has this URI or none; a missing one is added. Else `csr_uri_mismatch`, `csr_uri_duplicate` |
+| `--https-host <name>` | `cn_source` https-host (opcua-https) | has it as every CN (`csr_cn_mismatch`) and among its DNS names (`csr_host_mismatch`, case ignored). It is compared, never written |
+| `--user <name>` | `cn_source` user (opcua-user) | its CN is replaced by this name |
+| `--organization <name>` | `add_missing_o` (opcua-https, opcua-user) | every O is this one (`csr_o_mismatch`); a missing one is added |
+
+- A value the profile needs and nobody gave is `profile_registration_missing` or
+  `profile_registration_uri`, one it has no use for `profile_option_unused`, a user or O with an
+  invisible character or surplus spaces `profile_registration_invalid`; `field` names the
+  option. opcua-https and opcua-user need `--organization` also when the request has an O. CN and O are compared in the normal form of the name policies; the case counts.
+- `--validity` is the requested validity; above `validity.max` of the profile it is capped, and an
+  end after 9999 is `invalid_validity`.
+- The SAN of the request is copied as it is, so it must be DER: other bytes are
+  `csr_san_invalid`.
+- A profile that is not assigned to the CA (any generation of it counts) or retired is
+  `profile_not_assigned`. A `-keygen` profile signs only keys bxc-pki generated:
+  `profile_key_source`.
+- `profile_warning` shows each device warning of the profile. `sign` without `--profile` under a CA
+  that has profiles for requests warns `profile_not_used`.
+- A refusal is exit code 1 and one `certificate.issue` failure entry with `profile`, `ca_id`,
+  `name` and `subject`; `--plan` runs the same checks and writes only its `cli.plan` entry.
+
+`profile-list` and `policy-list` print a list document (kind `profiles`, `policies`) with `name`,
+`version`, `created`, `retired` and `cas`: `id` and `name` of every CA certificate the assignment
+counts for, all generations. A policy also has `profiles`, those it is assigned to.
+`profile-show <name>` and `policy-show <name>` print the stored document of the newest version as it
+is; one stored with a mistake is shown with the warning `invalid_policy` or `invalid_profile` on
+stderr. The lists take `--text`. An unknown name is `document_not_found`.
 
 ### CRL lifecycle (rule 7, PLAN.md 14.6)
 
@@ -621,6 +662,16 @@ export password, PKCS#12 included; `--interactive` asks for a new password twice
   opens as before; `bootstrap` reports the mistake of a policy its file names (also
   with `--plan`), `bootstrap` with the corrected document (same id) replaces the policy, without the
   id in `policies` of the CA it takes back an assignment it made.
+- A profile document has the members, values and combinations of `schemas/profile.schema.json` of
+  bxc-pki, no others: a mistake is refused with `invalid_profile`, which names the path of the member
+  (`san.uri.count`), also as `rule` (BTD-374). A profile stored with such a mistake (an earlier build
+  took it) issues nothing until it is corrected: `sign --profile`, `renew` of a certificate issued
+  under it and the assignment to a CA are refused. The way out is `bootstrap` with the corrected
+  document (same id); it is stored as a new version, also for a retired profile, which is in use
+  again then. A certificate issued under the faulty version is renewed after that with the warning
+  `profile_version_faulty` (audit: `warning`, `profile_fault`), because its names and extensions are
+  copied from a certificate issued without the rule. `bootstrap` only warns (`invalid_profile`) when
+  `issued_with` names such a stored profile.
 - Name rules compare the normal form of a name, the same for `deny` and `allow` (`lib/name_form.h`):
   hosts as lower-case A-labels, URIs without the default port, IPv4-mapped addresses as IPv4. A name
   with rules but no normal form (line break, NUL, backslash, space in a host, encoded letters, slash,

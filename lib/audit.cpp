@@ -168,6 +168,9 @@ const QStringList &AuditParams::allowList()
 		/* the collection of a saved query (BTD-162) */
 		"collection",
 		"version", "dropped_extensions", "profile_warnings",
+		/* renewal: the member that is wrong in profile_version
+		 * (BTD-374) */
+		"profile_fault",
 		/* the merge decision per extension, e.g. "ku=union+csr"
 		 * (mr-processor review of xca#47) */
 		"merge",
@@ -202,6 +205,9 @@ const QStringList &AuditParams::allowList()
 		/* xca-server start and stop (BTD-154): where it listens,
 		 * the cpp-httplib version and the process id */
 		"listen_address", "listen_port", "http_library", "pid",
+		/* the ports of its other listeners, and on which one a client
+		 * was refused: rest, est or http (BTD-357) */
+		"est_port", "http_port", "listener",
 		/* xca-server authentication (BTD-155): who connected from
 		 * where, why a request or a TLS handshake was refused, the
 		 * rate limit summary and what a reload changed; the key id,
@@ -2293,6 +2299,16 @@ void AuditFailureCapture::record(const ServiceContext &ctx,
 	if (current)
 		current->captured << entry{ ctx, action, objectType, objectId,
 					params, result, errorCode };
+}
+
+void AuditFailureCapture::replayFailures()
+{
+	QList<entry> list;
+
+	list.swap(captured);
+	for (const entry &e : list)
+		AuditLog::appendFailure(e.ctx, e.action, e.objectType,
+				e.objectId, e.params, e.errorCode, e.result);
 }
 
 QList<AuditEntry> AuditFailureCapture::replay()

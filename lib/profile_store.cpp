@@ -6,7 +6,9 @@
 
 #include "profile_store.h"
 
+#include <algorithm>
 #include <functional>
+#include <optional>
 
 #include <QCoreApplication>
 #include <QFile>
@@ -18,8 +20,11 @@
 #include "exception.h"
 #include "index_check.h"
 #include "issuance.h"
+#include "issuance_checks.h"
 #include "issuer_state.h"
+#include "pki_key.h"
 #include "pki_x509.h"
+#include "pki_x509req.h"
 #include "policy.h"
 #include "profile.h"
 #include "sql.h"
@@ -74,20 +79,35 @@ static ProfileStore::Document read(XSqlQuery &q, const QString &kind)
 	return d;
 }
 
-/* The stored policy as rules. One that an earlier build stored with a
- * mistake is refused wherever it would decide (BTD-347); show(), update(),
- * retire() and unassign() do not ask for it. */
-Policy ProfileStore::policy(const QString &name)
+/* A stored document as rules. One that an earlier build stored with a
+ * mistake is refused wherever it would decide (policies BTD-347, profiles
+ * BTD-374); show(), update(), retire() and unassign() do not ask for it.
+ * update() is the way out, for a retired profile or one assigned nowhere as
+ * well; only one whose id is wrong has none, and bootstrap never assigned
+ * such a profile, so it issued nothing. */
+template <class Rules> static Rules rules(const ProfileStore::Document &d)
 {
-	Document d = show("policy", name);
 	try {
-		return Policy::fromJson(d.document);
+		return Rules::fromJson(d.document);
 	} catch (serviceError &err) {
-		serviceError e(err.code, tr("The stored policy '%1' (version %2) is faulty, replace or unassign it: %3")
-			.arg(d.name).arg(d.version).arg(err.getString()));
+		QString text = d.kind == "profile" ?
+			tr("The stored %1 '%2' (version %3) is faulty, store a corrected version of it: %4") :
+			tr("The stored %1 '%2' (version %3) is faulty, replace or unassign it: %4");
+		serviceError e(err.code, text.arg(d.kind, d.name)
+			.arg(d.version).arg(err.getString()));
 		e.details = err.details;
 		throw e;
 	}
+}
+
+Policy ProfileStore::policy(const QString &name)
+{
+	return rules<Policy>(show("policy", name));
+}
+
+Profile ProfileStore::profile(const QString &name, int version)
+{
+	return rules<Profile>(show("profile", name, version));
 }
 
 static int newestVersion(const QString &kind, const QString &name)
@@ -422,10 +442,12 @@ void ProfileStore::assign(const ServiceContext &ctx, pki_x509 *ca,
 	table(kind);
 	setAssigned(ctx, "ca", ca->getSqlItemId().toString(), kind, name, true,
 		[&]() {
-			if (kind == "profile")
-				signatureFits(show(kind, name).document, ca);
-			else
+			if (kind == "policy") {
 				policy(name);
+				return;
+			}
+			profile(name);
+			signatureFits(show(kind, name).document, ca);
 		}, ca);
 }
 
@@ -527,32 +549,145 @@ QStringList ProfileStore::policyNamesFor(const pki_x509 *ca,
 	return names;
 }
 
-pki_x509 *ProfileStore::issue(const ServiceContext &ctx, pki_x509 *ca,
+QMap<QString, QList<const pki_x509 *> > ProfileStore::assignedCas(
+		const QString &kind)
+{
+	QMap<QString, QList<const pki_x509 *> > cas;
+	table(kind);
+	XSqlQuery q;
+	SQL_PREPARE(q, "SELECT name, owner FROM assignments WHERE "
+		"owner_type='ca' AND kind=?");
+	q.bindValue(0, kind);
+	execOrThrow(q);
+	while (nextOrThrow(q)) {
+		const pki_x509 *ca = Store.lookupPki<pki_x509>(q.value(1));
+		if (!ca)
+			continue;
+		QList<const pki_x509 *> &list = cas[q.value(0).toString()];
+		for (const QString &id : caOwners(ca)) {
+			const pki_x509 *c = Store.lookupPki<pki_x509>(id);
+			if (c && !list.contains(c))
+				list << c;
+		}
+	}
+	for (QList<const pki_x509 *> &list : cas)
+		std::sort(list.begin(), list.end(),
+			[](const pki_x509 *a, const pki_x509 *b) {
+				return a->getSqlItemId().toLongLong() <
+					b->getSqlItemId().toLongLong();
+			});
+	return cas;
+}
+
+QMap<QString, QStringList> ProfileStore::policyProfiles()
+{
+	QMap<QString, QStringList> profiles;
+	XSqlQuery q;
+	SQL_PREPARE(q, "SELECT name, owner FROM assignments WHERE "
+		"owner_type='profile' AND kind='policy' ORDER BY owner");
+	execOrThrow(q);
+	while (nextOrThrow(q))
+		profiles[q.value(0).toString()] << q.value(1).toString();
+	return profiles;
+}
+
+QStringList ProfileStore::csrProfiles(const pki_x509 *ca)
+{
+	QStringList names;
+	for (const QString &name : assigned(ca, "profile")) {
+		Document d = show("profile", name);
+		if (!d.retired && d.document["key_source"].toString() == "csr")
+			names << name;
+	}
+	return names;
+}
+
+ProfileStore::Issuance ProfileStore::specFor(pki_x509 *ca,
 		const QString &profile, pki_x509req *request, pki_key *key,
 		const Registration &reg)
 {
-	IssuanceSpec spec;
-	spec.profile = profile;
-	try {
-		if (!ca || !assigned(ca, "profile").contains(profile))
-			throw serviceError("profile_not_assigned",
-				tr("The profile '%1' is not assigned to the CA '%2'")
-				.arg(profile, ca ? ca->getIntName() : QString()));
-		Document d = show("profile", profile);
-		if (d.retired)
-			throw serviceError("profile_not_assigned",
-				tr("The profile '%1' is retired").arg(profile));
-		spec = Profile::fromJson(d.document).apply(request, key, reg, ca);
-		/* the policies follow in db_x509::newCert() (policyNamesFor()) */
-		spec.profileVersion = d.version;
-	} catch (serviceError &err) {
-		AuditParams params;
-		params.set("profile", profile);
+	if (!ca || !assigned(ca, "profile").contains(profile)) {
+		QStringList usable;
 		if (ca)
-			params.set("ca_id", ca->getSqlItemId().toLongLong());
-		AuditLog::appendFailure(ctx, "certificate.issue", "certificate",
-				QString(), params, err.code);
+			usable = csrProfiles(ca);
+		throw serviceError("profile_not_assigned",
+			tr("The profile '%1' is not assigned to the CA '%2', which has: %3")
+			.arg(profile, ca ? ca->getIntName() : QString(),
+			usable.isEmpty() ? tr("none") : usable.join(", ")));
+	}
+	Document d = show("profile", profile);
+	if (d.retired)
+		throw serviceError("profile_not_assigned",
+			tr("The profile '%1' is retired").arg(profile));
+	Profile p = rules<Profile>(d);
+	QStringList unused;
+	if (reg.refuseUnused)
+		unused = p.unusedValues(reg);
+	if (!unused.isEmpty())
+		throw serviceError("profile_option_unused",
+			tr("The profile '%1' has no use for: %2")
+			.arg(profile, unused.join(", ")))
+			.with("field", unused.first());
+	Issuance i;
+	i.spec = p.apply(request, key, reg, ca);
+	/* the policies follow in db_x509::newCert() (policyNamesFor()) */
+	i.spec.profileVersion = d.version;
+	i.deviceWarnings = p.deviceWarnings();
+	return i;
+}
+
+pki_x509 *ProfileStore::issue(const ServiceContext &ctx, pki_x509 *ca,
+		const QString &profile, pki_x509req *request, pki_key *key,
+		const Registration &reg, Issuance *info)
+{
+	AuditParams params;
+	params.set("profile", profile);
+	if (ca)
+		params.set("ca_id", ca->getSqlItemId().toLongLong());
+	params.set("name", !reg.name.isEmpty() || !request ? reg.name :
+					request->getIntName());
+	params.set("subject", (request ? request->getSubject() :
+					reg.subject).rfc4514());
+
+	/* newCert() writes its failure entry inside this transaction: kept
+	 * and written again after the rollback, unless the transaction of a
+	 * caller (the command line) does that with its own capture */
+	std::optional<AuditFailureCapture> capture;
+	if (!DbTransaction::active())
+		capture.emplace();
+	/* newCert() threw: that failure has its entry. Any other one, up to
+	 * a COMMIT that takes the success entry back, gets it here */
+	bool newCertFailed = false;
+	auto failed = [&](const QString &code) {
+		if (capture)
+			capture->replayFailures();
+		if (!newCertFailed)
+			AuditLog::appendFailure(ctx, "certificate.issue",
+				"certificate", QString(), params, code);
+	};
+	try {
+		Issuance i = specFor(ca, profile, request, key, reg);
+		params.set("profile_version", i.spec.profileVersion);
+		IssuanceChecks::preflight(i.spec, params);
+		/* no prompt while the database is locked (BTD-273) */
+		KeyUnlock unlock;
+		unlock.add(ca->getRefKey());
+		Transaction;
+		TransThrow();
+		i = specFor(ca, profile, request, key, reg);
+		newCertFailed = true;
+		pki_x509 *cert = Database.model<db_x509>()->newCert(ctx,
+							i.spec, &i.notes);
+		newCertFailed = false;
+		TransCommitThrow();
+		if (info)
+			*info = i;
+		return cert;
+	} catch (serviceError &err) {
+		failed(err.code);
+		throw;
+	} catch (...) {
+		failed("internal_error");
 		throw;
 	}
-	return Database.model<db_x509>()->newCert(ctx, spec);
 }

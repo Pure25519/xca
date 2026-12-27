@@ -47,10 +47,29 @@ class test_service_profiles : public ServiceTestCase
 	QString issue(const Profile &p, pki_x509req *req, pki_key *key,
 			const Registration &reg, pki_x509 *ca, pki_x509 **out);
 	pki_x509req *newCsr(const QString &type, const QString &subject,
-			const QString &san);
+			const QString &san,
+			const QString &keyUsage = QString());
 	static QStringList describe(pki_x509 *cert);
+	/* A CSR built with the API: a subject of (NID, ASN.1 type, bytes)
+	 * and a SAN extension with exactly these bytes */
+	struct rdn { int nid, type; QByteArray value; };
+	pki_x509req *apiCsr(const QList<rdn> &subject, const QByteArray &san);
+	static QByteArray dnsName(const QByteArray &name);
+	static Registration regOf(const QStringList &members);
 
   private slots:
+	void httpsGolden();
+	void registration_data();
+	void registration();
+	void registeredValueBytes_data();
+	void registeredValueBytes();
+	void serverKeyRegistration_data();
+	void serverKeyRegistration();
+	void sanBytes_data();
+	void sanBytes();
+	void requestedValidity_data();
+	void requestedValidity();
+	void unusedValues();
 	void corpus_data();
 	void corpus();
 	void keygen_data();
@@ -64,6 +83,8 @@ class test_service_profiles : public ServiceTestCase
 	void opcSignatureHash();
 	void ekuDefaultInProfile_data();
 	void ekuDefaultInProfile();
+	void optionalKeyUsage_data();
+	void optionalKeyUsage();
 	void pssPaddingRefused();
 	void keygenSanRules_data();
 	void keygenSanRules();
@@ -250,6 +271,10 @@ void test_service_profiles::corpus_data()
 		{ "opcua-https plc10_csr_sha1", "csr_uri_not_allowed" },
 		{ "opcua-https plc10_csr_uri_san", "csr_uri_not_allowed" },
 		{ "opcua-https plc12_csr_sha1", "csr_uri_not_allowed" },
+		/* a factory S7 web CSR has a product name as CN: no host
+		 * name can be registered that is its CN and its dNSName
+		 * (httpsGolden() compares the certificate) */
+		{ "opcua-https plc11_web_csr_ecdsa_sha1", "csr_host_mismatch" },
 		{ "tls-server-web plc10_csr_sha1", "csr_uri_not_allowed" },
 		{ "tls-server-web plc10_csr_uri_san", "csr_uri_not_allowed" },
 		{ "tls-server-web plc12_csr_sha1", "csr_uri_not_allowed" },
@@ -302,7 +327,7 @@ void test_service_profiles::corpus()
 		reg.applicationUri = "urn:bxc-pki:test:" + csr;
 	reg.organization = "BxC";
 	reg.userName = req->getSubject().getEntryByNid(NID_commonName);
-	reg.httpsHost = reg.userName;
+	reg.httpsHost = "plc.example.org";
 
 	pki_x509 *cert = nullptr;
 	QString got = issue(p, req, nullptr, reg, ca, &cert);
@@ -315,6 +340,369 @@ void test_service_profiles::corpus()
 	compareGolden(cert, g);
 	QCOMPARE(AuditLog::entries().last().params["profile"].toString(),
 		profile);
+}
+
+/* opcua-https with the registered host as CN and dNSName: golden files */
+void test_service_profiles::httpsGolden()
+{
+#ifndef OPENSSL_PROGRAM
+	QSKIP("openssl program not found");
+#else
+	Profile p = Profile::fromFile(SERVICE_TEST_DATA "/profiles/opcua-https.json");
+	for (QString type : { "rsa-2048", "ec-p256" }) {
+		pki_x509req *req = newCsr(type, "/CN=plc10.example",
+			"DNS:PLC10.example,DNS:plc10,IP:10.0.0.10");
+		QVERIFY(req);
+		pki_x509 *ca = issuingCa(type == "rsa-2048" ? "RSA:3072" :
+						"EC:prime256v1");
+		Registration reg;
+		reg.httpsHost = "plc10.example";
+		reg.organization = "BxC";
+		pki_x509 *cert = nullptr;
+		QCOMPARE(issue(p, req, nullptr, reg, ca, &cert), QString());
+		QVERIFY(cert);
+		compareGolden(cert, golden("opcua-https", type));
+		QCOMPARE(cert->getSubject().oneLine(),
+			QString("CN = plc10.example, O = BxC"));
+	}
+#endif
+}
+
+/* "uri=...", "o=...", "user=...", "host=...", "validity=..." */
+Registration test_service_profiles::regOf(const QStringList &members)
+{
+	Registration reg;
+	for (const QString &m : members) {
+		QString v = m.section('=', 1);
+		if (m.startsWith("uri="))
+			reg.applicationUri = v;
+		else if (m.startsWith("o="))
+			reg.organization = v;
+		else if (m.startsWith("user="))
+			reg.userName = v;
+		else if (m.startsWith("host="))
+			reg.httpsHost = v;
+	}
+	return reg;
+}
+
+/* The CSR against the registration (BTD-353), every row through apply() and
+ * newCert(): D9OPC-02, -03, -15, D1MERGE-7, -8 */
+void test_service_profiles::registration_data()
+{
+	QTest::addColumn<QString>("profile");
+	QTest::addColumn<QString>("subject");
+	QTest::addColumn<QString>("san");
+	QTest::addColumn<QStringList>("reg");
+	QTest::addColumn<QString>("code");
+	QTest::addColumn<QString>("field");
+	const QString https("opcua-https"), user("opcua-user"),
+		server("opcua-server"), host("plc10.example"),
+		san("DNS:plc10.example"), none;
+	auto row = [](const char *name, const QString &p, const QString &subj,
+			const QString &s, const QStringList &reg,
+			const QString &code = QString(),
+			const QString &field = QString()) {
+		QTest::newRow(name) << p << subj << s << reg << code << field;
+	};
+	const QStringList h { "host=" + host, "o=BxC" };
+
+	/* a value the profile needs */
+	row("no user", user, "/CN=admin", none, { "o=BxC" },
+		"profile_registration_missing", "user");
+	row("no host", https, "/CN=plc10.example/O=BxC", san, { "o=BxC" },
+		"profile_registration_missing", "https_host");
+	row("no URI", server, "/CN=plc10", "DNS:plc10", {},
+		"profile_registration_uri", "application_uri");
+	/* its syntax */
+	row("URI without scheme", server, "/CN=plc10", "DNS:plc10",
+		{ "uri=plc10" }, "invalid_uri");
+	row("URI with a line feed", server, "/CN=plc10", "DNS:plc10",
+		{ "uri=urn:bxc:plc10\n" }, "invalid_uri");
+	row("host with a space", https, "/CN=plc10.example", san,
+		{ "host=plc10 example", "o=BxC" }, "invalid_dns");
+	row("host with a line feed", https, "/CN=plc10.example", san,
+		{ "host=plc10.example\n", "o=BxC" }, "invalid_dns");
+	/* user: the registered name, never the one of the CSR */
+	row("user", user, "/CN=admin", none, { "user=operator", "o=BxC" });
+	/* host: every CN and a dNSName */
+	row("host", https, "/CN=plc10.example", san, h);
+	row("DNS name in other case", https, "/CN=plc10.example",
+		"DNS:Plc10.Example", h);
+	row("CN in other case", https, "/CN=PLC10.example", san, h,
+		"csr_cn_mismatch");
+	row("further names", https, "/CN=plc10.example",
+		"DNS:other.example,DNS:plc10.example,IP:10.0.0.1", h);
+	row("another CN", https, "/CN=plc11.example", san, h,
+		"csr_cn_mismatch");
+	row("second CN", https, "/CN=plc10.example/CN=evil.example", san, h,
+		"csr_cn_mismatch");
+	row("host only in the CN", https, "/CN=plc10.example",
+		"DNS:evil.example", h, "csr_host_mismatch");
+	row("host as IP address", https, "/CN=plc10.example",
+		"IP:10.0.0.1", h, "csr_san_count");
+	/* O: every one, where the profile adds a missing one */
+	row("same O", https, "/CN=plc10.example/O=BxC", san, h);
+	row("O in other case", https, "/CN=plc10.example/O=BXC", san, h,
+		"csr_o_mismatch");
+	row("another O", https, "/CN=plc10.example/O=Evil", san, h,
+		"csr_o_mismatch");
+	row("second O", https, "/CN=plc10.example/O=BxC/O=Evil", san, h,
+		"csr_o_mismatch");
+	row("another O of a user", user, "/CN=operator/O=Evil", none,
+		{ "user=operator", "o=BxC" }, "csr_o_mismatch");
+	row("second O of a user", user, "/CN=operator/O=BxC/O=Evil", none,
+		{ "user=operator", "o=BxC" }, "csr_o_mismatch");
+	row("no O at all", https, "/CN=plc10.example", san,
+		{ "host=" + host }, "profile_registration_missing",
+		"organization");
+	row("O only in the CSR", https, "/CN=plc10.example/O=Evil", san,
+		{ "host=" + host }, "profile_registration_missing",
+		"organization");
+	row("O of a user only in the CSR", user, "/CN=operator/O=Evil", none,
+		{ "user=operator" }, "profile_registration_missing",
+		"organization");
+	/* a value without a normal form, also when the CSR has none to
+	 * compare it with */
+	const QString zwsp(QChar(0x200b));
+	row("invisible character in the O", https, "/CN=plc10.example", san,
+		{ "host=" + host, "o=BxC" + zwsp },
+		"profile_registration_invalid", "organization");
+	row("two spaces in the O", https, "/CN=plc10.example", san,
+		{ "host=" + host, "o=BxC  Security" },
+		"profile_registration_invalid", "organization");
+	row("invisible character in the user", user, "/CN=x", none,
+		{ "user=operator" + zwsp, "o=BxC" },
+		"profile_registration_invalid", "user");
+	row("NUL in the user", user, "/CN=x", none,
+		{ "user=admin" + QString(QChar(0)) + "x", "o=BxC" },
+		"profile_registration_invalid", "user");
+	row("O of a profile that adds none", server, "/CN=plc10/O=Siemens",
+		"URI:urn:bxc:plc10,DNS:plc10", { "uri=urn:bxc:plc10", "o=BxC" });
+}
+
+void test_service_profiles::registration()
+{
+#ifndef OPENSSL_PROGRAM
+	QSKIP("openssl program not found");
+#else
+	QFETCH(QString, profile);
+	QFETCH(QString, subject);
+	QFETCH(QString, san);
+	QFETCH(QStringList, reg);
+	QFETCH(QString, code);
+	QFETCH(QString, field);
+	Profile p = Profile::fromFile(QString(SERVICE_TEST_DATA
+			"/profiles/%1.json").arg(profile));
+	pki_x509req *req = newCsr("ec-p256", subject, san);
+	QVERIFY(req);
+	pki_x509 *ca = issuingCa("EC:prime256v1"), *cert = nullptr;
+	Registration r = regOf(reg);
+	QCOMPARE(issue(p, req, nullptr, r, ca, &cert), code);
+	QCOMPARE(cert == nullptr, !code.isEmpty());
+	if (profile == "opcua-user" && cert)
+		QCOMPARE(cert->getSubject().oneLine(),
+			QString("CN = operator, O = BxC"));
+	if (field.isEmpty())
+		return;
+	try {
+		p.apply(req, nullptr, r, ca);
+		QFAIL("applied");
+	} catch (serviceError &err) {
+		QCOMPARE(err.details["field"].toString(), field);
+	}
+#endif
+}
+
+pki_x509req *test_service_profiles::apiCsr(const QList<rdn> &subject,
+			const QByteArray &san)
+{
+	EVP_PKEY *key = EVP_PKEY_Q_keygen(nullptr, nullptr, "EC", "P-256");
+	X509_REQ *req = X509_REQ_new();
+	X509_NAME *n = X509_NAME_new();
+	for (const rdn &r : subject)
+		X509_NAME_add_entry_by_NID(n, r.nid, r.type,
+			(const unsigned char *)r.value.constData(),
+			r.value.size(), -1, 0);
+	X509_REQ_set_version(req, X509_REQ_VERSION_1);
+	X509_REQ_set_subject_name(req, n);
+	X509_REQ_set_pubkey(req, key);
+	ASN1_OCTET_STRING *data = ASN1_OCTET_STRING_new();
+	ASN1_OCTET_STRING_set(data, (const unsigned char *)san.constData(),
+			san.size());
+	X509_EXTENSION *ext = X509_EXTENSION_create_by_NID(nullptr,
+			NID_subject_alt_name, 0, data);
+	STACK_OF(X509_EXTENSION) *exts = sk_X509_EXTENSION_new_null();
+	sk_X509_EXTENSION_push(exts, ext);
+	X509_REQ_add_extensions(req, exts);
+	X509_REQ_sign(req, key, EVP_sha256());
+	unsigned char *der = nullptr;
+	int len = i2d_X509_REQ(req, &der);
+	static int count = 0;
+	QString name = QString("api-%1").arg(++count);
+	QFile f(dir.filePath(name + ".der"));
+	bool ok = len > 0 && f.open(QIODevice::WriteOnly) &&
+		f.write((const char *)der, len) == len;
+	f.close();
+	OPENSSL_free(der);
+	sk_X509_EXTENSION_pop_free(exts, X509_EXTENSION_free);
+	ASN1_OCTET_STRING_free(data);
+	X509_NAME_free(n);
+	X509_REQ_free(req);
+	EVP_PKEY_free(key);
+	return ok ? loadCsr(name, f.fileName()) : nullptr;
+}
+
+/* GeneralNames with one dNSName, short lengths */
+QByteArray test_service_profiles::dnsName(const QByteArray &name)
+{
+	QByteArray gn = QByteArray(1, '\x82') + char(name.size()) + name;
+	return QByteArray(1, '\x30') + char(gn.size()) + gn;
+}
+
+/* A leading U+FEFF is invisible and dropped by QString::fromUtf8(): the CSR
+ * value is compared with it (review of the design, NAMES-1) */
+void test_service_profiles::registeredValueBytes_data()
+{
+	QTest::addColumn<int>("type");
+	QTest::addColumn<QByteArray>("cn");
+	QTest::addColumn<QByteArray>("o");
+	QTest::addColumn<QString>("code");
+	auto bmp = [](const QByteArray &ascii) {
+		QByteArray b;
+		for (char c : ascii)
+			b += QByteArray(1, '\0') + c;
+		return b;
+	};
+	const QByteArray host("plc10.example"), o("BxC"),
+		bom8("\xef\xbb\xbf"), bom16("\xfe\xff");
+	QTest::newRow("UTF8String") << V_ASN1_UTF8STRING << host << o << "";
+	QTest::newRow("BMPString") << V_ASN1_BMPSTRING << bmp(host) << bmp(o)
+		<< "";
+	QTest::newRow("BOM before the CN, UTF8String") << V_ASN1_UTF8STRING
+		<< bom8 + host << o << "csr_cn_mismatch";
+	QTest::newRow("BOM before the CN, BMPString") << V_ASN1_BMPSTRING
+		<< bom16 + bmp(host) << bmp(o) << "csr_cn_mismatch";
+	QTest::newRow("BOM before the O, UTF8String") << V_ASN1_UTF8STRING
+		<< host << bom8 + o << "csr_o_mismatch";
+	QTest::newRow("BOM before the O, BMPString") << V_ASN1_BMPSTRING
+		<< bmp(host) << bom16 + bmp(o) << "csr_o_mismatch";
+}
+
+void test_service_profiles::registeredValueBytes()
+{
+	QFETCH(int, type);
+	QFETCH(QByteArray, cn);
+	QFETCH(QByteArray, o);
+	QFETCH(QString, code);
+	Profile p = Profile::fromFile(SERVICE_TEST_DATA "/profiles/opcua-https.json");
+	pki_x509req *req = apiCsr({ { NID_commonName, type, cn },
+				    { NID_organizationName, type, o } },
+				  dnsName("plc10.example"));
+	QVERIFY(req);
+	pki_x509 *cert = nullptr;
+	QCOMPARE(issue(p, req, nullptr, regOf({ "host=plc10.example",
+			"o=BxC" }), issuingCa("EC:prime256v1"), &cert), code);
+}
+
+/* A profile copies the bytes of the SAN: they must be the DER of the names
+ * that were checked (D1MERGE-5) */
+void test_service_profiles::sanBytes_data()
+{
+	QTest::addColumn<QByteArray>("san");
+	QTest::addColumn<QString>("code");
+	const QByteArray name("plc10.example"), der = dnsName(name);
+	QByteArray gn = der.mid(2);
+	QTest::newRow("DER") << der << "";
+	QTest::newRow("bytes behind the names") << der + "hidden"
+		<< "csr_san_invalid";
+	QTest::newRow("long form of a short length") <<
+		QByteArray("\x30\x81") + char(gn.size()) + gn
+		<< "csr_san_invalid";
+	QTest::newRow("long form in the name") << QByteArray(1, '\x30') +
+		char(gn.size() + 1) + QByteArray("\x82\x81") +
+		char(name.size()) + name << "csr_san_invalid";
+	QTest::newRow("indefinite length") << QByteArray("\x30\x80") + gn +
+		QByteArray(2, '\0') << "csr_san_invalid";
+}
+
+void test_service_profiles::sanBytes()
+{
+	QFETCH(QByteArray, san);
+	QFETCH(QString, code);
+	Profile p = Profile::fromFile(SERVICE_TEST_DATA "/profiles/tls-server-web.json");
+	pki_x509req *req = apiCsr({ { NID_commonName, V_ASN1_UTF8STRING,
+					"plc10.example" } }, san);
+	QVERIFY(req);
+	pki_x509 *cert = nullptr;
+	QCOMPARE(issue(p, req, nullptr, Registration(),
+			issuingCa("EC:prime256v1"), &cert), code);
+	QCOMPARE(cert == nullptr, !code.isEmpty());
+}
+
+/* The requested validity: capped by validity.max, refused where it names no
+ * end a certificate can have (COMP-7: 7 * 613566757 is 3 in 32 bits) */
+void test_service_profiles::requestedValidity_data()
+{
+	QTest::addColumn<QString>("validity");
+	QTest::addColumn<QString>("code");
+	QTest::addColumn<bool>("capped");
+	QTest::newRow("default") << "" << "" << false;
+	QTest::newRow("shorter") << "P30D" << "" << false;
+	QTest::newRow("capped") << "P9Y" << "" << true;
+	QTest::newRow("after 9999") << "P10000Y" << "invalid_validity" << false;
+	QTest::newRow("weeks above 32 bits") << "P613566757W"
+		<< "invalid_validity" << false;
+	QTest::newRow("line feed") << "P1D\n" << "invalid_validity" << false;
+	QTest::newRow("nothing") << "PT0S" << "invalid_validity" << false;
+}
+
+void test_service_profiles::requestedValidity()
+{
+#ifndef OPENSSL_PROGRAM
+	QSKIP("openssl program not found");
+#else
+	QFETCH(QString, validity);
+	QFETCH(QString, code);
+	QFETCH(bool, capped);
+	Profile p = Profile::fromFile(SERVICE_TEST_DATA "/profiles/tls-server-web.json");
+	pki_x509req *req = newCsr("ec-p256", "/CN=web.example",
+				"DNS:web.example");
+	pki_x509 *ca = issuingCa("EC:prime256v1");
+	QVERIFY(req && ca);
+	Registration reg;
+	reg.validity = validity;
+	QString got;
+	IssuanceSpec spec;
+	try {
+		spec = p.apply(req, nullptr, reg, ca);
+	} catch (serviceError &err) {
+		got = err.code;
+	}
+	QCOMPARE(got, code);
+	QCOMPARE(spec.profileCappedFrom.isValid(), capped);
+#endif
+}
+
+void test_service_profiles::unusedValues()
+{
+	Registration all = regOf({ "uri=urn:a", "o=BxC", "user=u",
+					"host=h.example" });
+	const QMap<QString, QString> unused {
+		{ "opcua-client", "organization,user,https_host" },
+		{ "opcua-server", "organization,user,https_host" },
+		{ "opcua-server-only", "organization,user,https_host" },
+		{ "opcua-https", "application_uri,user" },
+		{ "opcua-user", "application_uri,https_host" },
+		{ "tls-server-web",
+			"application_uri,organization,user,https_host" },
+	};
+	for (auto i = unused.begin(); i != unused.end(); ++i) {
+		Profile p = Profile::fromFile(QString(SERVICE_TEST_DATA
+				"/profiles/%1.json").arg(i.key()));
+		QCOMPARE(p.unusedValues(all).join(","), i.value());
+		QVERIFY(p.unusedValues(Registration()).isEmpty());
+	}
 }
 
 void test_service_profiles::keygen_data()
@@ -424,10 +812,12 @@ void test_service_profiles::invalidProfile()
 /* A CSR made by the openssl program, so that nothing of XCA's request
  * code is involved; san is an OpenSSL value such as "email:a@b.example" */
 pki_x509req *test_service_profiles::newCsr(const QString &type,
-			const QString &subject, const QString &san)
+			const QString &subject, const QString &san,
+			const QString &keyUsage)
 {
 #ifndef OPENSSL_PROGRAM
 	Q_UNUSED(type); Q_UNUSED(subject); Q_UNUSED(san);
+	Q_UNUSED(keyUsage);
 	return nullptr;
 #else
 	bool ec = type.startsWith("ec");
@@ -439,6 +829,8 @@ pki_x509req *test_service_profiles::newCsr(const QString &type,
 		"-subj", subject };
 	if (!san.isEmpty())
 		args << "-addext" << "subjectAltName=" + san;
+	if (!keyUsage.isEmpty())
+		args << "-addext" << "keyUsage=" + keyUsage;
 	QProcess proc;
 	proc.start(OPENSSL_PROGRAM, args);
 	if (!proc.waitForFinished(30000) || proc.exitCode() != 0)
@@ -699,6 +1091,7 @@ void test_service_profiles::ekuDefaultInProfile()
 	doc["eku"] = QJsonObject{ { "purposes", QJsonArray{ "serverAuth", "clientAuth" } },
 				  { "critical", false } };
 	doc["eku_default"] = QJsonArray{ "clientAuth" };
+	doc["csr_eku"] = "allowed";
 	Profile p = Profile::fromJson(doc);
 	QString out = dir.filePath(QString("eku-%1.csr").arg(QTest::currentDataTag()));
 	QStringList args { "req", "-new", "-newkey", "ec", "-pkeyopt",
@@ -726,6 +1119,47 @@ void test_service_profiles::ekuDefaultInProfile()
 		got << OBJ_nid2sn(OBJ_obj2nid(sk_ASN1_OBJECT_value(eku, i)));
 	EXTENDED_KEY_USAGE_free(eku);
 	QCOMPARE(got.join(","), expected);
+#endif
+}
+
+/* optional_bits: only a listed bit that the CSR asks for (BTD-374) */
+void test_service_profiles::optionalKeyUsage_data()
+{
+	QTest::addColumn<QString>("asked");
+	QTest::addColumn<uint>("issued");
+	QTest::newRow("asked") << "digitalSignature,keyAgreement"
+		<< uint(KU_DIGITAL_SIGNATURE | KU_KEY_AGREEMENT);
+	QTest::newRow("not asked") << "digitalSignature"
+		<< uint(KU_DIGITAL_SIGNATURE);
+	QTest::newRow("no key usage in the CSR") << ""
+		<< uint(KU_DIGITAL_SIGNATURE);
+	QTest::newRow("others beside it")
+		<< "nonRepudiation,keyAgreement,encipherOnly"
+		<< uint(KU_DIGITAL_SIGNATURE | KU_KEY_AGREEMENT);
+}
+
+void test_service_profiles::optionalKeyUsage()
+{
+#ifndef OPENSSL_PROGRAM
+	QSKIP("openssl program not found");
+#else
+	QFETCH(QString, asked);
+	QFETCH(uint, issued);
+	QFile f(SERVICE_TEST_DATA "/profiles/generic/xca-tls-client.json");
+	QVERIFY(f.open(QIODevice::ReadOnly));
+	QJsonObject doc = QJsonDocument::fromJson(f.readAll()).object();
+	QJsonObject ku = doc["ku_by_key_type"].toObject();
+	ku["ec"] = QJsonObject{ { "bits", QJsonArray{ "digitalSignature" } },
+		{ "optional_bits", QJsonArray{ "keyAgreement" } },
+		{ "critical", true } };
+	doc["ku_by_key_type"] = ku;
+	pki_x509req *req = newCsr("ec-p256", "/CN=client", QString(), asked);
+	pki_x509 *ca = issuingCa("EC:prime256v1"), *cert = nullptr;
+	QVERIFY(req && ca);
+	QCOMPARE(issue(Profile::fromJson(doc), req, nullptr, Registration(),
+			ca, &cert), QString());
+	QVERIFY(cert);
+	QCOMPARE(uint(X509_get_key_usage(cert->getCert())), issued);
 #endif
 }
 
@@ -757,6 +1191,62 @@ void test_service_profiles::pssPaddingRefused()
 		QString("profile_signature_padding"));
 	QVERIFY(!cert);
 #endif
+}
+
+/* The rules of the registration hold for a server-side key too: every CN
+ * and O of the subject given for it, and the host in the SAN although the
+ * profile takes dNSNames from the CN (BTD-353) */
+void test_service_profiles::serverKeyRegistration_data()
+{
+	QTest::addColumn<QStringList>("cn");
+	QTest::addColumn<QStringList>("o");
+	QTest::addColumn<QString>("san");
+	QTest::addColumn<QString>("code");
+	const QStringList host { "plc.example" }, o { "BxC" };
+	QTest::newRow("valid") << host << o << "DNS:plc.example" << "";
+	QTest::newRow("DNS:copycn") << host << o << "DNS:copycn" << "";
+	QTest::newRow("another CN") << QStringList("evil.example") << o
+		<< "DNS:plc.example" << "csr_cn_mismatch";
+	QTest::newRow("second CN") << QStringList({ "plc.example",
+		"evil.example" }) << o << "DNS:plc.example"
+		<< "csr_cn_mismatch";
+	QTest::newRow("another O") << host << QStringList("Evil")
+		<< "DNS:plc.example" << "csr_o_mismatch";
+	QTest::newRow("another host") << host << o << "DNS:evil.example"
+		<< "csr_host_mismatch";
+}
+
+void test_service_profiles::serverKeyRegistration()
+{
+	QFETCH(QStringList, cn);
+	QFETCH(QStringList, o);
+	QFETCH(QString, san);
+	QFETCH(QString, code);
+	QFile f(SERVICE_TEST_DATA "/profiles/generic/xca-tls-server.json");
+	QVERIFY(f.open(QIODevice::ReadOnly));
+	QJsonObject doc = QJsonDocument::fromJson(f.readAll()).object();
+	QJsonObject subject = doc["subject"].toObject();
+	subject["cn_source"] = "https-host";
+	subject["add_missing_o"] = true;
+	doc["subject"] = subject;
+	doc["key_source"] = "server";
+	doc["base_profile"] = doc["id"];
+	pki_x509 *ca = issuingCa("EC:prime256v1"), *cert = nullptr;
+	pki_key *key = Database.model<db_key>()->newKey(keyjob("EC:prime256v1"),
+				"device key");
+	QVERIFY(ca && key);
+	Registration reg = regOf({ "host=plc.example", "o=BxC" });
+	x509name n;
+	for (const QString &v : cn)
+		n.addEntryByNid(NID_commonName, v);
+	for (const QString &v : o)
+		n.addEntryByNid(NID_organizationName, v);
+	reg.name = "server key";
+	reg.subject = n;
+	reg.subjectAltName = san;
+	QCOMPARE(issue(Profile::fromJson(doc), nullptr, key, reg, ca, &cert),
+		code);
+	QCOMPARE(cert == nullptr, !code.isEmpty());
 }
 
 /* BTD-191: the SAN of a server-side key is the registration's, checked

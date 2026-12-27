@@ -254,13 +254,15 @@ class ResultCollector
 	/* Records an object the handler wrote; the JSON document is taken
 	 * at once (after a rollback the object is gone) */
 	void written(const pki_base *pki);
-	/* A certificate: validity_capped and, when capped,
-	 * requested_not_after (BTD-51) */
+	/* A certificate: validity_capped and, when capped by the issuer
+	 * chain (BTD-51) or the profile, requested_not_after; under a stored
+	 * profile its name and version (BTD-353) */
 	void writtenCertificate(const pki_x509 *cert, const IssuanceSpec &spec);
 	/* --plan: an object that would be written; no document, because
 	 * nothing is signed (id and document null) */
 	void planned(const QString &type, const QString &name);
-	/* extensions: those the certificate would get (BTD-369) */
+	/* extensions: those the certificate would get (BTD-369); under a
+	 * profile, which may change it, the subject too */
 	void plannedCertificate(const IssuanceSpec &spec,
 				const extList *extensions = nullptr);
 	/* "type:name" of every object, for the cli.plan audit entry */
@@ -435,6 +437,8 @@ OptionSpec opt(const QString &name, enum OptionSpec::kind type,
 QDateTime nowSeconds();
 /* --hash or the default for the key type of signKey */
 digest hashFrom(const Options &o, const pki_key *signKey);
+/* A warning of a command that only reads: it has no result to put it in */
+void readerWarning(const QString &code, const QString &detail);
 /* --plan: decrypts the key (checks its password), signs nothing */
 void unlockCheck(const pki_key *key);
 
@@ -451,6 +455,7 @@ void selectorParams(const Options &o, const pki_x509 *ca, AuditParams &p);
 void registerExportCommands(Registry &r);     // export
 void registerBootstrapCommand(Registry &r);   // bootstrap (BTD-166)
 void registerMtcCommands(Registry &r);        // mtc-verify (BTD-337)
+void registerProfileCommands(Registry &r);    // profile-list, ... (BTD-353)
 
 /* --- CA creation (init, bootstrap) -------------------------------------- */
 
@@ -537,8 +542,10 @@ x509name parseDn(const QString &rfc4514,
 		const QString &source = QStringLiteral("--subject"));
 /* Strict checks of the SAN values; throw usageError invalid_<kind> */
 QString checkIp(const QString &ip);         // canonical text
-QString checkUri(const QString &uri);
-QString checkDns(const QString &dns);
+QString checkUri(const QString &uri,
+		const QString &option = QStringLiteral("--uri"));
+QString checkDns(const QString &dns,
+		const QString &option = QStringLiteral("--dns"));
 QString checkEmail(const QString &email);
 /* RFC 3339 date-time; throws usageError invalid_value */
 a1time parseTimestamp(const QString &text, const QString &option);

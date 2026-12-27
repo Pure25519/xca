@@ -398,10 +398,19 @@ JobResult AuthAudit::login(const Identity &identity, const QString &peer)
 			QString(), p, "success", QString());
 }
 
-void AuthAudit::summaries(const QList<DeniedLimit::Summary> &ended)
+void AuthAudit::add(Listener l, const QList<DeniedLimit::Summary> &ended)
 {
-	for (const DeniedLimit::Summary &w : ended) {
+	for (const DeniedLimit::Summary &s : ended)
+		due << Due{ l, s };
+}
+
+void AuthAudit::summaries(const QList<Due> &ended)
+{
+	for (const Due &d : ended) {
+		const DeniedLimit::Summary &w = d.summary;
+		const DeniedLimit &limit = limitOf(d.listener);
 		QVariantMap p;
+		p["listener"] = listenerName(d.listener);
 		p["peer_address"] = w.peer;
 		p["suppressed"] = w.suppressed;
 		p["window_start"] = w.startUtc;
@@ -419,28 +428,38 @@ void AuthAudit::denied(const DeniedEvent &e, bool wait)
 	auto now = DeniedLimit::Clock::now();
 	QString nowUtc = QDateTime::currentDateTimeUtc().toString(Qt::ISODate);
 	{
+		QList<DeniedLimit::Summary> ended;
 		std::lock_guard<std::mutex> lock(mutex);
-		if (!limit.admit(e.params.value("peer_address").toString(),
-				now, nowUtc, &due,
-				wait || *queued < queuedMax))
+		bool single = limitOf(e.listener).admit(
+				e.params.value("peer_address").toString(),
+				now, nowUtc, &ended,
+				wait || *queued < queuedMax);
+		add(e.listener, ended);
+		if (!single)
 			return;
 		if (!wait)
 			++*queued;
 	}
+	QVariantMap p = e.params;
+	p["listener"] = listenerName(e.listener);
 	JobResult r = write(e.actor, AuditLog::actionAuthDenied, e.objectType,
-			e.objectId, e.params, "denied", e.errorCode, wait);
+			e.objectId, p, "denied", e.errorCode, wait);
 	if (r.state == JobResult::queueFull) {
+		QList<DeniedLimit::Summary> ended;
 		std::lock_guard<std::mutex> lock(mutex);
-		limit.notQueued(now, nowUtc, &due);
+		limitOf(e.listener).notQueued(now, nowUtc, &ended);
+		add(e.listener, ended);
 	}
 }
 
 void AuthAudit::tick(DeniedLimit::Clock::time_point now)
 {
-	QList<DeniedLimit::Summary> ended;
+	QList<Due> ended;
 	{
 		std::lock_guard<std::mutex> lock(mutex);
-		due << limit.expire(now);
+		for (Listener l : { Listener::rest, Listener::est,
+						Listener::http })
+			add(l, limitOf(l).expire(now));
 		if (*queuedSummaries > 0)
 			return;
 		ended.swap(due);
@@ -450,11 +469,13 @@ void AuthAudit::tick(DeniedLimit::Clock::time_point now)
 
 void AuthAudit::flush()
 {
-	QList<DeniedLimit::Summary> ended;
+	QList<Due> ended;
 	{
 		std::lock_guard<std::mutex> lock(mutex);
-		ended = due + limit.drain();
-		due.clear();
+		for (Listener l : { Listener::rest, Listener::est,
+						Listener::http })
+			add(l, limitOf(l).drain());
+		ended.swap(due);
 	}
 	summaries(ended);
 	/* the queue is in order: after this job the queued entries are
