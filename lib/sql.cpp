@@ -418,6 +418,8 @@ const QStringList &XSqlQuery::programTables()
 		"settings" , "takeys", "audit_log", "audit_keys",
 		"profiles", "policies", "assignments", "issued_profiles",
 		"renewals", "cert_index", "cert_san", "saved_queries",
+		"enroll_aliases", "enroll_registrations", "enroll_issued",
+		"enroll_keys",
 	};
 	return tables;
 }

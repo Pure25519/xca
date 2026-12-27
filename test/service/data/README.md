@@ -93,6 +93,25 @@ python3 -c "import sqlite3; open('schema8-bxc3.sql','w').write('
 ')"
 ```
 
+## `schema8-bxc5.sql`, `schema8-bxc6.sql`
+
+SQL dumps of databases with fork migration `bxc_schema` 5 (xca `23fcf104`) and 6 (xca `57c77fd9`), each
+made by the unmodified `bxc-pki` of that commit.
+`test_service_enrollment::migration` checks that `bxc_schema` 7 (BTD-356) adds the empty `enroll_*`
+tables after a copy of the file and keeps every row.
+
+Content: the CA `Fixture CA` with its key and CRL, and `fixture-leaf` with key, request and a revoked
+certificate. The private keys are throwaway test keys, encrypted with `ServiceTestCase::dbPassword`.
+
+```
+export PW=service-test-db-pass DB="--db fixture.xdb --password env:PW"
+bxc-pki init $DB --cn "Fixture CA" --key ec-p256 --validity P20Y
+bxc-pki request-cert $DB --cn fixture-leaf --dns leaf.example
+bxc-pki sign fixture-leaf $DB --ca "Fixture CA"
+bxc-pki revoke fixture-leaf $DB --reason superseded
+python3 -c "import sqlite3; print('\\n'.join(sqlite3.connect('fixture.xdb').iterdump()))"
+```
+
 ## `json/`
 
 Fixtures of the JSON documents (BTD-39), made once with OpenSSL 4.1 in the dev container by

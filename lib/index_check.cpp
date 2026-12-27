@@ -495,7 +495,8 @@ void IndexCheck::gateCertificate()
 {
 	database_model::refuseIncomplete();
 	refuse(crlTables() + QStringList{ "policies", "profiles",
-		"issued_profiles", "assignments" });
+		"issued_profiles", "assignments", "enroll_aliases",
+		"enroll_registrations", "enroll_issued" });
 }
 
 void IndexCheck::gateDeletion()

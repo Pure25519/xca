@@ -29,6 +29,14 @@ class KeyContext
   public:
 	Passwd password{};
 	QString passHash{};
+	/* The key of the registration secrets and the stored form it was
+	 * opened from (BTD-356, Enrollment): one key derivation per session */
+	Passwd enrollKey{};
+	QByteArray enrollWrapped{};
+	/* The stored form that did not open, and passHash at that time: a
+	 * login must not derive the key in vain again and again */
+	QByteArray enrollRefused{};
+	QString enrollRefusedHash{};
 
 	KeyContext() = default;
 	KeyContext(const KeyContext &) = delete;
@@ -46,6 +54,10 @@ class KeyContext
 	{
 		password.cleanse();
 		secretCleanse(passHash);
+		enrollKey.cleanse();
+		enrollWrapped.clear();
+		enrollRefused.clear();
+		enrollRefusedHash.clear();
 		passHash.clear();
 	}
 	/* The context of the open database session, nullptr if no
