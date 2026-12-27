@@ -1196,7 +1196,9 @@ QByteArray pki_evp::getEncKey() const
 	if (encKey.size() > 0 || !sqlItemId.isValid())
 		return encKey;
 
-	SQL_PREPARE(q, "SELECT private FROM private_keys WHERE item=?");
+	/* through a damaged index it is the key of another item (BTD-372) */
+	SQL_PREPARE(q, "SELECT private FROM private_keys" +
+			IndexCheck::avoidIndex() + " WHERE item=?");
 	q.bindValue(0, sqlItemId);
 	/* a failure is no damaged key */
 	execOrThrow(q);

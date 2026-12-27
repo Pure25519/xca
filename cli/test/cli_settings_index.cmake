@@ -55,6 +55,41 @@ if(NOT out MATCHES "^0")
   fail("a marker was written: ${out}")
 endif()
 
+# a read-only database is not repaired: it opens with the warning, unchanged
+file(COPY_FILE "${WORK}/good.xdb" "${DB}")
+empty_indexes()
+file(SHA256 "${DB}" before)
+# root ignores file modes: then run as nobody on a database owned by root
+execute_process(COMMAND id -u OUTPUT_VARIABLE uid)
+string(STRIP "${uid}" uid)
+set(as_user "")
+if(uid STREQUAL "0")
+  if(SETPRIV AND EXISTS "${SETPRIV}")
+    set(as_user "${SETPRIV}" --reuid=65534 --regid=65534 --clear-groups)
+    file(CHMOD "${WORK}" DIRECTORY_PERMISSIONS OWNER_READ OWNER_WRITE
+      OWNER_EXECUTE WORLD_READ WORLD_WRITE WORLD_EXECUTE
+      GROUP_READ GROUP_WRITE GROUP_EXECUTE)
+    file(CHMOD "${DB}" PERMISSIONS OWNER_READ OWNER_WRITE GROUP_READ
+      WORLD_READ)
+  endif()
+else()
+  file(CHMOD "${DB}" PERMISSIONS OWNER_READ GROUP_READ WORLD_READ)
+endif()
+if(as_user OR NOT uid STREQUAL "0")
+  execute_process(COMMAND ${as_user} "${BXC_PKI}" list --db "${DB}" ${PW}
+    RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err
+    TIMEOUT ${T60})
+  if(NOT rc EQUAL 0 OR NOT err MATCHES "database_index_damaged" OR
+     err MATCHES "database_reindexed")
+    fail("read-only: exit ${rc}:\n${err}")
+  endif()
+  file(SHA256 "${DB}" after)
+  if(NOT before STREQUAL after)
+    fail("read-only: the database changed")
+  endif()
+endif()
+file(CHMOD "${DB}" PERMISSIONS OWNER_READ OWNER_WRITE)
+
 file(COPY_FILE "${WORK}/good.xdb" "${DB}")
 sql("old schema" "UPDATE settings SET value='5' WHERE key_='bxc_schema'")
 empty_indexes()
@@ -67,4 +102,29 @@ file(SHA256 "${DB}" after)
 file(GLOB copies "${DB}.bak-*")
 if(NOT before STREQUAL after OR copies)
   fail("upgrade: the database changed, or a copy is left: ${copies}")
+endif()
+
+# the version row cannot be written and the check says "ok": the upgrade ends
+# instead of looping
+file(COPY_FILE "${WORK}/good.xdb" "${DB}")
+execute_process(COMMAND "${SQL_EXEC}" "${DB}"
+  -c "CREATE TABLE s2 (key_ CHAR(20) UNIQUE, value TEXT, tag TEXT AS (CASE WHEN value='6' THEN '' ELSE key_ END), UNIQUE (value, tag) ON CONFLICT IGNORE)"
+  -c "INSERT INTO s2 (key_, value) SELECT key_, value FROM settings"
+  -c "DROP TABLE settings"
+  -c "ALTER TABLE s2 RENAME TO settings"
+  -c "UPDATE settings SET value='5' WHERE key_='bxc_schema'"
+  -c "INSERT INTO settings (key_, value) VALUES ('zz', '6')"
+  RESULT_VARIABLE rc ERROR_VARIABLE e TIMEOUT ${T60})
+if(NOT rc EQUAL 0)
+  fail("settings that ignore the version: sql_exec failed (${rc}): ${e}")
+endif()
+file(SHA256 "${DB}" before)
+bxc("version loop" 1 crl --ca "Root" --db "${DB}" ${PW})
+if(NOT err MATCHES "database schema to the current version")
+  fail("version loop: the message:\n${err}")
+endif()
+file(SHA256 "${DB}" after)
+file(GLOB copies "${DB}.bak-*")
+if(NOT before STREQUAL after OR copies)
+  fail("version loop: the database changed, or a copy is left: ${copies}")
 endif()

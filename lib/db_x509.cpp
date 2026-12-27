@@ -6,6 +6,7 @@
  */
 
 #include "db_x509.h"
+#include "index_check.h"
 #include "issuer_state.h"
 #include "db_x509req.h"
 #include "db_crl.h"
@@ -298,7 +299,8 @@ void db_x509::inToCont(pki_base *pki)
 	/* move collected childs to us */
 	XSqlQuery q;
 	x509revList revokedChilds;
-	SQL_PREPARE(q, "UPDATE certs SET issuer=? WHERE item=?");
+	SQL_PREPARE(q, "UPDATE certs" + IndexCheck::avoidIndex() +
+			" SET issuer=? WHERE item=?");
 	q.bindValue(0, cert->getSqlItemId());
 	foreach(pki_x509 *child, childs) {
 		if (recursiveSigning(cert, child))
@@ -323,7 +325,8 @@ void db_x509::inToCont(pki_base *pki)
 	QList<pki_crl *> crls = Store.sqlSELECTpki<pki_crl>(
 			"SELECT item FROM crls WHERE iss_hash=?",
 			QList<QVariant>() << namehash);
-	SQL_PREPARE(q, "UPDATE crls SET issuer=? WHERE item=?");
+	SQL_PREPARE(q, "UPDATE crls" + IndexCheck::avoidIndex() +
+			" SET issuer=? WHERE item=?");
 	foreach(pki_crl *crl, crls) {
 		pki_x509 *old = crl->getIssuer();
 		crl->verify(cert);
@@ -487,7 +490,8 @@ void db_x509::markRequestSigned(pki_x509req *req, pki_x509 *cert)
 		req->setComment(comment);
 	});
 	req->setDone();
-	SQL_PREPARE(q, "UPDATE requests SET signed=? WHERE item=?");
+	SQL_PREPARE(q, "UPDATE requests" + IndexCheck::avoidIndex() +
+			" SET signed=? WHERE item=?");
 	q.bindValue(0, 1);
 	q.bindValue(1, req->getSqlItemId());
 	AffectedItems(req->getSqlItemId());
@@ -499,7 +503,8 @@ void db_x509::markRequestSigned(pki_x509req *req, pki_x509 *cert)
 	a1time a;
 	req->selfComment(tr("Signed on %1 by '%2'").arg(a.toPretty())
 		.arg(issuer ? issuer->getIntName() : tr("Unknown")));
-	SQL_PREPARE(q, "UPDATE items SET comment=? WHERE id=?");
+	SQL_PREPARE(q, "UPDATE items" + IndexCheck::avoidIndex() +
+			" SET comment=? WHERE id=?");
 	q.bindValue(0, req->getComment());
 	q.bindValue(1, req->getSqlItemId());
 	execOrThrow(q, tr("The request '%1' could not be marked as signed")
@@ -2087,7 +2092,8 @@ void db_x509::setCaProperties(const ServiceContext &ctx, pki_x509 *ca,
 		if (!templateChanged)
 			return;
 		XSqlQuery q;
-		SQL_PREPARE(q, "UPDATE authority SET template=? WHERE item=?");
+		SQL_PREPARE(q, "UPDATE authority" + IndexCheck::avoidIndex() +
+			" SET template=? WHERE item=?");
 		q.bindValue(0, templateId);
 		q.bindValue(1, ca->getSqlItemId());
 		AffectedItems(ca->getSqlItemId());

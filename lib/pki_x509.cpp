@@ -7,6 +7,7 @@
 
 
 #include "pki_x509.h"
+#include "index_check.h"
 #include "issuer_state.h"
 #include "ca_urls.h"
 #include "cert_index.h"
@@ -232,7 +233,8 @@ QSqlError pki_x509::deleteSqlData()
 	e = q.lastError();
 	if (e.isValid())
 		return e;
-	SQL_PREPARE(q, "UPDATE crls SET issuer=? WHERE issuer=?");
+	SQL_PREPARE(q, "UPDATE crls" + IndexCheck::avoidIndex() +
+			" SET issuer=? WHERE issuer=?");
 	q.bindValue(0, signs ? next : QVariant());
 	q.bindValue(1, sqlItemId);
 	q.exec();
@@ -242,7 +244,8 @@ QSqlError pki_x509::deleteSqlData()
 	/* Another certificate with this name and key takes over the
 	 * childs, as db_x509::remFromCont() shows it after the commit
 	 * (BTD-130: memory changes only then) */
-	SQL_PREPARE(q, "UPDATE certs SET issuer=? WHERE item=?");
+	SQL_PREPARE(q, "UPDATE certs" + IndexCheck::avoidIndex() +
+			" SET issuer=? WHERE item=?");
 	foreach(pki_base *b, childItems) {
 		pki_x509 *child = dynamic_cast<pki_x509 *>(b);
 		pki_x509 *issuer = child ? child->searchIssuer() : nullptr;

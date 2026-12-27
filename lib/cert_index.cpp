@@ -4,6 +4,7 @@
  */
 
 #include "cert_index.h"
+#include "index_check.h"
 
 #include <ctime>
 
@@ -124,12 +125,14 @@ QString keyType(const EVP_PKEY *pkey)
 static QSqlError write(qint64 item, X509 *x)
 {
 	XSqlQuery q;
-	SQL_PREPARE(q, "DELETE FROM cert_index WHERE item=?");
+	SQL_PREPARE(q, "DELETE FROM cert_index" + IndexCheck::avoidIndex() +
+			" WHERE item=?");
 	q.bindValue(0, item);
 	q.exec();
 	if (q.lastError().isValid())
 		return q.lastError();
-	SQL_PREPARE(q, "DELETE FROM cert_san WHERE item=?");
+	SQL_PREPARE(q, "DELETE FROM cert_san" + IndexCheck::avoidIndex() +
+			" WHERE item=?");
 	q.bindValue(0, item);
 	q.exec();
 	if (q.lastError().isValid())

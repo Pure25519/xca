@@ -16,6 +16,7 @@
 #include <openssl/evp.h>
 #include <openssl/objects.h>
 
+#include "lib/index_check.h"
 #include "lib/BioByteArray.h"
 #include "lib/cert_index.h"
 #include "lib/crl_policy.h"
@@ -898,7 +899,12 @@ static void cmdList(CommandContext &ctx)
 				!database_model::read_only;
 			QString ids = missing.mid(0, 10).join(", ") +
 				(missing.size() > 10 ? ", ..." : "");
-			readerWarning("filter_index_incomplete", (tried ?
+			readerWarning("filter_index_incomplete", (
+				IndexCheck::anyProblem() ?
+				QObject::tr("%1 certificates (%2) have no filter "
+				"columns, the list may lack them; they are not "
+				"written while the database has a problem") :
+				tried ?
 				QObject::tr("%1 certificates (%2) have no filter "
 				"columns, the list may lack them; writing them "
 				"failed") :

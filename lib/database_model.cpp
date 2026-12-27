@@ -408,14 +408,14 @@ QSqlError database_model::initSqlDB()
 			repair = IndexCheck::repair();
 		reindexed = repair == IndexCheck::repaired;
 		if (!reindexed && !IndexCheck::problems().isEmpty()) {
-			/* an older one is not upgraded, a current one opens
-			 * with what it has */
+			/* an older one is not upgraded */
 			if (older)
 				IndexCheck::refuse(XSqlQuery::programTables());
-			if (repair == IndexCheck::failed) {
-				TransRollback();
-				return QSqlError();
-			}
+			/* a current one opens with what it has, and nothing
+			 * is committed: after an I/O error there is no
+			 * transaction to commit */
+			TransRollback();
+			return QSqlError();
 		}
 	}
 
@@ -784,7 +784,7 @@ database_model::database_model(const QString &name, const Passwd &pass)
 		models << new db_temp();
 
 		/* nothing is rewritten in a damaged database (BTD-372) */
-		if (dbkey && !read_only && !IndexCheck::damagedFound())
+		if (dbkey && !read_only && !IndexCheck::anyProblem())
 			dbkey->updateKeyEncryptionScheme();
 		/* Certificates without their filter columns (BTD-162): of a
 		 * database before bxc_schema 6, or stored by an older fork
@@ -792,7 +792,7 @@ database_model::database_model(const QString &name, const Passwd &pass)
 		 * a large database is not locked for long; an audit check and
 		 * an unverified or read-only open write nothing. */
 		if (ServiceContext::processPasswordVerified && !read_only &&
-		    !refuse_schema_upgrade && !IndexCheck::damagedFound() &&
+		    !refuse_schema_upgrade && !IndexCheck::anyProblem() &&
 		    CertIndex::missing() > 0) {
 			int n = CertIndex::backfill();
 			if (n > 0)
@@ -1072,6 +1072,8 @@ database_model::~database_model()
 	DbTransaction::setHasTransaction(false);
 	read_only = false;
 	load_incomplete = false;
+	/* a damaged file is not rewritten (BTD-372) */
+	bool damaged = IndexCheck::anyProblem();
 	IndexCheck::reset();
 	if (!QSqlDatabase::database().isOpen()) {
 		endKeySession();
@@ -1098,7 +1100,7 @@ database_model::~database_model()
 		wrote = openChangeCounter < 0 || now < 0 ||
 			now != openChangeCounter;
 	}
-	if (wrote) {
+	if (wrote && !damaged) {
 		XSqlQuery v;
 		if (!v.exec("VACUUM"))
 			qWarning() << "VACUUM after the writes of this run "

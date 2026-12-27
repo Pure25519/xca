@@ -500,8 +500,8 @@ void IssuerState::storeCrlNumber(pki_x509 *ca, qint64 number,
 {
 	for (const QVariant &id : ids(ca)) {
 		XSqlQuery q;
-		SQL_PREPARE(q, "UPDATE authority set crlNo=?, crlExpire=? "
-				"WHERE item=?");
+		SQL_PREPARE(q, "UPDATE authority" + IndexCheck::avoidIndex() +
+				" set crlNo=?, crlExpire=? WHERE item=?");
 		q.bindValue(0, number);
 		q.bindValue(1, expire.toPlain());
 		q.bindValue(2, id);
@@ -1022,7 +1022,8 @@ QStringList IssuerState::sync(const ServiceContext &ctx, pki_x509 *ca,
 		if (storedNumber(id) >= number)
 			continue;
 		XSqlQuery q;
-		SQL_PREPARE(q, "UPDATE authority SET crlNo=? WHERE item=?");
+		SQL_PREPARE(q, "UPDATE authority" + IndexCheck::avoidIndex() +
+				" SET crlNo=? WHERE item=?");
 		q.bindValue(0, number);
 		q.bindValue(1, id);
 		AffectedItems(id);
@@ -1104,7 +1105,7 @@ QStringList IssuerState::heal(const ServiceContext &ctx)
 	/* nothing is written from a part of the items, and the database
 	 * stays usable for saving its keys (BTD-371); a damaged database
 	 * is not written either (BTD-372) */
-	if (database_model::load_incomplete || IndexCheck::damagedFound())
+	if (database_model::load_incomplete || IndexCheck::anyProblem())
 		return restored;
 	Transaction;
 	TransThrow();

@@ -6,9 +6,11 @@
 #include "index_check.h"
 #include "XcaWarningCore.h"
 #include "base.h"
+#include "database_model.h"
 #include "exception.h"
 #include "func.h"
 #include "sql.h"
+#include "test_seams.h"
 
 #include <QHash>
 #include <QSqlDatabase>
@@ -31,8 +33,8 @@ static QHash<QString, State> states;
 /* of the last repair(), and whether it is committed */
 static IndexCheck::Repaired lastRepaired;
 static bool reindexed;
-/* what stands in the way of a repair: a trigger of the file, or the repair
- * that failed */
+/* what stands in the way of a repair: a trigger of the file, or the data
+ * that the repair met */
 static QString trigger;
 static bool tried;
 
@@ -85,10 +87,8 @@ static void store(const QString &table, qint64 version, const QString &code,
 }
 
 /* Runs statement to its end: the code and message of what is wrong, else
- * two empty strings. Every row but "ok" is a finding. native gets the
- * primary result code of an error. */
-static QPair<QString, QString> run(const QString &statement,
-				int *native = nullptr)
+ * two empty strings. Every row but "ok" is a finding. */
+static QPair<QString, QString> run(const QString &statement)
 {
 	QSqlQuery q(QSqlDatabase::database());
 	QStringList rows;
@@ -100,14 +100,24 @@ static QPair<QString, QString> run(const QString &statement,
 				rows << row;
 		}
 	}
-	if (q.lastError().isValid()) {
-		if (native)
-			*native = q.lastError().nativeErrorCode().toInt() & 0xff;
+	if (q.lastError().isValid())
 		return { codeOf(q.lastError()), q.lastError().databaseText() };
-	}
 	if (rows.isEmpty())
 		return {};
 	return { damaged, rows.join("; ") };
+}
+
+static QPair<QString, QString> checkTable(const QString &table)
+{
+#ifdef BXC_PKI_TEST_SEAMS
+	if (TestSeams::checkFails(table)) {
+		QSqlQuery q(QSqlDatabase::database());
+		q.exec("ROLLBACK");
+		return { unchecked, "disk I/O error" };
+	}
+#endif
+	return run(QString("PRAGMA main.integrity_check(\"%1\")")
+			.arg(XSqlQuery::tablePrefix() + table));
 }
 
 /* A program table name belongs to a table, and there is no trigger */
@@ -159,9 +169,7 @@ static void check(const QStringList &tables)
 			continue;
 		}
 		QPair<QString, QString> result = table.isEmpty() ?
-			checkSchema() :
-			run(QString("PRAGMA main.integrity_check(\"%1\")")
-				.arg(XSqlQuery::tablePrefix() + table));
+			checkSchema() : checkTable(table);
 		if (result.first == unchecked)
 			busy = result.second.isNull() ? QString("") :
 							result.second;
@@ -217,8 +225,12 @@ IndexCheck::Repair IndexCheck::repair()
 {
 	Repaired todo;
 	for (const Problem &p : problems()) {
-		/* a trigger or a view is nothing REINDEX removes */
-		if (p.table.isEmpty() && p.code == damaged)
+		/* a trigger or a view is nothing REINDEX removes. A table
+		 * that was not checked cannot be checked afterwards either,
+		 * and after an I/O error SQLite has ended the transaction: a
+		 * REINDEX would be committed at once */
+		if ((p.table.isEmpty() && p.code == damaged) ||
+		    p.code == unchecked)
 			return nothing;
 		if (p.code == damaged) {
 			todo.tables << p.table;
@@ -229,10 +241,14 @@ IndexCheck::Repair IndexCheck::repair()
 		return nothing;
 
 	QSqlQuery q(QSqlDatabase::database());
-	tried = true;
 	for (const QString &table : todo.tables) {
 		if (!q.exec(QString("REINDEX main.\"%1\"")
 				.arg(XSqlQuery::tablePrefix() + table))) {
+			int native = q.lastError().nativeErrorCode().toInt()
+					& 0xff;
+			/* the data, not a full disk or a busy file */
+			tried = native == 19 ||	/* SQLITE_CONSTRAINT */
+				native == 11;	/* SQLITE_CORRUPT */
 			qWarning() << "REINDEX of" << table << "failed:"
 				<< q.lastError().databaseText();
 			return failed;
@@ -240,20 +256,20 @@ IndexCheck::Repair IndexCheck::repair()
 	}
 	/* all tables: the repair of one can have destroyed another */
 	for (const QString &table : existing(XSqlQuery::programTables())) {
-		if (!run(QString("PRAGMA main.integrity_check(\"%1\")")
-				.arg(XSqlQuery::tablePrefix() + table))
-				.first.isEmpty()) {
+		QString code = checkTable(table).first;
+		if (!code.isEmpty()) {
+			tried = code == damaged;
 			qWarning() << "The table" << table
 				<< "is damaged after REINDEX";
 			return failed;
 		}
 	}
-	/* the pages of the file; a collation of another program that is
-	 * unknown here fails the statement, which says nothing */
-	int native = 0;
-	QPair<QString, QString> file =
-		run("PRAGMA main.integrity_check", &native);
-	if (!file.first.isEmpty() && native != 1) {
+	/* the pages of the file and the tables of other programs: only this
+	 * check sees a page that REINDEX freed. A check that fails says
+	 * nothing about them, so it counts, too */
+	QPair<QString, QString> file = run("PRAGMA main.integrity_check");
+	if (!file.first.isEmpty()) {
+		tried = file.first == damaged;
 		qWarning() << "The database is damaged after REINDEX:"
 			<< file.second;
 		return failed;
@@ -274,14 +290,20 @@ void IndexCheck::committed()
 	for (State &s : states)
 		s.problem = Problem();
 	reindexed = true;
+	tried = false;
 }
 
-bool IndexCheck::damagedFound()
+bool IndexCheck::anyProblem()
 {
-	for (const Problem &p : problems())
-		if (p.code == damaged)
+	for (const State &s : states)
+		if (!s.problem.code.isEmpty())
 			return true;
 	return false;
+}
+
+QString IndexCheck::avoidIndex()
+{
+	return anyProblem() ? noIndex() : QString();
 }
 
 QList<IndexCheck::Problem> IndexCheck::problems()
@@ -312,8 +334,12 @@ static QString wayOut(const IndexCheck::Problem &p)
 	if (tried)
 		return QObject::tr("The repair failed: restore a backup, or "
 			"remove the duplicate as the documentation says.");
-	return QObject::tr("Open the database with its password to repair "
-		"it.");
+	QString open = QObject::tr("Open the database with its password, "
+		"writable and while no other program uses it, to repair it.");
+	if (database_model::refuse_schema_upgrade)
+		return QObject::tr("An audit check does not repair.") + " " +
+			open;
+	return open;
 }
 
 static QString finding(const IndexCheck::Problem &p)

@@ -9,6 +9,7 @@
 #include <QRegularExpression>
 #include <QDebug>
 #include "base.h"
+#include "index_check.h"
 #include "sql.h"
 #include "test_seams.h"
 #include "settings.h"
@@ -137,19 +138,24 @@ QSqlError DbTransaction::setStamps()
 {
 	mutex++;
 	XSqlQuery q;
-	SQL_PREPARE(q, "SELECT MAX(stamp) +1 from items");
+	/* a damaged i_items_stamp must not keep the database from opening
+	 * (BTD-372) */
+	SQL_PREPARE(q, "SELECT MAX(stamp) +1 from items" +
+			IndexCheck::avoidIndex());
 	q.exec();
 	/* no row: a database without the table items yet */
 	QSqlError e;
 	if (q.first()) {
 		DatabaseStamp = q.value(0).toULongLong();
 
-		SQL_PREPARE(q, "UPDATE items SET stamp=? WHERE stamp=0");
+		SQL_PREPARE(q, "UPDATE items" + IndexCheck::avoidIndex() +
+				" SET stamp=? WHERE stamp=0");
 		q.bindValue(0, DatabaseStamp);
 		q.exec();
 		e = q.lastError();
 
-		SQL_PREPARE(q, "UPDATE items SET stamp=? WHERE id=?");
+		SQL_PREPARE(q, "UPDATE items" + IndexCheck::avoidIndex() +
+				" SET stamp=? WHERE id=?");
 		q.bindValue(0, DatabaseStamp);
 		foreach(quint64 id, DbTransaction::items) {
 			if (e.isValid())

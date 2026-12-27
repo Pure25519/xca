@@ -31,9 +31,12 @@ namespace IndexCheck
 	void checkAll();
 	/* What is known to be wrong; it stays until reset() */
 	QList<Problem> problems();
-	/* A table or the file is damaged: nothing rewrites what the database
-	 * holds */
-	bool damagedFound();
+	/* A finding or a table that was not checked: nothing rewrites what
+	 * the database holds */
+	bool anyProblem();
+	/* noIndex() while there is a problem, else nothing: what reads or
+	 * writes one row of a damaged database reads the table */
+	QString avoidIndex();
 	/* Under the write lock: checks the tables with a problem again */
 	void recheck();
 

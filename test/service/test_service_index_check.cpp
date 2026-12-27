@@ -5,6 +5,7 @@
  * known until the database is opened again.
  */
 
+#include <QCryptographicHash>
 #include <QFile>
 #include <QSqlDatabase>
 #include <QSqlError>
@@ -13,6 +14,7 @@
 #include "lib/audit.h"
 #include "lib/database_model.h"
 #include "lib/db_key.h"
+#include "lib/db_temp.h"
 #include "lib/db_x509.h"
 #include "lib/exception.h"
 #include "lib/func_base.h"
@@ -21,6 +23,8 @@
 #include "lib/issuer_state.h"
 #include "lib/pki_x509.h"
 #include "lib/pki_evp.h"
+#include "lib/pki_temp.h"
+#include "lib/template.h"
 #include "lib/sql.h"
 #include "lib/test_seams.h"
 #include "ServiceTestCase.h"
@@ -62,6 +66,24 @@ class test_service_index_check : public ServiceTestCase
 			pki_key *key = nullptr);
 	bool loadDump(const QString &dump, const QString &file);
 	static QString refused(const QStringList &tables);
+	/* as GUI Cancel: nothing is verified */
+	void openWithoutPassword();
+	static QVariant intact(const QString &table)
+	{
+		return value(QString("PRAGMA integrity_check(\"%1\")")
+				.arg(table));
+	}
+	/* the index of one table gets the root page of another table, while
+	 * the database is closed */
+	bool shareRoot(const QString &index, const QString &table);
+	/* two keys and an index of private_keys that names the other row */
+	bool swapKeyIndex();
+	static QString keyRows()
+	{
+		return value("SELECT group_concat(item || ' ' || ownPass || "
+			"' ' || private) FROM private_keys NOT INDEXED")
+			.toString();
+	}
 
   private slots:
 	void cleanDatabaseHasNoProblem();
@@ -78,10 +100,24 @@ class test_service_index_check : public ServiceTestCase
 	void indexOnThePageOfAnotherTable();
 	void repairThatFailsChangesNothing_data();
 	void repairThatFailsChangesNothing();
+	void olderDatabaseIsNotUpgraded_data();
 	void olderDatabaseIsNotUpgraded();
 	void messageNamesTheWayOut();
 	void nothingIsRewrittenWithAFinding();
 	void passwordChangeWithALyingIndex();
+	void noRepairWithout_data();
+	void noRepairWithout();
+	void olderDatabaseIsRepaired();
+	void foreignFailingCheckStopsTheRepair();
+	void sharedPageBehindAForeignObject();
+	void ioErrorStopsTheRepair();
+	void ioErrorStillOpens();
+	void nothingIsCommittedWithAFinding();
+	void damagedStampIndex();
+	void deletionWithALyingIndex();
+	void keysAreReadFromTheirOwnRows();
+	void changeGoesToItsOwnRow();
+	void noVacuumWithAProblem();
 	void dumpsAreClean_data();
 	void dumpsAreClean();
 };
@@ -128,6 +164,16 @@ QString test_service_index_check::refused(const QStringList &tables)
 	return "<passed>";
 }
 
+static QString messageOf(const QStringList &tables)
+{
+	try {
+		IndexCheck::refuse(tables);
+	} catch (serviceError &err) {
+		return err.getString();
+	}
+	return QString();
+}
+
 void test_service_index_check::cleanDatabaseHasNoProblem()
 {
 	reopenDatabase();
@@ -155,11 +201,14 @@ void test_service_index_check::foreignObjectsAreNoFinding()
 {
 	QVERIFY(sql("CREATE TABLE other (a TEXT)"));
 	QVERIFY(sql("CREATE VIEW other_view AS SELECT a FROM other"));
+	QVERIFY(sql("CREATE INDEX other_a ON other (a)"));
 	QVERIFY(sql("PRAGMA writable_schema=ON"));
 	QVERIFY(sql("UPDATE sqlite_master SET sql="
 		"'CREATE TABLE other (a TEXT COLLATE nosuch)' "
 		"WHERE name='other'"));
 	QVERIFY(sql("PRAGMA writable_schema=RESET"));
+	reopenDatabase();
+	QCOMPARE(found(), QStringList());
 	QVERIFY(duplicates());
 	reopenDatabase();
 	QCOMPARE(found(),
@@ -178,6 +227,12 @@ void test_service_index_check::schemaRule_data()
 		"CREATE TABLE other (a)",
 		"CREATE TRIGGER zz AFTER INSERT ON other BEGIN "
 		"DELETE FROM revocations; END" }) << "trigger 'zz'";
+	QTest::newRow("trigger whose type is spelled TRIGGER") <<
+		QStringList({ "CREATE TRIGGER Yy AFTER INSERT ON settings "
+		"BEGIN DELETE FROM revocations; END",
+		"PRAGMA writable_schema=ON",
+		"UPDATE sqlite_master SET type='TRIGGER' WHERE name='Yy'",
+		"PRAGMA writable_schema=RESET" }) << "trigger 'Yy'";
 	QTest::newRow("view with the name of a table") << QStringList({
 		"DROP TABLE saved_queries",
 		"CREATE VIEW Saved_Queries AS SELECT 1 AS name" })
@@ -188,10 +243,20 @@ void test_service_index_check::schemaRule()
 {
 	QFETCH(QStringList, change);
 	QFETCH(QString, named);
-	for (const QString &statement : change)
-		QVERIFY(sql(statement));
+	/* on a closed database: the VACUUM of a closing program drops a
+	 * trigger whose type is spelled otherwise */
+	Database.close();
+	{
+		QSqlDatabase db = QSqlDatabase::addDatabase("QSQLITE",
+							"raw");
+		db.setDatabaseName(dbFile);
+		QVERIFY(db.open());
+		for (const QString &statement : change)
+			QVERIFY(sql(statement, db));
+	}
+	QSqlDatabase::removeDatabase("raw");
 	warning->takeNotices();
-	reopenDatabase();
+	openDatabase();
 	QCOMPARE(found(), QStringList(" database_index_damaged"));
 	QVERIFY2(IndexCheck::problems()[0].message.contains(named),
 		qPrintable(IndexCheck::problems()[0].message));
@@ -233,6 +298,17 @@ void test_service_index_check::commitOfAnotherProgramIsChecked()
 	QCOMPARE(refused({ "certs" }), QString("<passed>"));
 	QCOMPARE(refused({ "certs", "revocations" }),
 		QString("database_index_damaged"));
+	reopenDatabase();
+	{
+		QSqlDatabase other = QSqlDatabase::addDatabase("QSQLITE",
+							"other");
+		other.setDatabaseName(dbFile);
+		QVERIFY(other.open());
+		QVERIFY(sql("CREATE TRIGGER zz AFTER INSERT ON items BEGIN "
+			"SELECT 1; END", other));
+	}
+	QSqlDatabase::removeDatabase("other");
+	QCOMPARE(refused({ "certs" }), QString("database_index_damaged"));
 }
 
 /* A check that another program keeps from reading says nothing about the
@@ -258,6 +334,21 @@ void test_service_index_check::heldDatabaseIsNotChecked()
 	/* it stays, as a finding does */
 	QCOMPARE(refused({ "revocations" }),
 		QString("database_index_unchecked"));
+	QVERIFY2(messageOf({ "revocations" }).contains(
+		"Another program held the database"),
+		qPrintable(messageOf({ "revocations" })));
+
+	/* an I/O error ends the check at its table: that one and the later
+	 * ones are not checked, the earlier ones were */
+	IndexCheck::reset();
+	TestSeams::failCheckOf("certs");
+	IndexCheck::checkAll();
+	QVERIFY(found().contains("certs database_index_unchecked"));
+	QVERIFY(found().contains("revocations database_index_unchecked"));
+	QCOMPARE(found().filter("items "), QStringList());
+	/* checked again, as before a repair */
+	IndexCheck::recheck();
+	QCOMPARE(found(), QStringList());
 }
 
 void test_service_index_check::warningNamesTheTable()
@@ -370,34 +461,24 @@ void test_service_index_check::indexOnThePageOfAnotherTable()
 	db_key *keys = Database.model<db_key>();
 	for (const char *name : { "one", "two" })
 		QVERIFY(keys->newKey(keyjob("EC:prime256v1"), name));
-	/* changed while the database is closed: the VACUUM of a closing
-	 * program would give every index a page of its own again */
-	Database.close();
-	{
-		QSqlDatabase db = QSqlDatabase::addDatabase("QSQLITE",
-							"raw");
-		db.setDatabaseName(dbFile);
-		QVERIFY(db.open());
-		QVERIFY(sql("PRAGMA writable_schema=ON", db));
-		QVERIFY(sql("UPDATE sqlite_master SET rootpage=(SELECT "
-			"rootpage FROM sqlite_master WHERE "
-			"name='private_keys') WHERE name='i_requests_item'",
-			db));
-	}
-	QSqlDatabase::removeDatabase("raw");
+	QString before = keyRows();
+	QVERIFY(shareRoot("i_requests_item", "private_keys"));
 	warning->takeNotices();
 	openDatabase();
 	QCOMPARE(reindexEntries(), 0);
 	QCOMPARE(warning->takeNotices().filter("[database_reindexed]").size(),
 		0);
 	QCOMPARE(found(), QStringList("requests database_index_damaged"));
-	QCOMPARE(value("SELECT COUNT(*) FROM private_keys").toInt(), 2);
+	QCOMPARE(value("SELECT COUNT(*) FROM private_keys NOT INDEXED")
+			.toInt(), 2);
+	QCOMPARE(keyRows(), before);
 	for (const char *name : { "one", "two" }) {
 		pki_evp *key = dynamic_cast<pki_evp *>(
 				Database.model<db_key>()->getByName(name));
 		QVERIFY(key);
 		EVP_PKEY *clear = key->decryptKey();
 		QVERIFY(clear);
+		QCOMPARE(EVP_PKEY_eq(clear, key->getPubKey()), 1);
 		EVP_PKEY_free(clear);
 	}
 }
@@ -409,13 +490,21 @@ void test_service_index_check::repairThatFailsChangesNothing_data()
 	QTest::newRow("REINDEX fails on duplicates") << "duplicates";
 	QTest::newRow("the commit fails") << "commit";
 	QTest::newRow("a trigger") << "trigger";
+	QTest::newRow("a second table that could be repaired") << "two";
 }
 
 /* The database opens, the findings stay and nothing says it was repaired */
 void test_service_index_check::repairThatFailsChangesNothing()
 {
 	QFETCH(QString, why);
-	QVERIFY(why == "duplicates" ? duplicates() : lyingRevocations());
+	QVERIFY(why == "duplicates" || why == "two" ?
+		duplicates() : lyingRevocations());
+	if (why == "two") {
+		QVERIFY(Database.model<db_key>()->newKey(
+				keyjob("EC:prime256v1"), "one"));
+		QVERIFY(lyingIndex("i_items_stamp", "items", "(name)",
+				"(stamp)"));
+	}
 	if (why == "trigger")
 		QVERIFY(sql("CREATE TRIGGER zz AFTER INSERT ON items BEGIN "
 			"SELECT 1; END"));
@@ -429,12 +518,25 @@ void test_service_index_check::repairThatFailsChangesNothing()
 	QCOMPARE(warned.filter("[database_index_damaged]").size(), 1);
 	QVERIFY(found().contains("revocations database_index_damaged"));
 	QCOMPARE(reindexEntries(), 0);
+	/* the file, not only what is known of it */
+	QVERIFY(intact("revocations") != QVariant("ok"));
+	if (why == "two")
+		QVERIFY(intact("items") != QVariant("ok"));
+}
+
+void test_service_index_check::olderDatabaseIsNotUpgraded_data()
+{
+	QTest::addColumn<bool>("trigger");
+
+	QTest::newRow("an index") << false;
+	QTest::newRow("a trigger") << true;
 }
 
 /* A database of an older schema is not migrated with damaged indexes, and no
  * copy of it stays */
 void test_service_index_check::olderDatabaseIsNotUpgraded()
 {
+	QFETCH(bool, trigger);
 	QString file = QFileInfo(dbFile).absolutePath() + "/old.xdb";
 	QVERIFY(loadDump("schema8-bxc3.sql", file));
 	Database.close();
@@ -443,7 +545,8 @@ void test_service_index_check::olderDatabaseIsNotUpgraded()
 							"old");
 		db.setDatabaseName(file);
 		QVERIFY(db.open());
-		QVERIFY(duplicates(db));
+		QVERIFY(trigger ? sql("CREATE TRIGGER zz AFTER INSERT ON "
+			"items BEGIN SELECT 1; END", db) : duplicates(db));
 	}
 	QSqlDatabase::removeDatabase("old");
 	QString code;
@@ -490,15 +593,6 @@ pki_x509 *test_service_index_check::issue(const QString &cn,
 	return Database.model<db_x509>()->newCert(ctx, spec);
 }
 
-static QString messageOf(const QStringList &tables)
-{
-	try {
-		IndexCheck::refuse(tables);
-	} catch (serviceError &err) {
-		return err.getString();
-	}
-	return QString();
-}
 
 /* The table, the first message and what to do about it */
 void test_service_index_check::messageNamesTheWayOut()
@@ -586,6 +680,391 @@ void test_service_index_check::passwordChangeWithALyingIndex()
 		QVERIFY(clear);
 		EVP_PKEY_free(clear);
 	}
+}
+
+void test_service_index_check::openWithoutPassword()
+{
+	Database.close();
+	pwdialog->expect("", pw_cancel);
+	Database.open(dbFile);
+}
+
+bool test_service_index_check::shareRoot(const QString &index,
+		const QString &table)
+{
+	bool ok;
+	/* closed first: the VACUUM of a closing program would give every
+	 * index a page of its own again */
+	Database.close();
+	{
+		QSqlDatabase db = QSqlDatabase::addDatabase("QSQLITE",
+							"raw");
+		db.setDatabaseName(dbFile);
+		ok = db.open() && sql("PRAGMA writable_schema=ON", db) &&
+			sql(QString("UPDATE sqlite_master SET rootpage=(SELECT "
+				"rootpage FROM sqlite_master WHERE name='%1') "
+				"WHERE name='%2'").arg(table, index), db);
+	}
+	QSqlDatabase::removeDatabase("raw");
+	return ok;
+}
+
+bool test_service_index_check::swapKeyIndex()
+{
+	db_key *keys = Database.model<db_key>();
+	for (const char *name : { "one", "two" })
+		if (!keys->newKey(keyjob("EC:prime256v1"), name))
+			return false;
+	QSqlQuery q("SELECT item FROM private_keys ORDER BY item");
+	QStringList items;
+	while (q.next())
+		items << q.value(0).toString();
+	q.finish();
+	return items.size() == 2 && lyingIndex("i_private_keys_item",
+		"private_keys", QString("(CASE item WHEN %1 THEN %2 WHEN %2 "
+		"THEN %1 ELSE item END)").arg(items[0], items[1]), "(item)");
+}
+
+void test_service_index_check::noRepairWithout_data()
+{
+	QTest::addColumn<QString>("why");
+
+	QTest::newRow("the password") << "password";
+	QTest::newRow("leave: an audit check") << "audit";
+	QTest::newRow("the write lock") << "held";
+}
+
+/* Nothing is repaired and no entry says so */
+void test_service_index_check::noRepairWithout()
+{
+	QFETCH(QString, why);
+	QVERIFY(lyingRevocations());
+	Database.close();
+	auto hash = [this]() {
+		QFile f(dbFile);
+		return f.open(QIODevice::ReadOnly) ?
+			QCryptographicHash::hash(f.readAll(),
+				QCryptographicHash::Sha256) : QByteArray();
+	};
+	QByteArray before = hash();
+	{
+		struct Guard {
+			~Guard() {
+				database_model::refuse_schema_upgrade = false;
+			}
+		} guard;
+		OtherWriter writer;
+		if (why == "password") {
+			pwdialog->expect("", pw_cancel);
+		} else {
+			pwdialog->expect(dbPassword);
+		}
+		if (why == "audit")
+			database_model::refuse_schema_upgrade = true;
+		if (why == "held")
+			QVERIFY(writer.start(dbFile, 30));
+		warning->takeNotices();
+		try {
+			Database.open(dbFile);
+		} catch (serviceError &err) {
+			QFAIL(CCHAR(err.code + " " + err.getString()));
+		}
+		QCOMPARE(found(), QStringList(
+				"revocations database_index_damaged"));
+		QString message = messageOf({ "revocations" });
+		QVERIFY2(message.contains("writable and while no other program")
+			&& message.contains("An audit check does not repair") ==
+				(why == "audit"), qPrintable(message));
+		QCOMPARE(reindexEntries(), 0);
+		QVERIFY(intact("revocations") != QVariant("ok"));
+		if (why == "audit") {
+			Database.close();
+			QCOMPARE(hash(), before);
+		}
+	}
+}
+
+/* The copy is taken first, the entry follows the baseline */
+void test_service_index_check::olderDatabaseIsRepaired()
+{
+	QString file = QFileInfo(dbFile).absolutePath() + "/old.xdb";
+	QString current = value("SELECT value FROM settings "
+			"WHERE key_='bxc_schema'").toString();
+	QVERIFY(loadDump("schema8-bxc3.sql", file));
+	Database.close();
+	{
+		QSqlDatabase db = QSqlDatabase::addDatabase("QSQLITE",
+							"old");
+		db.setDatabaseName(file);
+		QVERIFY(db.open());
+		QVERIFY(lyingRevocations(db));
+	}
+	QSqlDatabase::removeDatabase("old");
+	warning->takeNotices();
+	pwdialog->expect(dbPassword);
+	Database.open(file);
+	QCOMPARE(warning->takeNotices().filter("[database_reindexed]").size(),
+		1);
+	QCOMPARE(value("SELECT value FROM settings WHERE key_='bxc_schema'")
+			.toString(), current);
+	QCOMPARE(reindexEntries(), 1);
+	/* behind the baseline entries, if the upgrade wrote any */
+	QCOMPARE(value("SELECT COUNT(*) FROM audit_log WHERE action LIKE "
+		"'audit.%' AND seq > (SELECT seq FROM audit_log WHERE "
+		"action='database.reindex')").toInt(), 0);
+	QStringList copies = QDir(QFileInfo(file).absolutePath())
+			.entryList({ "old.xdb.*" }, QDir::Files)
+			.filter(".bak");
+	QCOMPARE(copies.size(), 1);
+	{
+		QSqlDatabase db = QSqlDatabase::addDatabase("QSQLITE",
+							"copy");
+		db.setDatabaseName(QFileInfo(file).absolutePath() + "/" +
+				copies[0]);
+		QVERIFY(db.open());
+		QSqlQuery q("PRAGMA integrity_check(\"revocations\")", db);
+		QVERIFY(q.next());
+		QVERIFY(q.value(0).toString() != "ok");
+	}
+	QSqlDatabase::removeDatabase("copy");
+}
+
+/* The check of the whole file fails on a collation of another program: it
+ * says nothing about a page that REINDEX freed */
+void test_service_index_check::foreignFailingCheckStopsTheRepair()
+{
+	QVERIFY(sql("CREATE TABLE other (a TEXT)"));
+	QVERIFY(sql("CREATE INDEX other_a ON other (a)"));
+	QVERIFY(sql("PRAGMA writable_schema=ON"));
+	QVERIFY(sql("UPDATE sqlite_master SET sql="
+		"'CREATE TABLE other (a TEXT COLLATE nosuch)' "
+		"WHERE name='other'"));
+	QVERIFY(sql("PRAGMA writable_schema=RESET"));
+	QVERIFY(lyingRevocations());
+	reopenDatabase();
+	QCOMPARE(found(),
+		QStringList("revocations database_index_damaged"));
+	QCOMPARE(reindexEntries(), 0);
+	QVERIFY(intact("revocations") != QVariant("ok"));
+}
+
+/* An interior page of an index of revocations names a leaf of the index of
+ * private_keys. REINDEX puts that leaf on the freelist, the checks of the
+ * tables say "ok", and the next INSERT would take it */
+void test_service_index_check::sharedPageBehindAForeignObject()
+{
+	db_key *keys = Database.model<db_key>();
+	for (int i = 0; i < 40; i++)
+		QVERIFY(keys->newKey(keyjob("EC:prime256v1"),
+				QString("key %1").arg(i)));
+	QVERIFY(sql("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 "
+		"FROM n WHERE i<250) INSERT INTO revocations (caId, serial) "
+		"SELECT 100000+i, i FROM n"));
+	/* wide entries: the rebuilt index is smaller, most freed pages stay
+	 * on the freelist */
+	QVERIFY(lyingIndex("i_revocations_caId_serial", "revocations",
+		"(caId, serial, printf('%.200c', 'x'))", "(caId, serial)"));
+	QVERIFY(sql("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 "
+		"FROM n WHERE i<3000) INSERT INTO private_keys (item, "
+		"private) SELECT 100000+i, '' FROM n"));
+	QVERIFY(sql("CREATE TABLE other (a TEXT)"));
+	QVERIFY(sql("CREATE INDEX other_a ON other (a)"));
+	QVERIFY(sql("PRAGMA writable_schema=ON"));
+	QVERIFY(sql("UPDATE sqlite_master SET sql="
+		"'CREATE TABLE other (a TEXT COLLATE nosuch)' "
+		"WHERE name='other'"));
+	QVERIFY(sql("PRAGMA writable_schema=RESET"));
+	QString before = keyRows();
+	qint64 size = value("PRAGMA page_size").toLongLong();
+	qint64 index = value("SELECT rootpage FROM sqlite_master WHERE "
+		"name='i_revocations_caId_serial'").toLongLong();
+	qint64 table = value("SELECT rootpage FROM sqlite_master WHERE "
+		"name='i_private_keys_item'").toLongLong();
+	/* closed without the VACUUM, which would rebuild the index */
+	QVERIFY(sql("PRAGMA query_only=ON"));
+	QTest::ignoreMessage(QtWarningMsg,
+		QRegularExpression("VACUUM after the writes"));
+	Database.close();
+	QFile f(dbFile);
+	QVERIFY(f.open(QIODevice::ReadWrite));
+	auto page = [&](qint64 n) {
+		f.seek((n - 1) * size);
+		return f.read(size);
+	};
+	QByteArray keyRoot = page(table), indexRoot = page(index);
+	/* both have children: 2 an interior page of an index */
+	QCOMPARE(int(keyRoot[0]), 2);
+	QCOMPARE(int(indexRoot[0]), 2);
+	/* big-endian, as SQLite writes them */
+	auto number = [](const QByteArray &data, int at, int bytes) {
+		quint32 n = 0;
+		for (int i = 0; i < bytes; i++)
+			n = n << 8 | uchar(data.at(at + i));
+		return n;
+	};
+	quint32 leaf = number(keyRoot, 8, 4);
+	/* the last cell: freed late, so neither the trunk of the freelist nor
+	 * taken for the rebuilt index */
+	int cells = number(indexRoot, 3, 2);
+	quint32 cell = number(indexRoot, 12 + 2 * (cells - 1), 2);
+	char child[4];
+	qToBigEndian<quint32>(leaf, child);
+	QVERIFY(f.seek((index - 1) * size + cell));
+	QCOMPARE(f.write(child, 4), qint64(4));
+	f.close();
+
+	openDatabase();
+	QCOMPARE(reindexEntries(), 0);
+	QVERIFY(Database.model<db_key>()->newKey(keyjob("EC:prime256v1"),
+			"later"));
+	QVERIFY(keyRows().startsWith(before));
+}
+
+/* An I/O error ends the transaction: nothing is rebuilt outside of it */
+void test_service_index_check::ioErrorStopsTheRepair()
+{
+	QVERIFY(Database.model<db_key>()->newKey(keyjob("EC:prime256v1"),
+			"one"));
+	QVERIFY(lyingIndex("i_items_stamp", "items", "(name)", "(stamp)"));
+	/* at the opening and under the write lock */
+	TestSeams::failCheckOf("certs", 0, 2);
+	reopenDatabase();
+	QVERIFY(Database.isOpen());
+	QVERIFY(found().contains("items database_index_damaged"));
+	QVERIFY(found().contains("certs database_index_unchecked"));
+	QCOMPARE(reindexEntries(), 0);
+	QVERIFY(intact("items") != QVariant("ok"));
+}
+
+void test_service_index_check::ioErrorStillOpens()
+{
+	QVERIFY(Database.model<db_key>()->newKey(keyjob("EC:prime256v1"),
+			"one"));
+	QVERIFY(issue("Root", nullptr));
+	QVERIFY(sql("DELETE FROM cert_index"));
+	TestSeams::failCheckOf("certs", 0, 2);
+	reopenDatabase();
+	QVERIFY(Database.isOpen());
+	QVERIFY(found().contains("certs database_index_unchecked"));
+	QVERIFY(Database.model<db_key>()->getByName("one"));
+	/* not checked counts like damaged: nothing is rewritten */
+	QCOMPARE(value("SELECT COUNT(*) FROM cert_index").toInt(), 0);
+}
+
+/* An opening with a finding commits nothing: the stamps would be written,
+ * and a trigger would run */
+void test_service_index_check::nothingIsCommittedWithAFinding()
+{
+	QVERIFY(Database.model<db_key>()->newKey(keyjob("EC:prime256v1"),
+			"one"));
+	/* after the close, whose commits would stamp the row */
+	Database.close();
+	{
+		QSqlDatabase db = QSqlDatabase::addDatabase("QSQLITE",
+							"raw");
+		db.setDatabaseName(dbFile);
+		QVERIFY(db.open());
+		QVERIFY(sql("UPDATE items SET stamp=0", db));
+		QVERIFY(sql("CREATE TRIGGER zz AFTER UPDATE ON items BEGIN "
+				"DELETE FROM private_keys; END", db));
+	}
+	QSqlDatabase::removeDatabase("raw");
+	pwdialog->expect("", pw_cancel);
+	Database.open(dbFile);
+	QCOMPARE(value("SELECT MAX(stamp) FROM items").toInt(), 0);
+	QCOMPARE(value("SELECT COUNT(*) FROM private_keys").toInt(), 1);
+}
+
+/* A damaged index of the stamps: the database opens, and later commits
+ * pass it by */
+void test_service_index_check::damagedStampIndex()
+{
+	QVERIFY(Database.model<db_key>()->newKey(keyjob("EC:prime256v1"),
+			"one"));
+	QVERIFY(shareRoot("i_items_stamp", "settings"));
+	openWithoutPassword();
+	QVERIFY(!found().isEmpty());
+	Transaction;
+	TransThrow();
+	TransCommitThrow();
+}
+
+/* A deletion through the index would remove the row of the other key */
+void test_service_index_check::deletionWithALyingIndex()
+{
+	QVERIFY(swapKeyIndex());
+	QString before = keyRows();
+	db_key *keys = Database.model<db_key>();
+	pki_key *one = dynamic_cast<pki_key *>(keys->getByName("one"));
+	QVERIFY(one);
+	QString code;
+	try {
+		keys->deleteItems(ctx, { one });
+	} catch (serviceError &err) {
+		code = err.code;
+	}
+	QCOMPARE(code, QString("database_index_damaged"));
+	QCOMPARE(keyRows(), before);
+}
+
+/* Without a repair an export reads each key from its own row */
+void test_service_index_check::keysAreReadFromTheirOwnRows()
+{
+	QVERIFY(swapKeyIndex());
+	QVERIFY(duplicates());
+	reopenDatabase();
+	QVERIFY(found().contains("private_keys database_index_damaged"));
+	for (const char *name : { "one", "two" }) {
+		pki_evp *key = dynamic_cast<pki_evp *>(
+				Database.model<db_key>()->getByName(name));
+		QVERIFY(key);
+		EVP_PKEY *clear = key->decryptKey();
+		QVERIFY(clear);
+		QCOMPARE(EVP_PKEY_eq(clear, key->getPubKey()), 1);
+		EVP_PKEY_free(clear);
+	}
+}
+
+/* A change of one template through the index would be written to the other */
+void test_service_index_check::changeGoesToItsOwnRow()
+{
+	db_temp *temps = Database.model<db_temp>();
+	TemplateSpec one, two;
+	one.name = "one";
+	two.name = "two";
+	pki_temp *first = temps->newTemplate(ctx, one);
+	pki_temp *second = temps->newTemplate(ctx, two);
+	QVERIFY(first && second);
+	QString a = first->getSqlItemId().toString();
+	QString b = second->getSqlItemId().toString();
+	QString other = "SELECT template FROM templates NOT INDEXED "
+			"WHERE item=" + b;
+	QString before = value(other).toString();
+	QVERIFY(lyingIndex("i_templates_item", "templates",
+		QString("(CASE item WHEN %1 THEN %2 WHEN %2 THEN %1 ELSE item "
+			"END)").arg(a, b), "(item)"));
+	QVERIFY(duplicates());
+	reopenDatabase();
+	temps = Database.model<db_temp>();
+	first = dynamic_cast<pki_temp *>(temps->getByName("one"));
+	QVERIFY(first);
+	one.comment = "changed";
+	one.subject.addEntryByNid(NID_commonName, "changed");
+	temps->updateTemplate(ctx, first, one);
+	QCOMPARE(value(other).toString(), before);
+}
+
+/* A damaged file is not rewritten by the VACUUM of a closing program */
+void test_service_index_check::noVacuumWithAProblem()
+{
+	QVERIFY(duplicates());
+	reopenDatabase();
+	QVERIFY(Database.model<db_key>()->newKey(keyjob("EC:prime256v1"),
+			"one"));
+	/* a VACUUM counts it up */
+	int before = value("PRAGMA schema_version").toInt();
+	reopenDatabase();
+	QCOMPARE(value("PRAGMA schema_version").toInt(), before);
 }
 
 void test_service_index_check::dumpsAreClean_data()

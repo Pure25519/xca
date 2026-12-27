@@ -7,6 +7,7 @@
 
 
 #include "db_key.h"
+#include "index_check.h"
 #include "database_model.h"
 #include "pki_evp.h"
 
@@ -112,7 +113,8 @@ void db_key::inToCont(pki_base *pki)
 		"SELECT item FROM x509super WHERE pkey IS NULL AND key_hash=?",
 		QList<QVariant>() << QVariant(hash));
 	XSqlQuery q;
-	SQL_PREPARE(q, "UPDATE x509super SET pkey=? WHERE item=?");
+	SQL_PREPARE(q, "UPDATE x509super" + IndexCheck::avoidIndex() +
+			" SET pkey=? WHERE item=?");
 	q.bindValue(0, key->getSqlItemId());
 	foreach(pki_x509super *x509s, items) {
 		if (!x509s->compareRefKey(key))
@@ -162,7 +164,9 @@ pki_key *db_key::insertKey(pki_key *lkey, pki_key *oldkey)
 			.arg(oldkey->getInsertionDate().toPretty())
 			.arg(lkey->getIntName()));
 		lkey->setIntName(oldkey->getIntName());
-		/* part of the import, which audits it (outcome completed) */
+		/* part of the import, which audits it (outcome completed).
+		 * A deletion, as deleteItems() (BTD-372) */
+		IndexCheck::refuse(XSqlQuery::programTables());
 		removeItem(oldkey);
 	}
 	return dynamic_cast<pki_key *>(insertPKI(lkey));

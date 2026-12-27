@@ -357,10 +357,37 @@ config "{ \"address\": \"127.0.0.1\", \"port\": $((PORT + 3)) }" listen/port $((
 rc=0
 timeout -s KILL 30 "$SERVER" --config "$WORK/third.json" > "$WORK/third.out" 2> "$WORK/third.err" || rc=$?
 [ "$rc" -ne 0 ] && [ "$rc" -ne 137 ] || fail "a server with a damaged index: exit $rc"
-grep -q database_index_damaged "$WORK/third.err" && grep -q revocations "$WORK/third.err" ||
+grep '"code":"database_index_damaged"' "$WORK/third.err" | grep -q revocations ||
     fail "a server with a damaged index: $(cat "$WORK/third.err")"
 ok "15. no server on a database with a damaged index"
 stop
+
+# 16. a damaged index that REINDEX repairs: the server repairs like any other
+# opening and starts (BTD-372)
+"$BXC_PKI" init --db "$WORK/fourth.xdb" --password env:XCA_SERVER_DB_PASSWORD \
+    --cn "Fourth CA" --validity P1Y > "$WORK/init4.json" 2> "$WORK/init4.err" ||
+    die "bxc-pki init of the fourth database: $(cat "$WORK/init4.err")"
+"$SQL_EXEC" "$WORK/fourth.xdb" \
+    -c "INSERT INTO revocations (caId, serial, reasonBit) VALUES (1, '0A', 0)" \
+    -c "DROP INDEX i_revocations_caId_serial" \
+    -c "CREATE INDEX i_revocations_caId_serial ON revocations (caId, reasonBit)" \
+    -c "PRAGMA writable_schema=ON" \
+    -c "UPDATE sqlite_master SET sql='CREATE INDEX i_revocations_caId_serial ON revocations (caId, serial)' WHERE name='i_revocations_caId_serial'" \
+    || die "sql_exec"
+config "{ \"address\": \"127.0.0.1\", \"port\": $((PORT + 5)) }" listen/port $((PORT + 4)) \
+    database/path "$(xs_str "$WORK/fourth.xdb")" > "$WORK/fourth.json" || die "no configuration"
+"$SERVER" --config "$WORK/fourth.json" > "$WORK/fourth.out" 2> "$WORK/fourth.err" &
+PID=$!
+for _ in $(seq 1 100); do
+    grep -q database_reindexed "$WORK/fourth.err" && break
+    kill -0 "$PID" 2> /dev/null || break
+    sleep 0.1
+done
+sleep 1
+kill -0 "$PID" 2> /dev/null && grep -q database_reindexed "$WORK/fourth.err" ||
+    fail "a server on a repairable database: $(cat "$WORK/fourth.err")"
+stop
+ok "16. a damaged index is repaired at the start"
 
 # 9. the database is locked at the start
 hold EXCLUSIVE 9

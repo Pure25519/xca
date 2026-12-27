@@ -8,6 +8,7 @@
 #include <QHash>
 #include <QSet>
 #include "db_base.h"
+#include "index_check.h"
 #include "ca_urls.h"
 #include "database_model.h"
 #include "issuer_state.h"
@@ -768,7 +769,8 @@ void db_base::writeNameComment(pki_base *pki)
 {
 	XSqlQuery q;
 
-	SQL_PREPARE(q, "UPDATE items SET name=?, comment=? WHERE id=?");
+	SQL_PREPARE(q, "UPDATE items" + IndexCheck::avoidIndex() +
+			" SET name=?, comment=? WHERE id=?");
 	q.bindValue(0, pki->getIntName());
 	q.bindValue(1, pki->getComment());
 	q.bindValue(2, pki->getSqlItemId());
@@ -932,6 +934,9 @@ DeleteResult db_base::deleteItems(const ServiceContext &ctx,
 				throw serviceError("missing_object",
 					tr("The item is not in the database"));
 		}
+		/* a deletion through a damaged index removes the row of
+		 * another item (BTD-372) */
+		IndexCheck::refuse(XSqlQuery::programTables());
 		/* After every check, so a rejected call never touches the
 		 * token, and before the transaction: the question and the
 		 * login of the token run while no database lock is held
