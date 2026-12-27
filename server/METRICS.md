@@ -23,7 +23,7 @@ It answers from before the database is opened until `server.stop` is written and
 - the database is open, the TLS listener is bound and the server is not stopping;
 - a job on the database worker takes and gives back the write lock that an audit entry needs, within `min(limits.job_timeout_s, 2)` seconds;
 - the database is not read-only;
-- every item of the database could be loaded (BTD-371);
+- no read of the items stopped with an SQL error (see `doc/audit-checkpoints.md`);
 - if the last audit entry of the server was lost in the database, also because the transaction around it failed, that job could also commit a write (which leaves nothing behind).
 
 While another process holds the database lock, or the worker is busy, the answer is not ready. The job waits for that lock for one second, so it does not keep the worker from the requests.

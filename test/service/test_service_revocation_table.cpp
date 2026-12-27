@@ -32,6 +32,7 @@
 #include "lib/pki_crl.h"
 #include "lib/pki_evp.h"
 #include "lib/pki_x509.h"
+#include "lib/policy.h"
 #include "lib/profile_store.h"
 #include "ServiceTestCase.h"
 
@@ -565,9 +566,11 @@ void test_service_revocation_table::failingReadOfDecidingReaders()
 			return;
 		}
 	} else if (reader == "caSet") {
+		/* markerCurrent() reads the certificates for the CA set
+		 * only, so no later reader reports instead of it */
 		pki_x509 *twin = issue("Root", nullptr);
 		QVERIFY(failingCertificates("ca", twin));
-		code = errorCode([this] { IssuerState::heal(ctx); });
+		code = errorCode([] { IssuerState::markerCurrent(nullptr); });
 	} else if (reader == "revokedElsewhere") {
 		pki_x509 *bob = issue("bob", ca);
 		pki_x509 *twin = issue("Root", nullptr, ca->getRefKey());
@@ -589,28 +592,39 @@ void test_service_revocation_table::failingReadOfDecidingReaders()
 		certs()->reloadContainer(QList<enum pki_type>() << x509);
 		QVERIFY(database_model::load_incomplete);
 		return;
+	} else if (reader == "policy remove") {
+		ProfileStore::create(ctx, "policy",
+				QJsonDocument::fromJson(uniquePolicy).object());
+		QVERIFY(sql(QString("CREATE TEMP VIEW issued_profiles "
+			"AS SELECT 'x' || n || %1 AS policy_names "
+			"FROM (SELECT 1 AS n UNION ALL SELECT 2)")
+			.arg(fault)));
+		code = errorCode([this] {
+			ProfileStore::remove(ctx, "policy", "unique", 1);
+		});
 	} else if (reader.startsWith("policy ")) {
-		QJsonObject doc = QJsonDocument::fromJson(uniquePolicy).object();
-		ProfileStore::create(ctx, "policy", doc);
-		ProfileStore::assign(ctx, ca, "policy", "unique");
-		if (reader == "policy remove") {
-			QVERIFY(sql(QString("CREATE TEMP VIEW issued_profiles "
-				"AS SELECT 'x' || n || %1 AS policy_names "
-				"FROM (SELECT 1 AS n UNION ALL SELECT 2)")
-				.arg(fault)));
-			code = errorCode([this] {
-				ProfileStore::remove(ctx, "policy", "unique", 1);
-			});
-		} else {
-			pki_x509 *bob = issue("bob", ca);
-			revoke(bob);
-			if (reader == "policy revocations")
-				QVERIFY(failingRevocations(
-						bob->getSerial().toHex()));
-			else
-				QVERIFY(failingCertificates("cert", bob));
-			code = errorCode([this, ca] { issue("carol", ca); });
-		}
+		/* the check alone: an issuance reads the same tables again
+		 * and would report instead of it */
+		revoke(issue("carol", ca));
+		pki_x509 *bob = issue("bob", ca);
+		revoke(bob);
+		Policy policy = Policy::fromJson(
+			QJsonDocument::fromJson(uniquePolicy).object());
+		IssuanceSpec spec;
+		spec.signer = ca;
+		spec.predecessor = alice;
+		auto check = [&] { policy.check(spec, alice, { ca }); };
+		QCOMPARE(errorCode(check), QString("no error"));
+		if (reader == "policy revocations")
+			/* a column the check reads, in the second row */
+			QVERIFY(sql(QString("CREATE TEMP VIEW revocations "
+				"AS SELECT caId, CASE WHEN serial='%1' THEN %2 "
+				"ELSE serial END AS serial, date, invaldate, "
+				"crlNo, reasonBit FROM main.revocations")
+				.arg(bob->getSerial().toHex()).arg(overflow)));
+		else
+			QVERIFY(failingCertificates("cert", bob));
+		code = errorCode(check);
 	} else if (reader == "profile update") {
 		QFile f(SERVICE_TEST_DATA "/profiles/generic/xca-tls-client.json");
 		QVERIFY(f.open(QIODevice::ReadOnly));

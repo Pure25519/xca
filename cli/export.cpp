@@ -392,9 +392,8 @@ static pki_crl *trustListCrl(CommandContext &ctx, pki_x509 *ca,
 	bool canIssue = key && !key->isPubKey() && !o.has("no-reissue");
 	QString trigger;
 
-	/* of a damaged table no CRL is known to be complete. Only here, where
-	 * a stored CRL is handed out: sign and renew ask lacksEntries() too,
-	 * and a damaged row refuses no certificate (BTD-371) */
+	/* a damaged revocation row: see doc/audit-checkpoints.md. Checked
+	 * here, not in lacksEntries(), which sign and renew ask too */
 	bool lacks = false;
 	if (crl) {
 		try {

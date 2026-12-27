@@ -87,6 +87,9 @@ foreach(damage "caId = caId + 0.25" "caId = CAST(caId AS BLOB)"
       --out "${WORK}" --force)
   bxc("crl --plan: ${damage}" 1 crl --ca "Root" --db "${DB}" ${PW} --plan)
   expect_error("crl --plan: ${damage}" database_damaged)
+  bxc("init --plan: ${damage}" 1 init --db "${DB}" ${PW} --cn "New Root"
+      --key ec-p256 --plan)
+  expect_error("init --plan: ${damage}" database_damaged)
   # a damaged row refuses CRLs, never a new certificate: the stored CRL of
   # the CA is not due
   bxc("sign: ${damage}" 0 sign carol --db "${DB}" ${PW} --ca "Root")

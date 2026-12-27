@@ -287,12 +287,17 @@ policies, profiles, assignments, settings and certificates are not reported.
 
 The revocations are read from the table itself, not through an index (BTD-371). A row that XCA cannot
 have written (`caId` not an integer, or `serial` not a hexadecimal text with an optional minus sign)
-is a mismatch of the field `row`, and no CRL of any CA of the database is created while it exists
-(`database_damaged`): nobody can tell which CA it belongs to. Certificates are still signed, unless a
-CRL of the CA is due: `bxc-pki sign` and `renew` issue it in the same transaction and fail with it.
-Repair the database or restore a backup. When items of a database cannot be loaded at all, XCA and
-`bxc-pki` still open it, so that keys can be exported, but nothing is signed and no certificate or
-CRL is imported; `xca-server` does not start on it.
+is a mismatch of the field `row`. While it exists no CRL is created and no stored CRL is handed out
+in a trust list (`database_damaged`). A command that has to create a CRL (`init`, `bootstrap`,
+`revoke`, `crl`, or `sign` and `renew` when the CRL is due or lacks an entry) fails as a whole;
+otherwise certificates are still issued. Repair the database or restore a backup.
+
+When a read of the items stops with an SQL error, XCA reports it and signs no certificate, request or
+CRL until the database is opened again; audit checkpoints are still signed. A row that only does not
+decode is left out and reported (BTD-95); that is no load failure.
+
+Known limit until BTD-372: a certificate whose own revocation row is damaged is shown as not revoked,
+and its renewal with the same key is not refused.
 
 Remaining limits, for someone who can write the database file (the pins of the next section find the
 first three):

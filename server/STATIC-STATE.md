@@ -46,7 +46,7 @@ Constants (`static const`, `constexpr`, the action names of `AuditLog`) are immu
 |---|---|---|
 | `Database` (`xca_db`) | `lib/database_model.cpp` | worker only: opened, used and closed on the worker |
 | `Store` (`pki_lookup`) | `lib/pki_base.cpp` | worker only |
-| `database_model::open_without_password`, `refuse_schema_upgrade`, `read_only`, `token_libraries`, `load_incomplete`, the file-scope `unreportedLoadFailure` | `lib/database_model.h` | worker only |
+| `database_model::open_without_password`, `refuse_schema_upgrade`, `read_only`, `token_libraries`, `load_incomplete`, the file-scope `unreportedLoadFailure` | `lib/database_model.h`, `lib/database_model.cpp` | worker only |
 | `ServiceContext::processChannel`, `processPasswordVerified` | `lib/audit.h` | worker only: set to `rest` and by the open on the worker; the request threads build no `ServiceContext`, the job does |
 | `AuditFailureCapture::current`, `checkpointNotices`, `failedCheckpointHead`, `lostEntries` | `lib/audit.*` | worker only |
 | `skippedRows` | `lib/db_base.cpp` | worker only |
