@@ -693,13 +693,14 @@ void test_service_crl_settings::notLoadedIsNotDamaged()
 /* The certificate in use may be the one that does not decode */
 void test_service_crl_settings::unreadableHeirOfAnExpiredOne()
 {
-	QDateTime end = now().addSecs(4);
+	/* time enough for a slow machine to create all three */
+	QDateTime end = now().addSecs(10);
 	pki_x509 *ca = issue("Old CA", nullptr, end);
 	QVERIFY(ca);
 	QVERIFY(crlAt(ca, now().addDays(-6)));
 	pki_x509 *nu = renew(ca);
 	QVERIFY(nu);
-	QTRY_VERIFY_WITH_TIMEOUT(now() > end, 10000);
+	QTRY_VERIFY_WITH_TIMEOUT(now() > end, 20000);
 	QCOMPARE(CrlPolicy::check(ca, now()).state, CrlCheck::due);
 
 	const QVariant nid = nu->getSqlItemId();

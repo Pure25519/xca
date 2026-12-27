@@ -346,7 +346,7 @@ database, so the command then ends with `database_in_use`.
 | `not_due` | nothing to do, nothing written |
 | `already_issued` | another process issued one after this one read the database |
 | `skipped` | `no_private_signing_key`, `issuer_expired`, or `crl_missing`: a CA without any CRL never gets its first one automatically, because an imported CA may have CRLs with higher numbers elsewhere. `crl --ca` issues it |
-| `failed` | `code` says why, e.g. `clock_behind`, `crl_settings_invalid`, `database_damaged` or a wrong key password; warning `crl_not_issued` and a failure entry `crl.generate` (one for all CAs when a damaged row of the revocations is the reason, none for a certificate that does not decode: the opening writes `database.rows_skipped`) |
+| `failed` | `code` says why, e.g. `clock_behind`, `crl_settings_invalid`, `database_damaged` or a wrong key password; warning `crl_not_issued` and a failure entry `crl.generate` (one for all CAs when a damaged row of the revocations is the reason, none for a certificate that does not decode when no other one of the CA can be read: the opening writes `database.rows_skipped`) |
 
 - A damaged row in the table of revocations (`database_damaged`) fails every CA that has a CRL and a key,
   due or not: no CRL can be issued, and the row may be the revocation that the latest one lacks. A CA whose
