@@ -631,9 +631,12 @@ void test_service_crl_settings::damagedCrlDays()
 	QVERIFY(ca);
 	sql("UPDATE authority SET crlDays=? WHERE item=?",
 		{ value, ca->getSqlItemId() });
-	ca->setCrlDays(0);
 	int entries = settingEntries().size();
-	CrlPolicy::adoptOld();
+	/* as every opening reads it: 0 days in memory for a text */
+	reopenDatabase();
+	ca = dynamic_cast<pki_x509 *>(
+			Database.model<db_x509>()->getByName("Text CA"));
+	QVERIFY(ca);
 	QVERIFY(issuerRow(ca).isEmpty());
 	QCOMPARE(settingEntries().size(), entries);
 	QCOMPARE(code([&]() { CrlPolicy::of(ca); }),

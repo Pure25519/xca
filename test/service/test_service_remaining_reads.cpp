@@ -19,6 +19,7 @@
 #include "lib/audit.h"
 #include "lib/audit_key.h"
 #include "lib/ca_urls.h"
+#include "lib/crl_policy.h"
 #include "lib/database_model.h"
 #include "lib/db_key.h"
 #include "lib/db_x509.h"
@@ -92,6 +93,7 @@ class test_service_remaining_reads : public ServiceTestCase
 	void schemaValue();
 	void bxcSchemaAtOpening();
 	void caUrlsRows();
+	void crlSettingsRow();
 	void healMarker();
 	void optionflags();
 	void passwordHash();
@@ -273,6 +275,24 @@ void test_service_remaining_reads::caUrlsRows()
 		TransCommitThrow();
 	});
 	QVERIFY2(code != "no error" || settingsRows(key) == 0, CCHAR(code));
+}
+
+/* Not the defaults, and a change goes to the row that is there (BTD-355) */
+void test_service_remaining_reads::crlSettingsRow()
+{
+	pki_x509 *ca = issue("Root", nullptr);
+	CrlPolicy p;
+	p.validity = IsoDuration::parse("P30D");
+	p.store(ctx, ca);
+	QString key = value("SELECT key_ FROM settings WHERE key_ LIKE "
+			"'crlset%'").toString();
+	QVERIFY(!key.isEmpty());
+	QVERIFY(emptyIndexes("settings"));
+	QCOMPARE(CrlPolicy::of(ca).wholeDays(), 30);
+	p.validity = IsoDuration::parse("P40D");
+	p.store(ctx, ca);
+	QCOMPARE(CrlPolicy::of(ca).wholeDays(), 40);
+	QCOMPARE(settingsRows(key), 1LL);
 }
 
 void test_service_remaining_reads::healMarker()

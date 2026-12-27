@@ -157,7 +157,6 @@ class test_service_index_check : public ServiceTestCase
 	void importedCrlFindsAHiddenCa();
 	void crlDaysGoToTheirOwnCa();
 	void oldCrlSettingsStayWithAProblem();
-	void crlSettingsAreReadFromTheTable();
 	void everyDeletionIsRefused_data();
 	void everyDeletionIsRefused();
 	void replacingAKeyIsRefused();
@@ -1500,25 +1499,6 @@ void test_service_index_check::oldCrlSettingsStayWithAProblem()
 	QCOMPARE(value(rows).toInt(), 0);
 	QCOMPARE(value("SELECT COUNT(*) FROM audit_log NOT INDEXED WHERE "
 			"action='ca.crl_settings'").toInt(), 0);
-}
-
-/* An index of settings that lacks the row: not the defaults, and a change
- * goes to the row that is there */
-void test_service_index_check::crlSettingsAreReadFromTheTable()
-{
-	const QString rows = "SELECT COUNT(*) FROM settings NOT INDEXED WHERE "
-			"key_ LIKE 'crlset%'";
-	pki_x509 *one = issue("One", nullptr);
-	CrlPolicy p;
-	p.validity = IsoDuration::parse("P30D");
-	p.store(ctx, one);
-	QCOMPARE(value(rows).toInt(), 1);
-	QVERIFY(hiddenRow("settings", "key_", "key_ NOT LIKE 'crlset%'"));
-	QCOMPARE(CrlPolicy::of(one).wholeDays(), 30);
-	p.validity = IsoDuration::parse("P40D");
-	p.store(ctx, one);
-	QCOMPARE(CrlPolicy::of(one).wholeDays(), 40);
-	QCOMPARE(value(rows).toInt(), 1);
 }
 
 void test_service_index_check::everyDeletionIsRefused_data()
