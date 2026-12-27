@@ -303,7 +303,8 @@ is a mismatch of the field `row`. While it exists (BTD-372):
 
 A command that has to create a CRL (`init`, `bootstrap`, `revoke`, `crl`, or `sign` and `renew` when
 the CRL is due or lacks an entry) fails as a whole; otherwise certificates are still issued.
-`crl --if-due` reports the error for every CA that has a CRL and a key, due or not.
+`crl --if-due` reports the error for every CA that has a CRL and a key, due or not, also with a damaged
+index or a trigger (below).
 
 Repair: close the database and stop `xca-server` first, and open it again afterwards: an index made
 before that shows the state of the last opening. Restore a backup. Without one, revoke the certificate again in XCA (this writes a new row)

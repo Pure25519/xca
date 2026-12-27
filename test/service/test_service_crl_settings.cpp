@@ -551,7 +551,6 @@ void test_service_crl_settings::goneWithTheLastGeneration()
 	QCOMPARE(validity(another), QString("P7D"));
 }
 
-/* a new key is a new issuer; its CRLs are to be issued like the old ones */
 /* Not taken over, because the newest one is damaged: it must not stay for the
  * next CA with the item id, and the entry says what is gone */
 void test_service_crl_settings::goneWithItsGeneration()
@@ -718,6 +717,7 @@ void test_service_crl_settings::unreadableHeirOfAnExpiredOne()
 	QCOMPARE(damaged.code, QString("database_damaged"));
 }
 
+/* a new key is a new issuer; its CRLs are to be issued like the old ones */
 void test_service_crl_settings::rekeyCopiesThem()
 {
 	pki_x509 *ca = issue("Rekey CA"), *plain = issue("Plain CA");

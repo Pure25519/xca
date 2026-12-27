@@ -312,6 +312,11 @@ released certificateHold may come back. Commands that only read write nothing an
   and size budget; what it changes there is not used by this version and goes without a trace
   with the next change of the settings or with that certificate. A `crlDays` that is no number, or too large a
   one, counts as damaged, like a row.
+- The issuer id does not use the names of `oids.txt` (BTD-355). For a CA whose name has an attribute type that
+  only `oids.txt` names, the id is another one than in earlier builds: set its URLs again with `ca-urls` (until
+  then `sign` warns with `no_cdp`) and save saved queries with that CA again.
+- `bootstrap` replaces an invalid setting with the values of the file (warning `crl_settings_invalid`); a file
+  without `validity`, `reissue_fraction` and `size_budget` for that CA is refused.
 - The row is read fail-closed
   (BTD-211): broken JSON, no object, an unknown or missing member, another issuer, a validity that the option
   would refuse, a fraction outside (0, 1/2) or a size budget below 512 or not whole is
@@ -319,7 +324,8 @@ released certificateHold may come back. Commands that only read write nothing an
   that reads the setting (`crl`, `revoke`, `sign`, the trust list). Giving all three `--crl-*`
   options does not read the row, so `crl` with all three replaces an invalid one
   (`discarded_settings` is `invalid` then). `xca --crlgen` refuses such a CA, too; the dialogs of the GUI
-  show the error before they open with a fallback for the days, and "CA Properties" does not store them. A re-key is not
+  show the error before they open with a fallback for the days, and "CA Properties" stores nothing
+  then, not even another template. A re-key is not
   stopped: the new CA has the defaults, warning `crl_settings_not_inherited`. A CA without
   the row has the defaults. Per export target the same
   options plus `--trust-list-budget` and `--on-budget-exceeded` override them for one export
@@ -335,12 +341,14 @@ database, so the command then ends with `database_in_use`.
   several certificates of one CA the one that ends last and may sign CRLs signs. Not together with
   `--this-update`, `--allow-stale-crl`, `--hash`, `--out` or the `--crl-*` settings.
 - Revocations that a faulty version lost are restored before the check, as by every command that writes
-  (see Revocations of an issuer); `--plan` warns with `revocations_incomplete` instead.
+  (see Revocations of an issuer); `--plan` warns with `revocations_incomplete` instead. Without the password
+  of the database, or while it is damaged, they cannot be restored: the same warning and exit code 1, because
+  a CA shown as `not_due` may lack a revocation. Give a scheduled job the password.
 - Each CA has a transaction of its own: one that fails leaves the others alone.
 - `crl_checks` of the result has one entry per CA: `ca_id`, `ca_name`, `result`, `reason`, for a CA with a
   CRL `crl_id`, `next_update` and `reissue_at` (of the new one, if issued), and `code` and `detail` where
   something is wrong. `already_issued` has none of the three, and `reissue_at` is only there when the check got as
-  far as comparing it (not with `skipped`, `clock_behind`, `crl_settings_invalid` or `database_damaged`). `crls` and `objects` list the new CRLs as usual.
+  far as comparing it (only with `issued`, `would_issue`, `not_due` and a due CRL that `failed` while it was issued). `crls` and `objects` list the new CRLs as usual.
 
 | `result` | Meaning |
 |---|---|
@@ -348,15 +356,17 @@ database, so the command then ends with `database_in_use`.
 | `not_due` | nothing to do, nothing written |
 | `already_issued` | another process issued one after this one read the database |
 | `skipped` | `no_private_signing_key`, `issuer_expired`, or `crl_missing`: a CA without any CRL never gets its first one automatically, because an imported CA may have CRLs with higher numbers elsewhere. `crl --ca` issues it |
-| `failed` | `code` says why, e.g. `clock_behind`, `crl_settings_invalid`, `database_damaged`, `database_index_damaged` (a due CRL only: what is due is read without the indexes) or a wrong key password; warning `crl_not_issued` and a failure entry `crl.generate` (one for all CAs when a damaged row of the revocations is the reason, none for a certificate that does not decode when no other one of the CA can be read: the opening writes `database.rows_skipped`) |
+| `failed` | `code` says why, e.g. `clock_behind`, `crl_settings_invalid`, `database_damaged`, `database_index_damaged` or a wrong key password; warning `crl_not_issued` and a failure entry `crl.generate` (one for all CAs when a damaged row of the revocations or a damaged index is the reason, none for a certificate that does not decode when no other one of the CA can be read: the opening writes `database.rows_skipped`) |
 
-- A damaged row in the table of revocations (`database_damaged`) fails every CA that has a CRL and a key,
+- A damaged row in the table of revocations (`database_damaged`), a trigger or an index that the opening could
+  not repair (`database_index_damaged`, `database_index_unchecked`) fails every CA that has a CRL and a key,
   due or not: no CRL can be issued, and the row may be the revocation that the latest one lacks. A CA whose
   key, only CRL or only certificate is in the database but does not decode fails with the same code. (One
   whose readable certificates are all expired counts as such a CA while another one of it does not decode; an
   expired one, or one without a private key, whose CRL does not decode stays `skipped`.) When reading the items stopped with an error of the database the command ends with that error
   before it looks at any CA. Repair the database or restore a backup.
-- Exit code 0: nothing was due, or every due CRL was issued. 1: at least one CA `failed`; with `--ca`
+- Exit code 0: nothing was due, or every due CRL was issued. 1: at least one CA `failed`, or the revocations
+  are incomplete and cannot be restored; with `--ca`
   also when that CA was `skipped`. The result document is printed in both cases.
 - `clock_behind`: the latest CRL is dated more than 5 minutes after the clock of this computer. Correct the
   clock. If the CRL was issued while the clock was ahead, `crl --ca <ca>` issues one of now; it has the

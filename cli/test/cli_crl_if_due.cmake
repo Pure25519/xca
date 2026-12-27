@@ -267,7 +267,7 @@ foreach(i RANGE ${last})
 endforeach()
 number(Due n)
 time_ago(limit 432000 +)    # the CRL of 57 h ago ends before, a new one after
-if(NOT codes MATCHES "exit=1" OR NOT entry STREQUAL "failed|${latest}" OR
+if(NOT codes MATCHES "exit=1[^0-9]" OR NOT entry STREQUAL "failed|${latest}" OR
    NOT next STRLESS limit OR NOT n EQUAL n1)
   fail("failed commit: ${codes} '${entry}' (latest ${latest}), next_update ${next}, number ${n1} -> ${n}")
 endif()
@@ -294,6 +294,28 @@ math(EXPR want "${n1} + 1")
 if(NOT codes MATCHES "a=0" OR NOT codes MATCHES "b=0" OR NOT n2 EQUAL want)
   fail("two runs: ${codes}, number ${n1} -> ${n2}")
 endif()
+
+# --- the settings are damaged after the check ----------------------------------------------------
+bxc("Due for the settings" 0 crl --ca Due --db "${DB}" ${PW} --this-update ${OLD}
+    --allow-stale-crl)
+number(Due n1)
+crl_settings_key(Due key)
+execute_process(COMMAND sh -c "BXC_PKI_DUE_WAIT='${WORK}/wait' '${BXC_PKI_FAULTS}' crl --if-due --db '${DB}' --password env:BXC_DB_PW >s.out 2>s.err & p=$!; i=0; while [ ! -e wait ] && [ $i -lt ${T60} ]; do sleep 1; i=$((i+1)); done; '${SQL_EXEC}' '${DB}' -c \"INSERT INTO settings (key_, value) VALUES ('${key}', '[]')\"; echo sql=$?; rm wait; wait $p; echo exit=$?"
+  WORKING_DIRECTORY "${WORK}" OUTPUT_VARIABLE codes ERROR_VARIABLE e
+  TIMEOUT ${T120})
+file(READ "${WORK}/s.out" o)
+file(READ "${WORK}/s.err" e)
+file(APPEND "${TRANSCRIPT}" "### settings damaged (${codes})\n${o}${e}\n")
+one_doc("settings damaged" "${o}" cli-result r)
+checks("settings damaged" "${r}" "Fresh|not_due||"
+       "Due|failed|reissue_due|crl_settings_invalid" "First|not_due||")
+number(Due n2)
+if(NOT codes MATCHES "sql=0" OR NOT codes MATCHES "exit=1[^0-9]" OR
+   NOT n1 EQUAL n2)
+  fail("settings damaged: ${codes}, number ${n1} -> ${n2}")
+endif()
+sql("settings again" "DELETE FROM settings WHERE key_='${key}'")
+bxc("Due of now" 0 crl --ca Due --db "${DB}" ${PW})
 
 # --- a CRL of the future -------------------------------------------------------------------------
 fixture("an hour ahead" guicrl First 3600)
@@ -356,6 +378,16 @@ warning_codes("${r}" w)
 state(after)
 if(NOT w MATCHES "revocations_incomplete" OR NOT before STREQUAL after)
   fail("plan, incomplete: warnings '${w}', ${before} -> ${after}")
+endif()
+
+# neither can a run without the password of the database: "not due" is not all
+state(before)
+bxc("no password, incomplete" 1 crl --if-due --ca ${hid} --db "${DB}")
+one_doc("no password, incomplete" "${out}" cli-result r)
+warning_codes("${r}" w)
+state(after)
+if(NOT w MATCHES "revocations_incomplete" OR NOT before STREQUAL after)
+  fail("no password, incomplete: warnings '${w}', ${before} -> ${after}")
 endif()
 
 # --- a damaged revocation -----------------------------------------------------------------------------

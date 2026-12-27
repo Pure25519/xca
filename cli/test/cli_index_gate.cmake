@@ -46,23 +46,23 @@ sql("stored after" "${STORED}")
 if(NOT out STREQUAL before)
   fail("something was stored: ${before} -> ${out}")
 endif()
-# crl --if-due and xca --crlgen (BTD-355): what is due is read from the tables,
-# and no CRL is signed
-bxc("if-due, not due" 0 crl --if-due --db "${DB}" ${PW})
-if(NOT out MATCHES "\"result\":\"not_due\"")
-  fail("if-due, not due: ${out}")
-endif()
+# crl --if-due and xca --crlgen (BTD-355): no CRL is signed, and none is called
+# not due
+function(due_refused label)
+  bxc("${label}" 1 crl --if-due ${ARGN} --db "${DB}" ${PW})
+  if(NOT out MATCHES "\"code\":\"database_index_damaged\"" OR
+     NOT out MATCHES "\"result\":\"failed\"" OR
+     out MATCHES "not_due")
+    fail("${label}: ${out}")
+  endif()
+endfunction()
+due_refused("if-due, not due")
+due_refused("if-due, not due, plan" --plan)
 sql("missing revocation" "INSERT INTO revocations (caId, serial, date, invaldate, reasonBit) SELECT item, '0B', '20260101000000Z', '', 0 FROM certs NOT INDEXED WHERE ca=1")
 sql("stored before" "${STORED}")
 set(before "${out}")
-foreach(plan "" --plan)
-  bxc("if-due, due ${plan}" 1 crl --if-due ${plan} --db "${DB}" ${PW})
-  if(NOT out MATCHES "\"code\":\"database_index_damaged\"" OR
-     NOT out MATCHES "\"result\":\"failed\"" OR
-     NOT out MATCHES "\"reason\":\"incomplete\"")
-    fail("if-due, due ${plan}: ${out}")
-  endif()
-endforeach()
+due_refused("if-due, due")
+due_refused("if-due, due, plan" --plan)
 set(failures "SELECT COUNT(*) FROM audit_log NOT INDEXED WHERE action='crl.generate' AND result='failure' AND error_code=")
 # crlgen_refused(<code> <text>): exit code 1, one failure entry more
 function(crlgen_refused code text)
@@ -97,6 +97,7 @@ bxc("request with damage elsewhere" 0 request-cert --db "${DB}" ${PW} --cn carol
 file(COPY_FILE "${WORK}/good.xdb" "${DB}")
 sql("trigger" "CREATE TRIGGER zz AFTER INSERT ON settings BEGIN DELETE FROM revocations; END")
 refused("crl with a trigger" crl --ca "Root")
+due_refused("if-due with a trigger")
 refused("sign with a trigger" sign bob --ca "Root")
 refused("request plan with a trigger" request-cert --cn dave --key ec-p256
   --plan)

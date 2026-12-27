@@ -411,10 +411,12 @@ static void issueDue(CommandContext &ctx, const CrlCheck &c, QJsonObject &r)
 					done.remove(m);
 				return;
 			}
-			pki_crl *crl = issueCrl(ctx, c.ca, c.policy, c.reason);
+			/* another process may have changed or damaged it */
+			CrlPolicy policy = CrlPolicy::of(c.ca);
+			pki_crl *crl = issueCrl(ctx, c.ca, policy, c.reason);
 			done["crl_id"] = crl->getSqlItemId().toLongLong();
 			done["reissue_at"] = JsonReport::timestamp(a1time(
-						c.policy.reissueAt(crl)));
+						policy.reissueAt(crl)));
 			done["next_update"] = JsonReport::timestamp(
 						crl->getNextUpdate());
 		} });
@@ -520,9 +522,20 @@ static void crlIfDue(CommandContext &ctx)
 	 * commands do: complete them first (BTD-342) */
 	if (!ctx.plan)
 		runInTransaction(ctx, {});
-	else if (IssuerState::incomplete())
-		ctx.result->warning("revocations_incomplete",
-			incompleteText());
+	/* heal() restores nothing then, and "not due" would hide what the
+	 * latest CRL lacks */
+	bool restores = ServiceContext::processPasswordVerified &&
+			!IndexCheck::anyProblem();
+	if ((ctx.plan || !restores) && IssuerState::incomplete()) {
+		ctx.result->warning("revocations_incomplete", restores ?
+			incompleteText() : QObject::tr("The revocations of the "
+			"CAs are not complete and cannot be restored: a CRL "
+			"may be due that is not shown. Run the command with "
+			"the password of the database, and repair a damaged "
+			"database first"));
+		if (!restores)
+			ctx.status = exitFailure;
+	}
 	if (named) {
 		try {
 			checks << CrlPolicy::check(urlCa(o), nowSeconds());

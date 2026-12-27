@@ -148,7 +148,7 @@ class CrlPolicy
   private:
 	void write(pki_x509 *ca) const;
 	static CrlCheck check(const pki_x509 *ca, const QDateTime &now,
-			const QString &damaged);
+			const QPair<QString, QString> &refused);
 };
 
 class CrlCheck

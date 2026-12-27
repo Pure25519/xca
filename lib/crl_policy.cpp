@@ -608,19 +608,22 @@ static bool endsLater(pki_x509 *a, pki_x509 *b)
 	return (QDateTime)ea > (QDateTime)eb;
 }
 
-/* Why no CRL can be issued for any CA, or empty. The rule for a new CRL
- * passes over a damaged revocation row, and newCrl() refuses it: "not due"
- * would hide a revocation (BTD-371) */
-static QString damagedRevocations()
+/* Code and text why newCrl() signs for no CA, or empty. The rule for a new
+ * CRL passes over a damaged revocation row (BTD-371), and a trigger may have
+ * deleted one (BTD-372): "not due" would hide a revocation */
+static QPair<QString, QString> refusedForAll()
 {
 	try {
+		IndexCheck::gateCrl();
 		IssuerState::refuseDamagedRows();
 	} catch (serviceError &err) {
-		if (err.code != "database_damaged")
+		if (err.code != "database_damaged" &&
+		    err.code != "database_index_damaged" &&
+		    err.code != "database_index_unchecked")
 			throw;
-		return err.getString();
+		return { err.code, err.getString() };
 	}
-	return QString();
+	return {};
 }
 
 /* An item that is not in memory was left out on loading because its row does
@@ -691,11 +694,11 @@ static bool crlsUnreadable(const pki_x509 *ca)
 
 CrlCheck CrlPolicy::check(const pki_x509 *ca, const QDateTime &now)
 {
-	return check(ca, now, damagedRevocations());
+	return check(ca, now, refusedForAll());
 }
 
 CrlCheck CrlPolicy::check(const pki_x509 *ca, const QDateTime &now,
-			const QString &damaged)
+			const QPair<QString, QString> &refused)
 {
 	CrlCheck c;
 	c.latest = latestCrl(ca);
@@ -759,8 +762,8 @@ CrlCheck CrlPolicy::check(const pki_x509 *ca, const QDateTime &now,
 		because(err, CrlCheck::blocked);
 		return c;
 	}
-	if (c.latest && !damaged.isEmpty()) {
-		because(serviceError("database_damaged", damaged),
+	if (c.latest && !refused.first.isEmpty()) {
+		because(serviceError(refused.first, refused.second),
 			CrlCheck::blocked);
 		c.everyCa = true;
 		return c;
@@ -795,9 +798,9 @@ CrlCheck CrlPolicy::check(const pki_x509 *ca, const QDateTime &now,
 QList<CrlCheck> CrlPolicy::checkAll(const QDateTime &now)
 {
 	QList<CrlCheck> list;
-	const QString damaged = damagedRevocations();
+	const QPair<QString, QString> refused = refusedForAll();
 	for (const auto &issuer : IssuerState::issuers())
-		list << check(issuer.first, now, damaged);
+		list << check(issuer.first, now, refused);
 	std::stable_sort(list.begin(), list.end(),
 		[](const CrlCheck &a, const CrlCheck &b) {
 			if (!a.latest || !b.latest)
