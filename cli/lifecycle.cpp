@@ -426,8 +426,17 @@ static void issueDue(CommandContext &ctx, const CrlCheck &c, QJsonObject &r)
 	}
 }
 
-/* One CA; returns whether it is without the CRL it needs */
-static bool checkOne(CommandContext &ctx, const CrlCheck &c, bool named)
+static void notIssued(CommandContext &ctx, const QJsonObject &r)
+{
+	ctx.result->warning("crl_not_issued", QObject::tr(
+		"No new CRL of '%1' [%2]: %3").arg(r["ca_name"].toString(),
+			r["code"].toString(), r["detail"].toString()));
+}
+
+/* One CA; returns whether it is without the CRL it needs. audited: what
+ * has its failure entry; a damaged row blocks every CA for one reason */
+static bool checkOne(CommandContext &ctx, const CrlCheck &c, bool named,
+		QStringList *audited)
 {
 	QJsonObject r;
 	bool failed = false;
@@ -470,6 +479,11 @@ static bool checkOne(CommandContext &ctx, const CrlCheck &c, bool named)
 		r["result"] = "failed";
 		r["code"] = c.code;
 		r["detail"] = c.detail;
+		if (c.code == "database_damaged") {
+			if (audited->contains(c.detail))
+				break;
+			*audited << c.detail;
+		}
 		AuditParams params;
 		params.set("ca_id", c.ca->getSqlItemId().toLongLong());
 		if (!c.reason.isEmpty())
@@ -480,9 +494,7 @@ static bool checkOne(CommandContext &ctx, const CrlCheck &c, bool named)
 	}
 	if (r["result"].toString() == "failed") {
 		failed = true;
-		ctx.result->warning("crl_not_issued", QObject::tr(
-			"No new CRL of '%1' [%2]: %3").arg(c.ca->getIntName(),
-				r["code"].toString(), r["detail"].toString()));
+		notIssued(ctx, r);
 	}
 	ctx.result->append("crl_checks", r);
 	return failed;
@@ -493,8 +505,7 @@ static void crlIfDue(CommandContext &ctx)
 	const Options &o = ctx.opts;
 	bool named = o.has("ca");
 	QList<CrlCheck> checks;
-	/* a CA or a CRL may be among the items that are not loaded; the
-	 * failure entry as for a refused crl --ca */
+	/* a CA or a CRL may be among the items that are not loaded */
 	try {
 		database_model::refuseIncomplete();
 	} catch (serviceError &err) {
@@ -525,9 +536,26 @@ static void crlIfDue(CommandContext &ctx)
 	} else {
 		checks = CrlPolicy::checkAll(nowSeconds());
 	}
+	QStringList audited;
 	for (const CrlCheck &c : checks)
-		if (checkOne(ctx, c, named))
+		if (checkOne(ctx, c, named, &audited))
 			ctx.status = exitFailure;
+	if (named)
+		return;
+	/* no failure entry: the opening wrote database.rows_skipped */
+	for (const auto &ca : CrlPolicy::unreadableCas()) {
+		QJsonObject r;
+		r["ca_id"] = ca.first;
+		r["ca_name"] = ca.second;
+		r["result"] = "failed";
+		r["reason"] = "";
+		r["code"] = "database_damaged";
+		r["detail"] = QObject::tr("The certificate is in the database "
+			"but cannot be read");
+		notIssued(ctx, r);
+		ctx.result->append("crl_checks", r);
+		ctx.status = exitFailure;
+	}
 }
 
 /* --- revoke ------------------------------------------------------------- */

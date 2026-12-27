@@ -290,7 +290,8 @@ have written (`caId` not an integer, or `serial` not a hexadecimal text with an 
 is a mismatch of the field `row`. While it exists no CRL is created and no stored CRL is handed out
 in a trust list (`database_damaged`). A command that has to create a CRL (`init`, `bootstrap`,
 `revoke`, `crl`, or `sign` and `renew` when the CRL is due or lacks an entry) fails as a whole;
-otherwise certificates are still issued. Repair the database or restore a backup.
+otherwise certificates are still issued. `crl --if-due` reports the error for every CA that has a CRL
+and a key, due or not. Repair the database or restore a backup.
 
 When a read of the items stops with an SQL error, XCA reports it and signs no certificate, request or
 CRL until the database is opened again; audit checkpoints are still signed. A row that only does not

@@ -308,13 +308,15 @@ released certificateHold may come back. Commands that only read write nothing an
   its settings ends with `crl_settings_invalid`, and an older generation's row is not used instead.
   Giving all three options replaces them; the entry names all of them in `discarded_settings`. An older
   build that opens the database afterwards finds the validity in `crlDays` and the default fraction
-  and size budget; what it changes there is not used by this version.
+  and size budget; what it changes there is not used by this version and is overwritten without a trace
+  by the next change of the settings.
 - The row is read fail-closed
   (BTD-211): broken JSON, no object, an unknown or missing member, another issuer, a validity that the option
   would refuse, a fraction outside (0, 1/2) or a size budget below 512 or not whole is
   `crl_settings_invalid` (exit code 1), naming the CA, the row and the member, on every command
   that reads the setting (`crl`, `revoke`, `sign`, the trust list). Giving all three `--crl-*`
-  options does not read the row, so `crl` with all three replaces an invalid one. A re-key is not
+  options does not read the row, so `crl` with all three replaces an invalid one
+  (`discarded_settings` is `invalid` then). A re-key is not
   stopped: the new CA has the defaults, warning `crl_settings_not_inherited`. A CA without
   the row has the defaults. Per export target the same
   options plus `--trust-list-budget` and `--on-budget-exceeded` override them for one export
@@ -346,9 +348,10 @@ database, so the command then ends with `database_in_use`.
 | `failed` | `code` says why, e.g. `clock_behind`, `crl_settings_invalid`, `database_damaged` or a wrong key password; warning `crl_not_issued` and a failure entry `crl.generate` |
 
 - A damaged row in the table of revocations (`database_damaged`) fails every CA that has a CRL and a key,
-  due or not: no CRL can be issued, and the row may be the revocation that the latest one lacks. When items
-  of the database could not be loaded the command ends with that error before it looks at any CA. Repair the
-  database or restore a backup.
+  due or not: no CRL can be issued, and the row may be the revocation that the latest one lacks. A CA whose
+  certificate, key or only CRL is in the database but does not decode fails with the same code, never as
+  `skipped`. When reading the items stopped with an error of the database the command ends with that error
+  before it looks at any CA. Repair the database or restore a backup.
 - Exit code 0: nothing was due, or every due CRL was issued. 1: at least one CA `failed`; with `--ca`
   also when that CA was `skipped`. The result document is printed in both cases.
 - `clock_behind`: the latest CRL is dated more than 5 minutes after the clock of this computer. Correct the

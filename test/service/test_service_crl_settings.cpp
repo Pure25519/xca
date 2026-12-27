@@ -95,6 +95,8 @@ class test_service_crl_settings : public ServiceTestCase
 	void goneWithItsGeneration();
 	void rekeyCopiesThem();
 	void rekeyOfDamagedOnes();
+	void rekeyToAnExistingIssuer();
+	void damagedCrlDays();
 	void reasons();
 	void whoSigns();
 	void expiredCa();
@@ -589,6 +591,52 @@ void test_service_crl_settings::rekeyOfDamagedOnes()
 	QCOMPARE(e.action, QString("certificate.renew"));
 	QVERIFY(e.params["warning"].toString().split(',').contains(
 			"crl_settings_not_inherited"));
+}
+
+/* A renewal with the key of another CA of the same name makes a generation
+ * of that one, whose own setting holds, also a damaged one */
+void test_service_crl_settings::rekeyToAnExistingIssuer()
+{
+	pki_x509 *a = issue("Twin CA"), *b = issue("Twin CA");
+	QVERIFY(a && b);
+	QVERIFY(IssuerState::issuerId(a) != IssuerState::issuerId(b));
+	store(a, "P30D", 8192);
+	sql("INSERT INTO settings (key_, value) VALUES (?, '{')",
+		{ oldKey(b) });
+	int entries = settingEntries().size();
+	pki_x509 *nu = renew(a, "P1Y", b->getRefKey());
+	QVERIFY(nu);
+	QCOMPARE(IssuerState::issuerId(nu), IssuerState::issuerId(b));
+	QVERIFY(issuerRow(b).isEmpty());
+	QCOMPARE(row(oldKey(b)), QString("{"));
+	QCOMPARE(settingEntries().size(), entries);
+}
+
+/* No number in crlDays is no reason for the defaults */
+void test_service_crl_settings::damagedCrlDays()
+{
+	pki_x509 *ca = issue("Text CA");
+	QVERIFY(ca);
+	sql("UPDATE authority SET crlDays='abc' WHERE item=?",
+		{ ca->getSqlItemId() });
+	int entries = settingEntries().size();
+	CrlPolicy::adoptOld();
+	QVERIFY(issuerRow(ca).isEmpty());
+	QCOMPARE(settingEntries().size(), entries);
+	QCOMPARE(code([&]() { CrlPolicy::of(ca); }),
+		QString("crl_settings_invalid"));
+	/* the way out, which names what it replaces; the same for a
+	 * damaged row of this version */
+	store(ca, "P30D");
+	QCOMPARE(settingEntries().last().params["discarded_settings"]
+		.toString(), ca->getSqlItemId().toString() + "=invalid");
+	QCOMPARE(storedDays(ca), 30);
+	sql("UPDATE settings SET value='{' WHERE key_=?",
+		{ "crlset_" + IssuerState::issuerId(ca).left(13) });
+	store(ca, "P3D");
+	QCOMPARE(settingEntries().last().params["discarded_settings"]
+		.toString(), QString("invalid"));
+	QCOMPARE(validity(ca), QString("P3D"));
 }
 
 void test_service_crl_settings::rekeyCopiesThem()

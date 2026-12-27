@@ -344,6 +344,7 @@ bxc("Due before the damage" 0 crl --ca Due --db "${DB}" ${PW}
 sql("damage" "UPDATE revocations SET serial = serial || 'Z' WHERE rowid=(SELECT MIN(rowid) FROM revocations)")
 sql("crls" "SELECT COUNT(*), MAX(item) FROM crls")
 set(before "${out}")
+set(failures "SELECT COUNT(*) FROM audit_log WHERE action='crl.generate' AND error_code='database_damaged'")
 foreach(plan "" "--plan")
   bxc("damaged row ${plan}" 1 crl --if-due ${plan} --db "${DB}" ${PW})
   one_doc("damaged row ${plan}" "${out}" cli-result r)
@@ -355,6 +356,40 @@ sql("crls" "SELECT COUNT(*), MAX(item) FROM crls")
 if(NOT out STREQUAL before)
   fail("damaged row: a CRL was stored: ${before} -> ${out}")
 endif()
+# one row, one entry: not one for every CA, and none with --plan
+sql("failure entries" "${failures}")
+if(NOT out MATCHES "^1[^0-9]*$")
+  fail("damaged row: ${out} failure entries, expected 1")
+endif()
+
+# --- rows that do not decode ------------------------------------------------------------------------------
+# they are left out on loading: a CA without its certificate, key or CRL
+# must not look like one that needs no CRL
+set(rest "Fresh|not_due||" "First|not_due||" "Heal|not_due||"
+    "Ended|skipped||issuer_expired")
+foreach(what "key;public_keys SET public='/////w==' WHERE item=(SELECT pkey FROM x509super WHERE item=ID)"
+        "CRL;crls SET crl='/////w==' WHERE issuer=ID"
+        "certificate;certs SET cert='/////w==' WHERE item=ID")
+  list(GET what 0 label)
+  list(GET what 1 update)
+  file(COPY_FILE "${WORK}/good.xdb" "${DB}")
+  sql("Due" "SELECT id FROM items JOIN authority ON id=item WHERE name='Due'")
+  string(STRIP "${out}" did)
+  string(REPLACE "ID" "${did}" update "${update}")
+  sql("damage the ${label}" "UPDATE ${update}")
+  bxc("damaged ${label}" 1 crl --if-due --db "${DB}" ${PW})
+  one_doc("damaged ${label}" "${out}" cli-result r)
+  checks("damaged ${label}" "${r}" "Due|failed||database_damaged" ${rest})
+  state(before)
+  bxc("damaged ${label}, plan" 1 crl --if-due --plan --db "${DB}" ${PW})
+  one_doc("damaged ${label}, plan" "${out}" cli-result r)
+  checks("damaged ${label}, plan" "${r}" "Due|failed||database_damaged"
+         ${rest})
+  state(after)
+  if(NOT before STREQUAL after)
+    fail("damaged ${label}, plan: ${before} -> ${after}")
+  endif()
+endforeach()
 
 # --- certificates that do not load completely -----------------------------------------------------------
 # neither a check nor the settings of an older build from a part of the CAs

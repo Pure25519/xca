@@ -168,7 +168,12 @@ namespace {
 class OldSetting
 {
 	QString value{};
-	int days{};
+	int days{};                 // -1: crlDays is no number
+
+	static QString daysText(int d)
+	{
+		return d < 0 ? QString("invalid") : QString("P%1D").arg(d);
+	}
 
   public:
 	QVariant from{};            // the generation it is from; invalid: none
@@ -193,10 +198,17 @@ class OldSetting
 				rows[id.toLongLong()] = v;
 			q.bindValue(0, id);
 			execOrThrow(q);
-			int d = q.first() ? q.value(0).toInt() : 0;
-			if (d > 0)
+			int d = 0;
+			if (q.first() && !q.value(0).isNull()) {
+				/* SQLite keeps a text in the column */
+				bool number;
+				d = qMax(0, q.value(0).toInt(&number));
+				if (!number)
+					d = -1;
+			}
+			if (d)
 				allDays[id.toLongLong()] = d;
-			if (d > 0 && d != pki_x509::defaultCrlDays)
+			if (d && d != pki_x509::defaultCrlDays)
 				dayValues[id.toLongLong()] = d;
 		}
 		if (!rows.isEmpty()) {
@@ -228,7 +240,7 @@ class OldSetting
 					beside = dayValues.value(i);
 				}
 			} else if (dayValues.contains(i)) {
-				text = QString("P%1D").arg(dayValues[i]);
+				text = daysText(dayValues[i]);
 			}
 			if (text.isEmpty())
 				continue;
@@ -238,13 +250,16 @@ class OldSetting
 			else
 				discarded << text;
 			if (beside)
-				discarded << QString("%1=P%2D").arg(i)
-							.arg(beside);
+				discarded << QString("%1=%2").arg(i)
+							.arg(daysText(beside));
 		}
 	}
 	/* throws crl_settings_invalid */
 	CrlPolicy policy(const pki_x509 *ca) const
 	{
+		if (days < 0)
+			throw settingsInvalid(ca, "authority.crlDays",
+				"value", QObject::tr("is no number"));
 		return key.isEmpty() ? ofDays(days) :
 			parseRow(ca, key, value, QString());
 	}
@@ -319,7 +334,14 @@ void CrlPolicy::storeIn(const ServiceContext &ctx, pki_x509 *ca) const
 			"CRL settings need a CA certificate of the "
 			"database"));
 	AuditParams params = auditParams(ca);
-	if (!hasRow(ca)) {
+	QString id = IssuerState::issuerId(ca), value;
+	if (readRow(keyOf(id), &value)) {
+		try {
+			parseRow(ca, keyOf(id), value, id);
+		} catch (serviceError &) {
+			params.set("discarded_settings", "invalid");
+		}
+	} else {
 		/* those that adoptOld() left, the one that held first */
 		OldSetting old(ca);
 		if (!old.own.isEmpty())
@@ -474,8 +496,10 @@ void CrlPolicy::certificateStored(pki_x509 *ca)
 bool CrlPolicy::inherit(const ServiceContext &ctx, const pki_x509 *from,
 			pki_x509 *to)
 {
-	/* an issuer the database has already keeps its own */
-	if (hasRow(to) || (!hasRow(from) && !OldSetting(from).from.isValid()))
+	/* an issuer the database has already keeps its own, also the
+	 * defaults or one of an older build that is damaged */
+	if (IssuerState::ids(to).size() > 1 || hasRow(to) ||
+	    (!hasRow(from) && !OldSetting(from).from.isValid()))
 		return true;
 	CrlPolicy p;
 	try {
@@ -568,7 +592,53 @@ static bool endsLater(pki_x509 *a, pki_x509 *b)
 	return (QDateTime)ea > (QDateTime)eb;
 }
 
+/* Why no CRL can be issued for any CA, or empty. The rule for a new CRL
+ * passes over a damaged revocation row, and newCrl() refuses it: "not due"
+ * would hide a revocation (BTD-371) */
+static QString damagedRevocations()
+{
+	try {
+		IssuerState::refuseDamagedRows();
+	} catch (serviceError &err) {
+		if (err.code != "database_damaged")
+			throw;
+		return err.getString();
+	}
+	return QString();
+}
+
+/* The database names a key for the certificate that was not loaded: its row
+ * does not decode. No CA without a key, the job must not pass over it */
+static bool keyUnreadable(const pki_x509 *ca)
+{
+	XSqlQuery q;
+	SQL_PREPARE(q, "SELECT pkey FROM x509super WHERE item=?");
+	q.bindValue(0, ca->getSqlItemId());
+	execOrThrow(q);
+	return q.first() && q.value(0).toULongLong() &&
+		!Store.find(q.value(0).toULongLong());
+}
+
+static bool hasCrlRow(const pki_x509 *ca)
+{
+	XSqlQuery q;
+	SQL_PREPARE(q, "SELECT item FROM crls WHERE issuer=?");
+	for (const QVariant &id : IssuerState::ids(ca)) {
+		q.bindValue(0, id);
+		execOrThrow(q);
+		if (q.first())
+			return true;
+	}
+	return false;
+}
+
 CrlCheck CrlPolicy::check(const pki_x509 *ca, const QDateTime &now)
+{
+	return check(ca, now, damagedRevocations());
+}
+
+CrlCheck CrlPolicy::check(const pki_x509 *ca, const QDateTime &now,
+			const QString &damaged)
 {
 	CrlCheck c;
 	c.latest = latestCrl(ca);
@@ -587,6 +657,11 @@ CrlCheck CrlPolicy::check(const pki_x509 *ca, const QDateTime &now)
 	for (pki_x509 *g : gens) {
 		pki_key *key = g->getRefKey();
 		try {
+			if (!key && keyUnreadable(g))
+				throw serviceError("database_damaged",
+					QObject::tr("The key of '%1' is in the "
+					"database but cannot be read")
+					.arg(g->getIntName()));
 			if (!key || key->isPubKey())
 				throw serviceError(noKey, QObject::tr(
 					"There is no private key for '%1'")
@@ -610,6 +685,8 @@ CrlCheck CrlPolicy::check(const pki_x509 *ca, const QDateTime &now)
 	} else if (c.code == noKey || c.code == "issuer_expired") {
 		c.state = CrlCheck::skipped;
 		return c;
+	} else if (c.code == "database_damaged") {
+		return c;
 	}
 	try {
 		c.policy = of(c.ca);
@@ -619,17 +696,16 @@ CrlCheck CrlPolicy::check(const pki_x509 *ca, const QDateTime &now)
 		because(err, CrlCheck::blocked);
 		return c;
 	}
-	/* reissueReason() passes over a damaged revocation row, and newCrl()
-	 * refuses it: "not due" would hide a revocation (BTD-371) */
-	if (c.latest) {
-		try {
-			IssuerState::refuseDamagedRows();
-		} catch (serviceError &err) {
-			if (err.code != "database_damaged")
-				throw;
-			because(err, CrlCheck::blocked);
-			return c;
-		}
+	if (c.latest && !damaged.isEmpty()) {
+		because(serviceError("database_damaged", damaged),
+			CrlCheck::blocked);
+		return c;
+	}
+	if (!c.latest && hasCrlRow(ca) && !issuedElsewhere(ca)) {
+		because(serviceError("database_damaged", QObject::tr(
+			"The CRL of '%1' is in the database but cannot be read")
+			.arg(c.ca->getIntName())), CrlCheck::blocked);
+		return c;
 	}
 	c.reason = c.policy.reissueReason(ca, c.latest, now);
 	if (!c.latest) {
@@ -655,8 +731,9 @@ CrlCheck CrlPolicy::check(const pki_x509 *ca, const QDateTime &now)
 QList<CrlCheck> CrlPolicy::checkAll(const QDateTime &now)
 {
 	QList<CrlCheck> list;
+	const QString damaged = damagedRevocations();
 	for (const auto &issuer : IssuerState::issuers())
-		list << check(issuer.first, now);
+		list << check(issuer.first, now, damaged);
 	std::stable_sort(list.begin(), list.end(),
 		[](const CrlCheck &a, const CrlCheck &b) {
 			if (!a.latest || !b.latest)
@@ -664,6 +741,31 @@ QList<CrlCheck> CrlPolicy::checkAll(const QDateTime &now)
 			return (QDateTime)a.latest->getNextUpdate() <
 				(QDateTime)b.latest->getNextUpdate();
 		});
+	return list;
+}
+
+QList<QPair<qint64, QString> > CrlPolicy::unreadableCas()
+{
+	QList<QPair<qint64, QString> > list;
+	XSqlQuery q;
+	SQL_PREPARE(q, "SELECT certs.item, items.name, certs.cert FROM certs "
+			"JOIN items ON items.id=certs.item WHERE certs.ca=1 "
+			"AND items.del=0 ORDER BY certs.item");
+	execOrThrow(q);
+	while (nextOrThrow(q)) {
+		if (Store.find(q.value(0).toULongLong()))
+			continue;
+		try {
+			/* one that another process has added is no damage */
+			pki_x509 cert;
+			cert.d2i(QByteArray::fromBase64(
+						q.value(2).toByteArray()));
+		} catch (errorEx &) {
+			ign_openssl_error();
+			list << qMakePair(q.value(0).toLongLong(),
+					q.value(1).toString());
+		}
+	}
 	return list;
 }
 

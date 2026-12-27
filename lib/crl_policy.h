@@ -115,6 +115,9 @@ class CrlPolicy
 	static CrlCheck check(const pki_x509 *ca, const QDateTime &now);
 	/* Every issuer, the CRL that expires first in front */
 	static QList<CrlCheck> checkAll(const QDateTime &now);
+	/* Item id and name of the CA certificates that do not decode: they
+	 * are not loaded, so checkAll() does not know them */
+	static QList<QPair<qint64, QString> > unreadableCas();
 	/* The database has a later CRL of the issuer than this process has
 	 * loaded: another process issued it. In a write transaction */
 	static bool issuedElsewhere(const pki_x509 *ca);
@@ -141,6 +144,8 @@ class CrlPolicy
 
   private:
 	void write(pki_x509 *ca) const;
+	static CrlCheck check(const pki_x509 *ca, const QDateTime &now,
+			const QString &damaged);
 };
 
 class CrlCheck
