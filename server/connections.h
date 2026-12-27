@@ -4,8 +4,10 @@
  *
  * cpp-httplib runs the TLS handshake and every read on a pool thread and
  * bounds each wait on the socket, not their sum, so a few silent or slow
- * clients hold every thread. TlsServer is an httplib::Server that keeps
- * the routing and the HTTP parser of the library and owns the connections:
+ * clients hold every thread. ListenerServer is an httplib::Server that keeps
+ * the routing and the HTTP parser of the library and owns the connections.
+ * What follows is the REST listener (TlsServer); the differences of the EST
+ * and the HTTP listener (BTD-357) are at the end.
  *
  *   accept thread  admits the connection or closes it: at most
  *                  worker_threads + accept_queue_max open connections
@@ -72,18 +74,45 @@
  *
  * A stop closes every waiting connection at once and ends a read in
  * progress; a request that is being handled gets its response.
+ *
+ * EstServer and HttpServer (BTD-357): their clients prove nothing before the
+ * body is there (HTTP Basic, CMP), so a worker must not wait for it.
+ *   The whole request, its body too, is taken in like the header above: a
+ *   connection gets a worker for what has arrived, and is handled once
+ *   everything is there. The parser then reads only from this buffer; a read
+ *   that finds it empty fails at once and the connection is closed. So no
+ *   request makes a worker wait, whatever the parser thinks of its length.
+ *   These are answered from the header, without a body, and the connection
+ *   is closed, before the parser sees them:
+ *     431  a header over limits.header_max_bytes
+ *     400  more than one Content-Length line, also with equal values, one
+ *          that is not a number, or a line that ends without CR
+ *     411  a Transfer-Encoding
+ *     413  a Content-Length over limits.payload_max_bytes
+ *   "Expect: 100-continue" is answered when the header is there.
+ *   No connection has proved anything: on EST anybody can make a client
+ *   certificate, so it neither keeps its connection from being closed for a
+ *   new one nor gives it a share of its own. The share is the peer's.
+ *   HttpServer has no TLS and no handshake.
+ * A whole request that waits for its share is never closed for a new
+ * connection. So a client that fills the listener with whole requests keeps
+ * others out until these are answered (503 after job_timeout_s).
  */
 
 #ifndef __XCA_SERVER_CONNECTIONS_H
 #define __XCA_SERVER_CONNECTIONS_H
 
 #include <functional>
+#include <memory>
+#include <mutex>
 
 #include <openssl/ssl.h>
 
 #include <httplib.h>
 
 #include <QString>
+
+#include "listener.h"
 
 namespace xcaserver {
 
@@ -93,19 +122,30 @@ class Limits;
  * limits need; false with the reason if the hard limit does not allow it */
 bool reserveDescriptors(const Limits &limits, QString *why);
 
-class TlsServer : public httplib::Server
+class FreeTlsContext
 {
   public:
-	/* setup gets the new TLS context; false makes the server invalid.
-	 * The limits of the requests are set on the server as usual
-	 * (set_read_timeout, ...) before it listens. */
-	TlsServer(const Limits &limits,
-			const std::function<bool(SSL_CTX *)> &setup);
-	~TlsServer() override;
+	void operator()(SSL_CTX *ctx) const;
+};
+using TlsContext = std::unique_ptr<SSL_CTX, FreeTlsContext>;
+/* A new TLS context that setup has accepted, else nullptr */
+TlsContext makeTlsContext(const std::function<bool(SSL_CTX *)> &setup);
+
+class ListenerServer : public httplib::Server
+{
+  public:
+	~ListenerServer() override;
 	bool is_valid() const override;
 	/* In a handler: whether the request waited longer than
 	 * limits.job_timeout_s for its share of the workers */
 	static bool waitedTooLong();
+
+  protected:
+	ListenerServer(Listener listener, const Limits &limits,
+			TlsContext context);
+	/* New connections get context from now on, also while the server
+	 * runs; those that are open keep the one they have. Any thread */
+	void setContext(TlsContext context);
 
   private:
 	class Connection;
@@ -114,7 +154,12 @@ class TlsServer : public httplib::Server
 
 	bool process_and_close_socket(socket_t sock) override;
 
-	SSL_CTX *ctx{};
+	SSL *newSession(int fd);
+
+	const Listener kind;
+	/* guards ctx: a reload replaces it while admit() uses it */
+	mutable std::mutex ctxMutex{};
+	TlsContext ctx;
 	const size_t threads;
 	const size_t queue;
 	const size_t perPeer;
@@ -123,6 +168,34 @@ class TlsServer : public httplib::Server
 	static thread_local bool waited;
 	/* the task queue of the running listen, owned by the library */
 	Front *front{};
+};
+
+/* The REST listener */
+class TlsServer final : public ListenerServer
+{
+  public:
+	/* setup gets the new TLS context; false makes the server invalid.
+	 * The limits of the requests are set on the server as usual
+	 * (set_read_timeout, ...) before it listens. */
+	TlsServer(const Limits &limits,
+			const std::function<bool(SSL_CTX *)> &setup);
+	using ListenerServer::setContext;
+};
+
+/* The EST listener; its context is one of setupEstTls() (tls.h). Has all of
+ * its limits */
+class EstServer final : public ListenerServer
+{
+  public:
+	EstServer(const Limits &limits, TlsContext context);
+	using ListenerServer::setContext;
+};
+
+/* The HTTP listener, without TLS. Has all of its limits */
+class HttpServer final : public ListenerServer
+{
+  public:
+	explicit HttpServer(const Limits &limits);
 };
 
 }

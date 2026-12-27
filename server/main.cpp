@@ -258,6 +258,7 @@ int serve(const Config &config, const OperationTable &operations)
 	/* refused handshakes: auth.denied without an actor */
 	setRefusalHook([&audit](const HandshakeRefusal &r) {
 		DeniedEvent e;
+		e.listener = r.listener;
 		e.errorCode = "tls_handshake_failed";
 		e.objectType = "connection";
 		e.params["peer_address"] = r.peer;

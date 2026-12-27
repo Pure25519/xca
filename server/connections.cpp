@@ -37,6 +37,7 @@
 
 #include "config.h"
 #include "peer_group.h"
+#include "routes.h"
 
 namespace xcaserver {
 
@@ -169,7 +170,7 @@ bool reserveDescriptors(const Limits &limits, QString *why)
 
 /* One accepted connection. It waits for the peer (at the gate) or for a
  * worker, or a worker has it */
-class TlsServer::Connection
+class ListenerServer::Connection
 {
   public:
 	enum State { handshake, idle, request };
@@ -206,19 +207,74 @@ class TlsServer::Connection
 	size_t offset{};
 	/* no end of a header starts before this */
 	size_t scanned{};
+	/* EST and HTTP, once the header is there: the bytes of the whole
+	 * request, or the status that answers it without its body */
+	size_t need{};
+	int refusal{};
 
 	bool hasBuffered() const { return offset < buffer.size(); }
+
+	/* One step on the non-blocking connection, with or without TLS: the
+	 * number of bytes, 0 if the peer has closed it, else -1 and in *want
+	 * the event to wait for, 0 for an error */
+	ssize_t receive(char *ptr, int len, short *want)
+	{
+		*want = 0;
+		if (ssl) {
+			ERR_clear_error();
+			return result(SSL_read(ssl, ptr, len), want);
+		}
+		ssize_t n;
+		do {
+			n = ::recv(fd, ptr, size_t(len), 0);
+		} while (n < 0 && errno == EINTR);
+		if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+			*want = POLLIN;
+		return n;
+	}
+	ssize_t send(const char *ptr, int len, short *want)
+	{
+		*want = 0;
+		if (ssl) {
+			ERR_clear_error();
+			return result(SSL_write(ssl, ptr, len), want);
+		}
+		ssize_t n;
+		do {
+			/* the library ignores SIGPIPE */
+			n = ::send(fd, ptr, size_t(len), 0);
+		} while (n < 0 && errno == EINTR);
+		if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+			*want = POLLOUT;
+		return n;
+	}
+	/* bytes that poll() does not show */
+	bool pending() const { return ssl && SSL_has_pending(ssl); }
+
+  private:
+	ssize_t result(int n, short *want)
+	{
+		if (n > 0)
+			return n;
+		int err = SSL_get_error(ssl, n);
+		ERR_clear_error();
+		*want = err == SSL_ERROR_WANT_READ ? POLLIN :
+			err == SSL_ERROR_WANT_WRITE ? POLLOUT : 0;
+		return err == SSL_ERROR_ZERO_RETURN ? 0 : -1;
+	}
 };
 
 /* The stream of one request and its response over the non-blocking
- * connection, with a deadline for all reads and one for all writes */
-class TlsServer::Stream final : public httplib::Stream
+ * connection, with a deadline for all reads and one for all writes. taken:
+ * the whole request is in the buffer (Connection::need), nothing is read from
+ * the connection nor from the request behind it */
+class ListenerServer::Stream final : public httplib::Stream
 {
   public:
 	Stream(Connection &conn, int stop, const std::atomic<bool> &isStopping,
-			std::chrono::seconds write)
+			std::chrono::seconds write, bool taken)
 		: c(conn), stopFd(stop), stopping(isStopping),
-		  writeTimeout(write)
+		  writeTimeout(write), bufferOnly(taken)
 	{
 	}
 	using httplib::Stream::write;
@@ -234,12 +290,13 @@ class TlsServer::Stream final : public httplib::Stream
 
 	bool is_readable() const override
 	{
-		return c.hasBuffered() || SSL_pending(c.ssl) > 0;
+		return bufferOnly ? c.offset < c.need : c.hasBuffered() ||
+				(c.ssl && SSL_pending(c.ssl) > 0);
 	}
 	bool wait_readable() const override
 	{
-		return is_readable() ||
-			waitFor(c.fd, POLLIN, readDeadline, stopFd);
+		return is_readable() || (!bufferOnly &&
+			waitFor(c.fd, POLLIN, readDeadline, stopFd));
 	}
 	bool wait_writable() const override
 	{
@@ -254,12 +311,17 @@ class TlsServer::Stream final : public httplib::Stream
 	ssize_t read(char *ptr, size_t size) override
 	{
 		int len = int(std::min<size_t>(size, 1 << 20));
-		if (c.hasBuffered()) {
-			size_t n = std::min(size_t(len),
-					c.buffer.size() - c.offset);
+		size_t end = bufferOnly ? c.need : c.buffer.size();
+		if (c.offset < end) {
+			size_t n = std::min(size_t(len), end - c.offset);
 			c.buffer.copy(ptr, n, c.offset);
 			c.offset += n;
 			return ssize_t(n);
+		}
+		if (bufferOnly) {
+			ranDry = true;
+			error_ = httplib::Error::Read;
+			return -1;
 		}
 		/* the header was read ahead: what the server did until the
 		 * body is read, such as writing auth.login, is not the peer's
@@ -274,17 +336,14 @@ class TlsServer::Stream final : public httplib::Stream
 				error_ = httplib::Error::Timeout;
 				return -1;
 			}
-			ERR_clear_error();
-			int n = SSL_read(c.ssl, ptr, len);
+			short want;
+			ssize_t n = c.receive(ptr, len, &want);
 			if (n > 0)
 				return n;
-			int err = SSL_get_error(c.ssl, n);
-			if (err == SSL_ERROR_ZERO_RETURN) {
+			if (n == 0) {
 				error_ = httplib::Error::ConnectionClosed;
 				return 0;
 			}
-			short want = err == SSL_ERROR_WANT_READ ? POLLIN :
-				err == SSL_ERROR_WANT_WRITE ? POLLOUT : 0;
 			if (!want) {
 				error_ = httplib::Error::Read;
 				return -1;
@@ -307,13 +366,10 @@ class TlsServer::Stream final : public httplib::Stream
 		for (;;) {
 			if (Clock::now() >= end)
 				return -1;
-			ERR_clear_error();
-			int n = SSL_write(c.ssl, ptr, len);
+			short want;
+			ssize_t n = c.send(ptr, len, &want);
 			if (n > 0)
 				return n;
-			int err = SSL_get_error(c.ssl, n);
-			short want = err == SSL_ERROR_WANT_WRITE ? POLLOUT :
-				err == SSL_ERROR_WANT_READ ? POLLIN : 0;
 			if (!want || !waitFor(c.fd, want, end, -1))
 				return -1;
 		}
@@ -330,6 +386,12 @@ class TlsServer::Stream final : public httplib::Stream
 		port = c.localPort;
 	}
 	socket_t socket() const override { return c.fd; }
+	/* the parser has taken the request as the gate has: it wanted no more,
+	 * and left nothing of it. Else what follows is not another request */
+	bool agreed() const
+	{
+		return !bufferOnly || (!ranDry && c.offset == c.need);
+	}
 	time_t duration() const override
 	{
 		return time_t(std::chrono::duration_cast<
@@ -352,6 +414,8 @@ class TlsServer::Stream final : public httplib::Stream
 	const int stopFd;
 	const std::atomic<bool> &stopping;
 	const std::chrono::seconds writeTimeout;
+	const bool bufferOnly;
+	bool ranDry{};
 	Clock::time_point start{};
 	/* a read of this request has gone to the socket */
 	bool fromSocket{};
@@ -363,11 +427,12 @@ class TlsServer::Stream final : public httplib::Stream
  * process_and_close_socket) runs on the accept thread and only admits the
  * connection; the workers and the gate are here. A connection is counted
  * until its descriptor is closed, and drop() is what closes it */
-class TlsServer::Front final : public httplib::TaskQueue
+class ListenerServer::Front final : public httplib::TaskQueue
 {
   public:
-	explicit Front(TlsServer &s)
+	explicit Front(ListenerServer &s)
 		: server(s),
+		  rest(s.kind == Listener::rest),
 		  headerCap(std::max<size_t>(2 * s.headerMax, 65536)),
 		  readTimeout(s.read_timeout_sec_),
 		  jobTimeout(s.jobTimeout),
@@ -479,13 +544,17 @@ class TlsServer::Front final : public httplib::TaskQueue
 		httplib::detail::get_local_ip_and_port(fd, c->local,
 							c->localPort);
 		httplib::detail::set_nonblocking(fd, true);
-		c->ssl = static_cast<SSL *>(httplib::tls::create_session(
-				server.ctx, fd));
-		if (!c->ssl) {
-			drop(std::move(c));
-			return;
+		if (server.kind == Listener::http) {
+			c->state = Connection::idle;
+			c->client = clientOf(nullptr, c->group);
+		} else {
+			c->ssl = server.newSession(fd);
+			if (!c->ssl) {
+				drop(std::move(c));
+				return;
+			}
+			SSL_set_accept_state(c->ssl);
 		}
-		SSL_set_accept_state(c->ssl);
 		expire(*c, readTimeout);
 		park(std::move(c));
 	}
@@ -774,13 +843,14 @@ class TlsServer::Front final : public httplib::TaskQueue
 				return;
 			}
 			/* without a certificate it stays evictable while it
-			 * waits */
-			X509 *cert = SSL_get0_peer_certificate(c->ssl);
+			 * waits; that of an EST client proves nothing */
+			X509 *cert = rest ? SSL_get0_peer_certificate(c->ssl) :
+						nullptr;
 			c->certificate = cert != nullptr;
 			c->client = clientOf(cert, c->group);
 			c->events = POLLIN;
 			expire(*c, readTimeout);
-			if (!SSL_has_pending(c->ssl)) {
+			if (!c->pending()) {
 				c->state = Connection::idle;
 				park(std::move(c));
 				return;
@@ -795,7 +865,8 @@ class TlsServer::Front final : public httplib::TaskQueue
 
 	/* Reads what has arrived, without waiting: a request goes to the
 	 * parser only with its whole header, so a peer that stops or drips
-	 * in the request line or the headers holds no thread */
+	 * in the request line or the headers holds no thread. On EST and HTTP
+	 * only with its body, or with a refusal */
 	Collected collect(Connection &c)
 	{
 		if (c.offset) {
@@ -804,29 +875,118 @@ class TlsServer::Front final : public httplib::TaskQueue
 			c.scanned = 0;
 		}
 		for (;;) {
-			/* only what is new, so dripped bytes cost little */
-			if (c.buffer.find("\r\n\r\n", c.scanned) !=
-					std::string::npos)
+			if (!c.need) {
+				/* only what is new, so dripped bytes cost
+				 * little */
+				size_t end = c.buffer.find("\r\n\r\n",
+							c.scanned);
+				if (end != std::string::npos) {
+					if (rest)
+						return complete;
+					if (!examine(c, end + 4))
+						return gone;
+				}
+			}
+			if (c.refusal || (c.need && c.buffer.size() >= c.need))
 				return complete;
-			c.scanned = c.buffer.size() < 3 ? 0 :
-					c.buffer.size() - 3;
-			if (c.buffer.size() > headerCap)
-				return gone;
+			if (!c.need) {
+				c.scanned = c.buffer.size() < 3 ? 0 :
+						c.buffer.size() - 3;
+				if (c.buffer.size() > headerCap)
+					return gone;
+			}
 			char data[4096];
-			ERR_clear_error();
-			int n = SSL_read(c.ssl, data, sizeof data);
+			short want;
+			ssize_t n = c.receive(data, sizeof data, &want);
 			if (n > 0) {
 				c.buffer.append(data, size_t(n));
 				continue;
 			}
-			int err = SSL_get_error(c.ssl, n);
-			ERR_clear_error();
-			c.events = err == SSL_ERROR_WANT_WRITE ? POLLOUT :
-						POLLIN;
-			return err == SSL_ERROR_WANT_READ ||
-				err == SSL_ERROR_WANT_WRITE ?
-				incomplete : gone;
+			c.events = want == POLLOUT ? POLLOUT : POLLIN;
+			return want ? incomplete : gone;
 		}
+	}
+
+	/* The first size bytes of the buffer are a header: sets need or
+	 * refusal, and lets the client go on that waits for "100 Continue".
+	 * false: it does not take it. A line that the parser reads in another
+	 * way can only make it want more than is there, see Stream */
+	bool examine(Connection &c, size_t size)
+	{
+		if (size > server.headerMax) {
+			c.refusal = 431;
+			return true;
+		}
+		bool expects = false, coded = false, bad = false;
+		std::string length;
+		int lengths = 0;
+		bool http10 = false;
+		for (size_t pos = 0, line = 0; pos < size; line++) {
+			size_t lf = c.buffer.find('\n', pos);
+			std::string s = c.buffer.substr(pos, lf - pos);
+			pos = lf + 1;
+			/* the parser skips such a line, but ends the header at
+			 * an empty one after it */
+			if (s.empty() || s.back() != '\r') {
+				bad = true;
+				break;
+			}
+			s.pop_back();
+			std::transform(s.begin(), s.end(), s.begin(),
+				[](unsigned char ch) {
+					return char(std::tolower(ch)); });
+			if (line == 0) {
+				http10 = s.size() >= 9 && !s.compare(
+					s.size() - 9, 9, " http/1.0");
+				continue;
+			}
+			size_t colon = s.find(':');
+			if (colon == std::string::npos)
+				continue;
+			std::string name = s.substr(0, colon);
+			size_t from = s.find_first_not_of(" \t", colon + 1);
+			std::string value = from == std::string::npos ? "" :
+				s.substr(from, s.find_last_not_of(" \t") -
+						from + 1);
+			if (name == "content-length") {
+				length = value;
+				lengths++;
+			} else if (name == "transfer-encoding") {
+				coded = true;
+			} else if (name == "expect") {
+				expects = expects || value.find("100-continue")
+						!= std::string::npos;
+			}
+		}
+		if (bad || lengths > 1 || (lengths && (length.empty() ||
+				length.find_first_not_of("0123456789") !=
+				std::string::npos))) {
+			c.refusal = 400;
+			return true;
+		}
+		if (coded) {
+			c.refusal = 411;
+			return true;
+		}
+		length.erase(0, length.find_first_not_of('0'));
+		/* 18 digits fit */
+		unsigned long long body = length.empty() ? 0 :
+			length.size() > 18 ? ~0ULL : std::stoull(length);
+		if (body > server.payload_max_length_) {
+			c.refusal = 413;
+			return true;
+		}
+		c.need = size + size_t(body);
+		return !expects || http10 || c.buffer.size() >= c.need ||
+			sendNow(c, "HTTP/1.1 100 Continue\r\n\r\n");
+	}
+
+	/* A few bytes without waiting; false if the peer does not take them */
+	static bool sendNow(Connection &c, const std::string &text)
+	{
+		short want;
+		return c.send(text.data(), int(text.size()), &want) ==
+				ssize_t(text.size());
 	}
 
 	static std::string clientOf(X509 *cert, const std::string &group)
@@ -867,7 +1027,15 @@ class TlsServer::Front final : public httplib::TaskQueue
 			drop(std::move(c));
 			return;
 		}
-		bool counted = !isHealth(*c) || !writable(c->fd);
+		if (c->refusal) {
+			sendNow(*c, "HTTP/1.1 " + std::to_string(c->refusal) +
+				" " + httplib::status_message(c->refusal) +
+				"\r\nConnection: close\r\n"
+				"Content-Length: 0\r\n\r\n");
+			drop(std::move(c));
+			return;
+		}
+		bool counted = !rest || !isHealth(*c) || !writable(c->fd);
 		if (counted) {
 			std::lock_guard<std::mutex> lock(mutex);
 			c->whole = true;
@@ -881,12 +1049,12 @@ class TlsServer::Front final : public httplib::TaskQueue
 		answer(std::move(c), counted);
 	}
 
-	/* on a worker: one request with its whole header; counted: it has a
-	 * share, which ends here */
+	/* on a worker: one request with its whole header (on EST and HTTP with
+	 * its body); counted: it has a share, which ends here */
 	void answer(std::unique_ptr<Connection> c, bool counted)
 	{
 		waited = c->whole && Clock::now() - c->queued > jobTimeout;
-		Stream strm(*c, stopPipe[0], stopping, writeTimeout);
+		Stream strm(*c, stopPipe[0], stopping, writeTimeout, !rest);
 		/* also after a long wait for this worker the bytes that are
 		 * there are read */
 		strm.begin(std::max(c->deadline,
@@ -899,18 +1067,23 @@ class TlsServer::Front final : public httplib::TaskQueue
 				c->peerPort, c->local, c->localPort, last,
 				closed, [&](httplib::Request &req) {
 					req.ssl = c->ssl;
+					/* examine() has answered it */
+					if (!rest)
+						req.headers.erase("Expect");
 				});
 		});
+		const bool agreed = strm.agreed();
 		c->whole = false;
+		c->need = 0;
 		if (counted)
 			endRequest(*c);
 		c->served++;
-		if (!ok || closed || last || stopping) {
+		if (!ok || closed || last || stopping || !agreed) {
 			drop(std::move(c));
 			return;
 		}
 		/* a pipelined request is read already */
-		bool more = c->hasBuffered() || SSL_has_pending(c->ssl);
+		bool more = c->hasBuffered() || c->pending();
 		if (!more) {
 			c->state = Connection::idle;
 			c->events = POLLIN;
@@ -928,7 +1101,8 @@ class TlsServer::Front final : public httplib::TaskQueue
 		park(std::move(c));
 	}
 
-	TlsServer &server;
+	ListenerServer &server;
+	const bool rest;
 	/* more without the end of a header is not a request */
 	const size_t headerCap;
 	const std::chrono::seconds readTimeout;
@@ -965,44 +1139,92 @@ class TlsServer::Front final : public httplib::TaskQueue
 	std::vector<std::thread> workers{};
 };
 
-TlsServer::TlsServer(const Limits &limits,
-		const std::function<bool(SSL_CTX *)> &setup)
-	: threads(size_t(limits.workerThreads)),
+void FreeTlsContext::operator()(SSL_CTX *ctx) const
+{
+	httplib::tls::free_context(ctx);
+}
+
+TlsContext makeTlsContext(const std::function<bool(SSL_CTX *)> &setup)
+{
+	TlsContext ctx(static_cast<SSL_CTX *>(
+				httplib::tls::create_server_context()));
+	if (ctx && !setup(ctx.get()))
+		ctx.reset();
+	return ctx;
+}
+
+ListenerServer::ListenerServer(Listener listener, const Limits &limits,
+		TlsContext context)
+	: kind(listener), ctx(std::move(context)),
+	  threads(size_t(limits.workerThreads)),
 	  queue(size_t(limits.acceptQueueMax)),
 	  perPeer(size_t(limits.connectionsPerPeerMax)),
 	  headerMax(size_t(limits.headerMaxBytes)),
 	  jobTimeout(limits.jobTimeoutS)
 {
-	ctx = static_cast<SSL_CTX *>(httplib::tls::create_server_context());
-	if (ctx && !setup(ctx)) {
-		httplib::tls::free_context(ctx);
-		ctx = nullptr;
-	}
 	new_task_queue = [this]() { return new Front(*this); };
 }
 
-TlsServer::~TlsServer()
-{
-	if (ctx)
-		httplib::tls::free_context(ctx);
-}
+ListenerServer::~ListenerServer() = default;
 
-thread_local bool TlsServer::waited;
+thread_local bool ListenerServer::waited;
 
-bool TlsServer::waitedTooLong()
+bool ListenerServer::waitedTooLong()
 {
 	return waited;
 }
 
-bool TlsServer::is_valid() const
+bool ListenerServer::is_valid() const
 {
-	return ctx && httplib::Server::is_valid();
+	std::lock_guard<std::mutex> lock(ctxMutex);
+	return (ctx || kind == Listener::http) && httplib::Server::is_valid();
 }
 
-bool TlsServer::process_and_close_socket(socket_t sock)
+void ListenerServer::setContext(TlsContext context)
+{
+	/* the old one is freed after the lock is released */
+	std::lock_guard<std::mutex> lock(ctxMutex);
+	ctx.swap(context);
+}
+
+SSL *ListenerServer::newSession(int fd)
+{
+	/* the session takes a reference of its own */
+	std::lock_guard<std::mutex> lock(ctxMutex);
+	return static_cast<SSL *>(httplib::tls::create_session(ctx.get(), fd));
+}
+
+bool ListenerServer::process_and_close_socket(socket_t sock)
 {
 	front->admit(sock);
 	return true;
+}
+
+TlsServer::TlsServer(const Limits &limits,
+		const std::function<bool(SSL_CTX *)> &setup)
+	: ListenerServer(Listener::rest, limits, makeTlsContext(setup))
+{
+}
+
+static void setLimits(httplib::Server &srv, const Limits &limits)
+{
+	srv.set_payload_max_length(size_t(limits.payloadMaxBytes));
+	srv.set_socket_options(exclusivePort);
+	srv.set_read_timeout(time_t(limits.readTimeoutS), 0);
+	srv.set_write_timeout(time_t(limits.writeTimeoutS), 0);
+	srv.set_keep_alive_max_count(size_t(limits.keepAliveMaxCount));
+}
+
+EstServer::EstServer(const Limits &limits, TlsContext context)
+	: ListenerServer(Listener::est, limits, std::move(context))
+{
+	setLimits(*this, limits);
+}
+
+HttpServer::HttpServer(const Limits &limits)
+	: ListenerServer(Listener::http, limits, nullptr)
+{
+	setLimits(*this, limits);
 }
 
 }

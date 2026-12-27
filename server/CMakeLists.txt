@@ -79,6 +79,7 @@ const char rolesJson[] = R\"xcaroles(@server_roles_json@)xcaroles\";
 	${PROJECT_BINARY_DIR}/xca_server_roles.cpp
 	${SERVER_DIR}/config.cpp ${SERVER_DIR}/config.h
 	${SERVER_DIR}/connections.cpp ${SERVER_DIR}/connections.h
+	${SERVER_DIR}/listener.h
 	${SERVER_DIR}/worker.cpp ${SERVER_DIR}/worker.h
 	${SERVER_DIR}/session.cpp ${SERVER_DIR}/session.h
 	${SERVER_DIR}/read.cpp ${SERVER_DIR}/read.h
