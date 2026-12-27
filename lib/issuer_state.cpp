@@ -525,20 +525,37 @@ static void show(pki_x509 *cert, const QHash<QString, revocationRow> &own,
 
 void IssuerState::refresh(const pki_x509 *ca)
 {
-	const QList<pki_x509 *> list = generations(ca);
-	/* as loadContainer(): a row of any generation counts */
+	/* as loadContainer(): a row of any generation in the database
+	 * counts, also of one that did not load */
 	QHash<QString, revocationRow> all;
+	QList<pki_x509 *> list;
 	QList<QHash<QString, revocationRow> > maps;
-	for (pki_x509 *g : list) {
-		maps << rowMap(g->getSqlItemId());
-		for (auto i = maps.last().cbegin(); i != maps.last().cend(); ++i)
+	for (const QVariant &id : ids(ca)) {
+		const QHash<QString, revocationRow> map = rowMap(id);
+		for (auto i = map.cbegin(); i != map.cend(); ++i)
 			if (!all.contains(i.key()))
 				all.insert(i.key(), i.value());
+		pki_x509 *g = dynamic_cast<pki_x509 *>(
+				Store.find(id.toULongLong()));
+		if (g) {
+			list << g;
+			maps << map;
+		}
 	}
 	/* certificates whose issuer column is empty hang below no CA */
 	for (pki_x509 *cert : Store.getAll<pki_x509>()) {
-		if (cert->getSigner() || (!cert->isRevoked() &&
-		    !all.contains(cert->getSerial().toHex())))
+		if (cert->getSigner())
+			continue;
+		const QString hex = cert->getSerial().toHex();
+		const bool listed = all.contains(hex);
+		if (!cert->isRevoked() && !listed)
+			continue;
+		/* issuerOf() walks the store: only for a certificate of this
+		 * issuer whose state changes */
+		if (X509_NAME_cmp(X509_get_issuer_name(cert->getCert()),
+				X509_get_subject_name(ca->getCert())) != 0 ||
+		    (listed && cert->isRevoked() &&
+		     cert->getRevocation().identical(all[hex].rev().adopted())))
 			continue;
 		if (list.contains(RenewalSpec::issuerOf(cert)))
 			show(cert, all, all);

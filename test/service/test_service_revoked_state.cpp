@@ -69,6 +69,7 @@ class test_service_revoked_state : public ServiceTestCase
 	void damagedRowIsAMessageBoxInTheGui();
 	void refreshLooksAtEveryGeneration_data();
 	void refreshLooksAtEveryGeneration();
+	void refreshReadsAGenerationThatDidNotLoad();
 	void firstOfTwoRowsCounts();
 	void everyCompromiseProtectsTheKey_data();
 	void everyCompromiseProtectsTheKey();
@@ -306,6 +307,31 @@ void test_service_revoked_state::refreshLooksAtEveryGeneration()
 	QVERIFY(cert("alice")->isRevoked());
 	replace({});
 	QVERIFY(!cert("alice")->isRevoked());
+}
+
+/* alice under a second generation that does not load, and her row only
+ * there: a change of the other rows of the issuer keeps her revoked */
+void test_service_revoked_state::refreshReadsAGenerationThatDidNotLoad()
+{
+	revokedAlice(1);
+	pki_x509 *old = cert("Root");
+	QString g1 = old->getSqlItemId().toString();
+	QString g2 = issue("Root", nullptr, old->getRefKey())->getSqlItemId()
+			.toString();
+	QString alice = cert("alice")->getSqlItemId().toString();
+	QVERIFY(sql("UPDATE certs SET issuer=" + g2 + " WHERE item=" + alice));
+	/* bob stays below the generation that loads */
+	QString bob = cert("bob")->getSqlItemId().toString();
+	QVERIFY(sql("UPDATE certs SET issuer=" + g1 + " WHERE item=" + bob));
+	QVERIFY(sql("DELETE FROM revocations WHERE caId=" + g1));
+	QVERIFY(sql("UPDATE certs SET cert='AAAA' WHERE item=" + g2));
+	warning->expectMessage("cannot be read");
+	reopenDatabase();
+	QVERIFY(!cert("alice")->getSigner());
+	QVERIFY(cert("alice")->isRevoked());
+
+	certs()->revoke(ctx, cert("bob"), x509rev());
+	QVERIFY(cert("alice")->isRevoked());
 }
 
 void test_service_revoked_state::firstOfTwoRowsCounts()

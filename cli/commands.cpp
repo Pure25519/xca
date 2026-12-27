@@ -668,8 +668,8 @@ static void cmdRenew(CommandContext &ctx)
 	if (old->isRevoked() && r.rekey() && IssuerState::compromisesKey(
 			old->getRevocation().getReasonBit()))
 		ctx.result->warning("predecessor_key_compromised", QObject::tr(
-			"'%1' is revoked for key compromise; it is renewed "
-			"with a new key").arg(old->getIntName()));
+			"'%1' is revoked for a compromise of its key; it is "
+			"renewed with a new key").arg(old->getIntName()));
 	if (ctx.plan) {
 		/* every check of the real run (review of the CLI chain on
 		 * BTD-56: a green plan must not fail for real): renew() runs
