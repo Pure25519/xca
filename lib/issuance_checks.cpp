@@ -981,6 +981,10 @@ void IssuanceChecks::names(const IssuanceSpec &spec, const pki_x509 *cert,
 	}
 	EXTENDED_KEY_USAGE_free(eku);
 
+	/* an enrollment gets registered names only; the policies follow all
+	 * the same, a deny rule holds for a registered name too */
+	Policy::checkCovered(spec.cover, cert, spec.policies);
+
 	/* the name policies assigned to the CA and the profile */
 	for (const Policy &p : spec.policies)
 		p.check(spec, cert, chain);

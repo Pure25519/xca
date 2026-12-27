@@ -21,6 +21,7 @@
 #include "issuance.h"
 #include "issuer_state.h"
 #include "name_form.h"
+#include "name_pattern.h"
 #include "pki_base.h"
 #include "pki_x509.h"
 #include "sql.h"
@@ -522,7 +523,137 @@ bool sameSan(X509 *a, X509 *b)
 	return same;
 }
 
+/* A name of the subject that a client may take for a host name, an address or
+ * a mailbox, in the form of the SAN; form is empty for any other. Spaces
+ * around it do not hide it */
+Name subjectName(const X509_NAME_ENTRY *e)
+{
+	int nid = OBJ_obj2nid(X509_NAME_ENTRY_get_object(e));
+	QString value = NameForm::dnText(X509_NAME_ENTRY_get_data(e));
+	if (nid == NID_pkcs9_emailAddress)
+		return Name{ "email", value };
+	QString text = value.trimmed();
+	if (nid != NID_commonName || text.isEmpty())
+		return Name{ QString(), value };
+	QByteArray net;
+	int prefix;
+	if (DocumentReader::full("[0-9A-Fa-f:.]+", text) &&
+	    cidr(text + "/0", &net, &prefix))
+		/* 010.0.0.1: readers do not agree which address it is */
+		return Name{ net.size() == 4 && NameForm::ipText(net) != text ?
+				"other" : "ip", value, net };
+	bool host = (text.contains('.') || text.contains('*')) &&
+		DocumentReader::full("[A-Za-z0-9._*-]+", text);
+	return Name{ host ? "dns" : QString(), value };
+}
+
+/* The same name in the normal form of its kind */
+bool sameName(const Name &a, const Name &b)
+{
+	if (a.form != b.form || a.form == "other")
+		return false;
+	if (a.form == "ip")
+		return NameForm::unmapped(a.ip) == NameForm::unmapped(b.ip);
+	NameForm x = normalForm(a.form, a, QJsonObject());
+	NameForm y = normalForm(b.form, b, QJsonObject());
+	return x.ok() && y.ok() && x.text == y.text;
+}
+
+bool anyMatches(const QList<NamePattern> &patterns, const QString &value)
+{
+	for (const NamePattern &p : patterns)
+		if (p.matches(value))
+			return true;
+	return false;
+}
+
+/* An allow rule for this kind of name admits it. A policy without allow
+ * rules for the kind says nothing about it */
+bool admits(const QJsonObject &names, Name n)
+{
+	if (n.form == "other" ||
+	    (n.form == "ip" && n.ip.size() != 4 && n.ip.size() != 16))
+		return false;
+	QJsonObject rules = names[n.form].toObject();
+	n.normal = normalForm(n.form, n, rules);
+	if (!n.normal.ok())
+		return false;
+	for (const QJsonValue &r : rules["allow"].toArray())
+		if (matches(n.form, r, n, false))
+			return true;
+	return false;
+}
+
 } // namespace
+
+void Policy::checkCovered(const NameCover &cover, const pki_x509 *cert,
+			const QList<Policy> &policies)
+{
+	if (!cover.active)
+		return;
+	QList<Name> registered;
+	if (cover.renewed) {
+		X509 *old = cover.renewed->getCert();
+		registered = sanNames(old);
+		const X509_NAME *s = X509_get_subject_name(old);
+		for (int i = 0; i < X509_NAME_entry_count(s); i++)
+			registered << subjectName(X509_NAME_get_entry(s, i));
+	} else if (!cover.host.isEmpty()) {
+		registered << Name{ "dns", cover.host };
+	}
+
+	auto covered = [&](const Name &n, bool cn) {
+		for (const Name &r : registered)
+			if (sameName(r, n))
+				return true;
+		if (cover.renewed)
+			return false;
+		/* the bytes that were compared with the registration */
+		if (n.form == "uri" && !cover.uri.isEmpty() &&
+		    n.value == cover.uri)
+			return true;
+		if (cn && !cover.user.isEmpty()) {
+			NameForm user = NameForm::ofDn(cover.user);
+			NameForm value = NameForm::ofDn(n.value);
+			if (user.ok() && value.ok() && user.text == value.text)
+				return true;
+		}
+		if (cover.listed)
+			return anyMatches(n.form == "dns" ? cover.hosts :
+				n.form == "ip" ? cover.addresses :
+				n.form == "uri" ? cover.uris :
+				n.form == "email" ? cover.mailboxes :
+				QList<NamePattern>(), n.form == "ip" ?
+				NameForm::ipText(NameForm::unmapped(n.ip)) :
+				n.value);
+		for (const Policy &p : policies)
+			if (admits(p.doc["names"].toObject(), n))
+				return true;
+		return false;
+	};
+	auto refuse = [](const QString &value) {
+		throw serviceError("san_not_registered",
+			tr("The name '%1' is not registered").arg(value));
+	};
+
+	X509 *x = cert->getCert();
+	for (const Name &n : sanNames(x))
+		if (!covered(n, false))
+			refuse(n.value);
+	const X509_NAME *subject = X509_get_subject_name(x);
+	for (int i = 0; i < X509_NAME_entry_count(subject); i++) {
+		const X509_NAME_ENTRY *e = X509_NAME_get_entry(subject, i);
+		Name n = subjectName(e);
+		if (n.form.isEmpty())
+			continue;
+		bool cn = n.form != "email";
+		/* a wildcard in the CN is nobody's name, whatever a rule says;
+		 * nor is one with spaces around it */
+		if ((cn && (n.value.contains('*') ||
+			    n.value != n.value.trimmed())) || !covered(n, cn))
+			refuse(n.value);
+	}
+}
 
 /* The first field of a uniqueness rule in which two certificates are
  * equal, empty if none */
@@ -669,8 +800,10 @@ void Policy::check(const IssuanceSpec &spec, const pki_x509 *cert,
 		revoked << QString::number(q.value(0).toLongLong()) + ":" +
 			IssuerState::normalized(q.value(1).toString());
 	}
-	qlonglong predecessor = spec.predecessor ?
-			spec.predecessor->getSqlItemId().toLongLong() : 0;
+	const pki_x509 *replaced = spec.predecessor ? spec.predecessor :
+						spec.replaces;
+	qlonglong predecessor = replaced ?
+			replaced->getSqlItemId().toLongLong() : 0;
 	/* the issuer is every CA item with the name and key of the signer:
 	 * a renewal of the CA does not empty the scope (BTD-344) */
 	QSet<qlonglong> signers;

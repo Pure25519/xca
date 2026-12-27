@@ -746,6 +746,16 @@ IssuanceSpec Profile::apply(pki_x509req *request, pki_key *key,
 		policy.forbiddenCharacters += f.toObject()["characters"].toString();
 	spec.subject = subject;
 
+	/* an enrollment, whether the profile uses the values or not */
+	spec.cover = reg.cover;
+	spec.cover.uri = reg.applicationUri;
+	spec.cover.host = reg.httpsHost;
+	spec.cover.user = reg.userName;
+	spec.replaces = reg.replaces;
+	spec.protocol = reg.protocol;
+	spec.alias = reg.alias;
+	spec.registration = reg.id;
+
 	/* the extensions the profile fixes */
 	QJsonObject bc = doc["basic_constraints"].toObject();
 	e.basicCA = bc["ca"].toBool() ? ExtensionSpec::bc_ca :

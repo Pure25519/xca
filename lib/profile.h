@@ -91,6 +91,13 @@ class Registration
 	 * certificate (command line, REST); ignored where the registration
 	 * of a device may hold more than one profile needs (EST, CMP) */
 	bool refuseUnused{};
+	/* Set by an enrollment through EST or CMP (BTD-356), see
+	 * IssuanceSpec; the registered values of cover come from above */
+	NameCover cover{};
+	const pki_x509 *replaces{};
+	QString protocol{};
+	QString alias{};
+	qint64 id{};
 };
 
 class Profile
