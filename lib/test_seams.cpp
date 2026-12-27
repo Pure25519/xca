@@ -10,7 +10,12 @@
 static int nestedRollback;
 
 static QString failedTable;
-static int checkSkips, checkFailures;
+static int checkSkips, checkFailures, checks;
+
+int TestSeams::tableChecks()
+{
+	return checks;
+}
 
 void TestSeams::failCheckOf(const QString &table, int skip, int times)
 {
@@ -21,6 +26,7 @@ void TestSeams::failCheckOf(const QString &table, int skip, int times)
 
 bool TestSeams::checkFails(const QString &table)
 {
+	checks++;
 	if (table != failedTable || checkFailures <= 0)
 		return false;
 	if (checkSkips > 0) {

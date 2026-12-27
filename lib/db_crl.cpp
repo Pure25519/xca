@@ -7,6 +7,7 @@
 
 
 #include "db_crl.h"
+#include "index_check.h"
 #include "issuer_state.h"
 #include "issuance_checks.h"
 #include "db_x509.h"
@@ -259,6 +260,7 @@ pki_crl *db_crl::newCrl(const ServiceContext &ctx, const crljob &task,
 					QString(), params, [&]() {
 			unlock.add(cert ? cert->getRefKey() : nullptr);
 		}, [&]() {
+			IndexCheck::gateCrl();
 			pki_crl *crl = nullptr;
 			x509v3ext e;
 			X509V3_CTX ext_ctx;

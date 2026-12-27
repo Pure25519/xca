@@ -253,6 +253,7 @@ static CaUrlNotes planCertificate(CommandContext &ctx, IssuanceSpec &spec)
 		throw serviceError("no_private_signing_key", QObject::tr(
 			"The key you selected for signing is not a private one."));
 	IssuanceChecks::preflight(spec, params);
+	IndexCheck::gateCertificate();
 	unlockCheck(signkey);
 	bool capped;
 	a1time end = spec.effectiveNotAfter(&capped);

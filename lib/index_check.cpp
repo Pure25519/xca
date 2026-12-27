@@ -409,3 +409,23 @@ void IndexCheck::report()
 		warnUser(code, lines.join(" "));
 	}
 }
+
+static QStringList crlTables()
+{
+	/* settings: the CRL policy is read by an index until BTD-355 */
+	return { "certs", "x509super", "authority", "revocations",
+		"private_keys", "tokens", "settings" };
+}
+
+void IndexCheck::gateCrl()
+{
+	database_model::refuseIncomplete();
+	refuse(crlTables());
+}
+
+void IndexCheck::gateCertificate()
+{
+	database_model::refuseIncomplete();
+	refuse(crlTables() + QStringList{ "policies", "profiles",
+		"issued_profiles" });
+}

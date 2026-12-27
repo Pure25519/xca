@@ -1168,6 +1168,7 @@ pki_x509 *db_x509::issue(const IssuanceSpec &spec, AuditParams &params,
 	 * other process stores one until this issuance commits (BTD-201) */
 	Transaction;
 	TransThrow();
+	IndexCheck::gateCertificate();
 
 	IssuanceChecks::spec(spec);
 

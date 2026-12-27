@@ -116,6 +116,8 @@ void pki_x509req::createReq(pki_key *key, const x509name &dn,
 		return;
 	}
 	AuditKey::refuseSigning(key);
+	/* the key and the token data are read by item (BTD-372) */
+	IndexCheck::refuse({ "private_keys", "tokens" });
 
 	certBuild::check(X509_REQ_set_version(request, 0L), "request_version");
 	certBuild::check(X509_REQ_set_pubkey(request, key->getPubKey()),

@@ -91,6 +91,8 @@ namespace TestSeams
 	void failCheckOf(const QString &table, int skip = 0, int times = 1);
 	/* Called for each table that is checked */
 	bool checkFails(const QString &table);
+	/* how often checkFails() was called: the checks of tables that ran */
+	int tableChecks();
 	/* CertIndex::hash (BTD-162): while on, every text hashes to the
 	 * same value, a collision of all subjects and SAN values */
 	void forceFilterHash(bool on);

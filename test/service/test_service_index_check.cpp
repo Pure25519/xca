@@ -13,15 +13,19 @@
 
 #include "lib/audit.h"
 #include "lib/database_model.h"
+#include "lib/db_crl.h"
 #include "lib/db_key.h"
 #include "lib/db_temp.h"
+#include "lib/db_x509req.h"
 #include "lib/db_x509.h"
 #include "lib/exception.h"
 #include "lib/func_base.h"
 #include "lib/index_check.h"
 #include "lib/issuance.h"
 #include "lib/issuer_state.h"
+#include "lib/request.h"
 #include "lib/pki_x509.h"
+#include "lib/pki_crl.h"
 #include "lib/pki_evp.h"
 #include "lib/pki_temp.h"
 #include "lib/template.h"
@@ -118,6 +122,9 @@ class test_service_index_check : public ServiceTestCase
 	void keysAreReadFromTheirOwnRows();
 	void changeGoesToItsOwnRow();
 	void noVacuumWithAProblem();
+	void damagedTableStopsTheSignature_data();
+	void damagedTableStopsTheSignature();
+	void oneCheckAfterAForeignCommit();
 	void dumpsAreClean_data();
 	void dumpsAreClean();
 };
@@ -588,8 +595,10 @@ pki_x509 *test_service_index_check::issue(const QString &cn,
 	spec.hashAlgo = digest(NID_sha256);
 	spec.extensions.basicCA = signer ? ExtensionSpec::bc_not_ca :
 					ExtensionSpec::bc_ca;
-	spec.extensions.keyUsage << (signer ? "digitalSignature" :
-						"keyCertSign");
+	if (signer)
+		spec.extensions.keyUsage << "digitalSignature";
+	else
+		spec.extensions.keyUsage << "keyCertSign" << "cRLSign";
 	return Database.model<db_x509>()->newCert(ctx, spec);
 }
 
@@ -1065,6 +1074,137 @@ void test_service_index_check::noVacuumWithAProblem()
 	int before = value("PRAGMA schema_version").toInt();
 	reopenDatabase();
 	QCOMPARE(value("PRAGMA schema_version").toInt(), before);
+}
+
+/* An index that says something else than its table, made by another
+ * program after the opening */
+static bool damage(const QString &table, const QString &dbFile)
+{
+	bool ok;
+	{
+		QSqlDatabase db = QSqlDatabase::addDatabase("QSQLITE",
+							"damage");
+		db.setDatabaseName(dbFile);
+		ok = db.open();
+		QSqlQuery q(db);
+		ok = ok && q.exec("PRAGMA table_info(" + table + ")") &&
+			q.next();
+		QString column = ok ? q.value(1).toString() : QString();
+		q.finish();
+		ok = ok && q.exec("INSERT INTO " + table + " DEFAULT VALUES");
+		ok = ok && q.exec("CREATE INDEX zz ON " + table +
+				" (length('a'))");
+		ok = ok && q.exec("PRAGMA writable_schema=ON") &&
+			q.exec(QString("UPDATE sqlite_master SET sql='CREATE "
+				"INDEX zz ON %1 (%2)' WHERE name='zz'")
+				.arg(table, column)) &&
+			q.exec("PRAGMA writable_schema=RESET");
+		if (!ok)
+			qCritical() << table << q.lastError().text();
+	}
+	QSqlDatabase::removeDatabase("damage");
+	return ok;
+}
+
+void test_service_index_check::damagedTableStopsTheSignature_data()
+{
+	QTest::addColumn<QString>("table");
+	QTest::addColumn<QString>("signature");
+	QTest::addColumn<bool>("refused");
+
+	const QStringList both = { "certs", "x509super", "authority",
+		"revocations", "private_keys", "tokens", "settings" };
+	const QStringList certificate = { "policies", "profiles",
+		"issued_profiles" };
+	for (const char *signature : { "crl", "certificate", "renewal" }) {
+		bool crl = !qstrcmp(signature, "crl");
+		for (const QString &table : both + certificate)
+			QTest::addRow("%s, %s", CCHAR(table), signature)
+				<< table << QString(signature)
+				<< (!crl || both.contains(table));
+		for (const char *table : { "items", "crls", "saved_queries" })
+			QTest::addRow("%s, %s", table, signature)
+				<< QString(table) << QString(signature)
+				<< false;
+	}
+	/* a request reads its key only */
+	for (const char *table : { "private_keys", "tokens", "revocations" })
+		QTest::addRow("%s, request", table) << QString(table)
+			<< QString("request")
+			<< (qstrcmp(table, "revocations") != 0);
+}
+
+void test_service_index_check::damagedTableStopsTheSignature()
+{
+	QFETCH(QString, table);
+	QFETCH(QString, signature);
+	QFETCH(bool, refused);
+	pki_x509 *root = issue("Root", nullptr);
+	pki_x509 *alice = issue("alice", root);
+	pki_key *key = Database.model<db_key>()->newKey(
+			keyjob("EC:prime256v1"), "bob key");
+	QVERIFY(root && alice && key);
+	RenewalSpec renewal;
+	renewal.predecessor = alice;
+	renewal.validity = IsoDuration::parse("P30D");
+	renewal.hashAlgo = digest(NID_sha256);
+	IssuanceSpec again = renewal.issuanceSpec();
+	QVERIFY(damage(table, dbFile));
+	RequestSpec request;
+	request.name = "carol";
+	request.subject.addEntryByNid(NID_commonName, "carol");
+	/* the key of the first row of private_keys, which the damaged index
+	 * of damage() still finds: the unlock reads it before the gate */
+	request.key = root->getRefKey();
+	request.hashAlgo = digest(NID_sha256);
+	request.extensions.basicCA = ExtensionSpec::bc_not_ca;
+	QString count = "SELECT (SELECT COUNT(*) FROM certs) || ' ' || "
+		"(SELECT COUNT(*) FROM crls) || ' ' || "
+		"(SELECT COUNT(*) FROM requests)";
+	QString before = value(count).toString();
+	QString code;
+	try {
+		if (signature == "crl")
+			Database.model<db_crl>()->newCrl(ctx, crljob(root));
+		else if (signature == "certificate")
+			issue("bob", root, key);
+		else if (signature == "request")
+			Database.model<db_x509req>()->newRequest(ctx, request);
+		else
+			Database.model<db_x509>()->newCert(ctx, again);
+	} catch (serviceError &err) {
+		code = err.code;
+	}
+	QCOMPARE(code, refused ? QString("database_index_damaged") :
+				QString());
+	QCOMPARE(value(count).toString() == before, refused);
+	/* the made up row is no item: gone before cleanup() looks */
+	QVERIFY(sql("DROP INDEX zz"));
+	QVERIFY(sql("DELETE FROM " + table + " WHERE rowid="
+			"(SELECT MIN(rowid) FROM " + table + " WHERE " +
+			(table == "certs" || table == "crls" ?
+				"item IS NULL" : "0") + ")"));
+}
+
+/* The tables are checked once for what another program committed, not at
+ * every signature */
+void test_service_index_check::oneCheckAfterAForeignCommit()
+{
+	pki_x509 *root = issue("Root", nullptr);
+	QVERIFY(Database.model<db_crl>()->newCrl(ctx, crljob(root)));
+	{
+		QSqlDatabase other = QSqlDatabase::addDatabase("QSQLITE",
+							"other");
+		other.setDatabaseName(dbFile);
+		QVERIFY(other.open());
+		QVERIFY(sql("CREATE TABLE zz (a)", other));
+	}
+	QSqlDatabase::removeDatabase("other");
+	int before = TestSeams::tableChecks();
+	QVERIFY(Database.model<db_crl>()->newCrl(ctx, crljob(root)));
+	QCOMPARE(TestSeams::tableChecks() - before, 7);
+	QVERIFY(Database.model<db_crl>()->newCrl(ctx, crljob(root)));
+	QCOMPARE(TestSeams::tableChecks() - before, 7);
 }
 
 void test_service_index_check::dumpsAreClean_data()
