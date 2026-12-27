@@ -19,14 +19,17 @@
 #include <functional>
 #include <memory>
 
+#include <QFile>
 #include <QJsonObject>
 #include <QSqlQuery>
+#include <QTemporaryDir>
 
 #include <openssl/bn.h>
 #include <openssl/core_names.h>
 #include <openssl/dsa.h>
 #include <openssl/ecdsa.h>
 #include <openssl/evp.h>
+#include <openssl/x509v3.h>
 
 #include "lib/audit.h"
 #include "lib/db_key.h"
@@ -39,6 +42,10 @@
 #include "lib/pk11_attribute.h"
 #include "lib/pki_scard.h"
 #include "lib/pki_x509.h"
+#include "lib/pki_x509req.h"
+#include "lib/db_x509req.h"
+#include "lib/profile.h"
+#include "lib/profile_store.h"
 #include "lib/test_seams.h"
 
 #include "test/SoftHsmToken.h"
@@ -376,6 +383,7 @@ class test_service_softhsm : public ServiceTestCase
 	void renameCertificateOnToken();
 	void deleteKeyOnToken();
 	void deleteCertificateOnToken();
+	void profileWithTokenCa();
 	void wrongPinIsTokenError();
 	void secondKeyOfCurveGetsOwnObject();
 	void otherCurveGetsOwnObject();
@@ -669,6 +677,88 @@ void test_service_softhsm::deleteCertificateOnToken()
 
 /* A wrong PIN: token_error, the label and the name stay, and the
  * failure is audited */
+/* The CA key on the token, issuing under a stored profile (BTD-353): a wrong
+ * PIN is found before anything is written, and every failure is one entry
+ * that names the profile and the CA. The signature itself needs the PKCS#11
+ * provider of BTD-17; then the last part issues. */
+void test_service_softhsm::profileWithTokenCa()
+{
+	emptyToken();
+	pki_key *key = keys()->newKey(ctx, keyjob("EC:prime256v1"), "BTD-353 CA");
+	QVERIFY(key);
+	IssuanceSpec s;
+	s.name = "BTD-353 CA";
+	s.subject.addEntryByNid(NID_commonName, s.name);
+	s.key = key;
+	s.notBefore = a1time(QDateTime::currentDateTimeUtc().addDays(-1));
+	s.notAfter = a1time(QDateTime::currentDateTimeUtc().addDays(1000));
+	s.hashAlgo = digest(NID_sha256);
+	s.extensions.basicCA = ExtensionSpec::bc_ca;
+	s.extensions.basicCritical = true;
+	s.extensions.subjectKeyId = true;
+	s.extensions.keyUsage << "keyCertSign" << "cRLSign";
+	s.extensions.keyUsageCritical = true;
+	pki_x509 *ca = nullptr;
+	TRY(ca = Database.model<db_x509>()->newCert(ctx, s));
+	QVERIFY(ca);
+	QCOMPARE(moveToToken(key), QString());
+	QVERIFY(ca->getRefKey() && ca->getRefKey()->isToken());
+	ProfileStore::importFile(ctx, "profile",
+		SERVICE_TEST_DATA "/profiles/tls-server-web.json");
+	ProfileStore::assign(ctx, ca, "profile", "tls-server-web");
+
+	PKey device = newPKey("EC", "P-256");
+	X509_REQ *r = X509_REQ_new();
+	X509_REQ_set_version(r, X509_REQ_VERSION_1);
+	X509_NAME *n = X509_NAME_new();
+	X509_NAME_add_entry_by_NID(n, NID_commonName, MBSTRING_UTF8,
+		(const unsigned char *)"plc10.example", -1, -1, 0);
+	X509_REQ_set_subject_name(r, n);
+	X509_NAME_free(n);
+	X509_REQ_set_pubkey(r, device.get());
+	STACK_OF(X509_EXTENSION) *exts = sk_X509_EXTENSION_new_null();
+	sk_X509_EXTENSION_push(exts, X509V3_EXT_conf_nid(nullptr, nullptr,
+		NID_subject_alt_name, "DNS:plc10.example"));
+	X509_REQ_add_extensions(r, exts);
+	sk_X509_EXTENSION_pop_free(exts, X509_EXTENSION_free);
+	X509_REQ_sign(r, device.get(), EVP_sha256());
+	unsigned char *der = nullptr;
+	int len = i2d_X509_REQ(r, &der);
+	X509_REQ_free(r);
+	QTemporaryDir tmp;
+	QFile f(tmp.filePath("plc10.csr"));
+	QVERIFY(len > 0 && f.open(QIODevice::WriteOnly) &&
+		f.write((const char *)der, len) == len);
+	f.close();
+	OPENSSL_free(der);
+	pki_x509req *req = new pki_x509req("plc10");
+	TRY(req->fload(f.fileName()));
+	req = dynamic_cast<pki_x509req *>(
+			Database.model<db_x509req>()->insert(req));
+	QVERIFY(req);
+
+	auto issue = [&]() { ProfileStore::issue(ctx, ca, "tls-server-web",
+				req, nullptr, Registration()); };
+	for (bool wrong : { true, false }) {
+		TokenPinScope pin(wrong ? SoftHsmToken::wrongPinSource :
+					SoftHsmToken::pinSource);
+		int before = AuditLog::entries().size();
+		QString code = codeOf(issue);
+		QVERIFY2(wrong ? code.contains("CKR_PIN_INCORRECT") :
+				code == "signing_failed", CCHAR(code));
+		QCOMPARE(AuditLog::entries().size(), before + 1);
+		AuditEntry e = last();
+		QCOMPARE(e.action, QString("certificate.issue"));
+		QCOMPARE(e.result, QString("failure"));
+		QCOMPARE(e.errorCode, QString(wrong ? "internal_error" :
+						"signing_failed"));
+		QCOMPARE(e.params["profile"].toString(),
+			QString("tls-server-web"));
+		QCOMPARE(e.params["ca_id"].toLongLong(),
+			ca->getSqlItemId().toLongLong());
+	}
+}
+
 void test_service_softhsm::wrongPinIsTokenError()
 {
 	pki_key *key = tokenKey("BTD-126 kept");

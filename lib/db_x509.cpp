@@ -673,19 +673,6 @@ static void predecessorExtensions(const IssuanceSpec &spec, pki_x509 *cert,
 	}
 }
 
-/* The subject as given, byte for byte; with a profile that adds a
- * missing O, that O after the CSR's own RDNs (BTD-65) */
-static x509name subjectOf(const IssuanceSpec &spec)
-{
-	x509name subject(spec.subject);
-	const QString &o = spec.csrPolicy.missingO;
-	if (spec.csrPolicy.profile && !o.isEmpty() &&
-	    X509_NAME_get_index_by_NID(subject.get0(),
-				NID_organizationName, -1) < 0)
-		subject.addEntryByNid(NID_organizationName, o);
-	return subject;
-}
-
 /* Under a profile the SAN is the CSR's, in its order and encoding, with
  * the profile's criticality; the registered ApplicationUri is appended
  * when the CSR has none. A dNSName is made from the CN only when a
@@ -1094,6 +1081,8 @@ pki_x509 *db_x509::issue(const IssuanceSpec &spec, AuditParams &params,
 	X509V3_CTX ext_ctx{};
 
     try {
+	/* before the password or PIN is asked for */
+	IssuanceChecks::spec(spec);
 	/* the password or PIN of the signing key before the transaction:
 	 * no prompt while the database is locked (BTD-273) */
 	KeyUnlock unlock;
@@ -1104,8 +1093,6 @@ pki_x509 *db_x509::issue(const IssuanceSpec &spec, AuditParams &params,
 	 * other process stores one until this issuance commits (BTD-201) */
 	Transaction;
 	TransThrow();
-
-	IssuanceChecks::spec(spec);
 
 	// Step 1 - Subject and key
 	if (spec.request) {
@@ -1129,7 +1116,7 @@ pki_x509 *db_x509::issue(const IssuanceSpec &spec, AuditParams &params,
 	cert = new pki_x509();
 	cert->setIntName(spec.name.isEmpty() && spec.request ?
 			spec.request->getIntName() : spec.name);
-	cert->setSubject(subjectOf(spec));
+	cert->setSubject(spec.issuedSubject());
 	cert->setPubKey(clientkey);
 
 	// Step 2 - select Signing

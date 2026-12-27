@@ -82,6 +82,9 @@ class JsonReport
 	 * (schema saved-query) of SavedQueries::Query::toJson() */
 	static QJsonObject queryList(const QJsonArray &queries);
 	static QJsonObject savedQuery(const QJsonObject &query);
+	/* the documents of ProfileStore (BTD-353): kind profiles or policies */
+	static QJsonObject documentList(const char *kind,
+				const QJsonArray &documents);
 	static QJsonObject issuerList(const QList<pki_x509 *> &issuers);
 	/* only: the item ids of the certificates to list (xca-server's CA
 	 * scope, BTD-156); every certificate without it */

@@ -48,14 +48,14 @@ QString checkIp(const QString &ip)
 	return asUsage([&]() { return dntext::checkIp(ip, "--ip"); });
 }
 
-QString checkDns(const QString &dns)
+QString checkDns(const QString &dns, const QString &option)
 {
-	return asUsage([&]() { return dntext::checkDns(dns, "--dns"); });
+	return asUsage([&]() { return dntext::checkDns(dns, option); });
 }
 
-QString checkUri(const QString &uri)
+QString checkUri(const QString &uri, const QString &option)
 {
-	return asUsage([&]() { return dntext::checkUri(uri, "--uri"); });
+	return asUsage([&]() { return dntext::checkUri(uri, option); });
 }
 
 QString checkEmail(const QString &email)

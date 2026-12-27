@@ -645,6 +645,10 @@ class AuditFailureCapture
 	/* Appends the captured entries again and forgets them; call it
 	 * outside any transaction. Throws errorEx like append(). */
 	QList<AuditEntry> replay();
+	/* The same for a caller that has an exception on its way: through
+	 * AuditLog::appendFailure(), which never throws and keeps the names
+	 * of the entries it could not write (BTD-274) */
+	void replayFailures();
 	void discard()
 	{
 		captured.clear();

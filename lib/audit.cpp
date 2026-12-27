@@ -2271,6 +2271,16 @@ void AuditFailureCapture::record(const ServiceContext &ctx,
 					params, result, errorCode };
 }
 
+void AuditFailureCapture::replayFailures()
+{
+	QList<entry> list;
+
+	list.swap(captured);
+	for (const entry &e : list)
+		AuditLog::appendFailure(e.ctx, e.action, e.objectType,
+				e.objectId, e.params, e.errorCode, e.result);
+}
+
 QList<AuditEntry> AuditFailureCapture::replay()
 {
 	QList<entry> list;

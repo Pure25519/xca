@@ -321,9 +321,10 @@ a1time IssuanceSpec::requestedNotAfter() const
 
 IsoDuration IsoDuration::parse(const QString &text, QString *error)
 {
-	static const QRegularExpression re(
-		"^P(?:(\\d+)Y)?(?:(\\d+)M)?(?:(\\d+)W)?(?:(\\d+)D)?"
-		"(?:T(?:(\\d+)H)?(?:(\\d+)M)?(?:(\\d+)S)?)?$");
+	/* the whole text: "$" would let a final line feed through */
+	static const QRegularExpression re(QRegularExpression::anchoredPattern(
+		"P(?:(\\d+)Y)?(?:(\\d+)M)?(?:(\\d+)W)?(?:(\\d+)D)?"
+		"(?:T(?:(\\d+)H)?(?:(\\d+)M)?(?:(\\d+)S)?)?"));
 	IsoDuration d;
 	QRegularExpressionMatch m = re.match(text);
 	QString why;
@@ -392,6 +393,16 @@ QString IsoDuration::toString() const
 	if (!t.isEmpty())
 		s += "T" + t;
 	return s == "P" ? QString("PT0S") : s;
+}
+
+x509name IssuanceSpec::issuedSubject() const
+{
+	x509name s(subject);
+	const QString &o = csrPolicy.missingO;
+	if (csrPolicy.profile && !o.isEmpty() &&
+	    X509_NAME_get_index_by_NID(s.get0(), NID_organizationName, -1) < 0)
+		s.addEntryByNid(NID_organizationName, o);
+	return s;
 }
 
 bool RenewalSpec::rekey() const

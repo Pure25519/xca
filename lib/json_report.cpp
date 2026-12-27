@@ -518,6 +518,12 @@ QJsonObject JsonReport::queryList(const QJsonArray &queries)
 	return list("queries", queries);
 }
 
+QJsonObject JsonReport::documentList(const char *kind,
+				const QJsonArray &documents)
+{
+	return list(kind, documents);
+}
+
 QJsonObject JsonReport::savedQuery(const QJsonObject &query)
 {
 	QJsonObject o = query;

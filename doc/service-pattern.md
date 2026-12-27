@@ -177,13 +177,14 @@ How each command handles it:
 | `xca --list-items`, `--issuers`, `--index`, `--hierarchy`, `--print`, `--select`, `--audit-verify`, `--audit-export` | reads | no entry |
 | `xca --audit-adopt` | none | the audit function writes its own entry |
 | `bxc-pki init`, `sign` | options, references, keys | `certificate.issue` |
+| `bxc-pki sign --profile` | as `sign` | `ProfileStore::issue()` writes the entry of everything the profile, the request or a policy refuses, with `profile`, `ca_id`, `name` and `subject`: one entry, whether it or `newCert()` found the reason (BTD-353) |
 | `bxc-pki request-cert` | options, key type, `--hash` | `request.create` |
 | `bxc-pki renew` | references, options | `certificate.renew`; the handler's own refusal entry (`auditRefusal`) as before |
 | `bxc-pki revoke` | selectors, reason, dates | `certificate.revoke`; `auditRefusal` as before |
 | `bxc-pki crl` | `--ca`, `--this-update`, CRL options, `--out` | `crl.generate` |
 | `bxc-pki export` | reference, format options, budgets | `object.export`; `auditRefusal` as before |
 | `bxc-pki bootstrap` | file, schema, references | its own `bootstrap.apply` failure entry (BTD-166); file errors before the database is open write none |
-| `bxc-pki list`, `show` | reads | no entry |
+| `bxc-pki list`, `show`, `profile-list`, `profile-show`, `policy-list`, `policy-show` | reads | no entry |
 | any bxc-pki command | `--plan` | the `cli.plan` entry, success or failure (BTD-41) |
 
 For the bxc-pki commands the runner does it, not every handler. `Command::auditAction` and `auditObject` declare the intended action and object type. `runInTransaction()` writes their failure entry after the rollback, with the parameter `command`, but only when the failed run left no failure entry of a service call or an `auditRefusal()`. Its `AuditFailureCapture` sees those entries, so no request is audited twice.

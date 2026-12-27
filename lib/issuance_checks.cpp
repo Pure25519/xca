@@ -275,13 +275,16 @@ static QString entryText(const GENERAL_NAME *gn)
 /* The SAN rules of a profile, for a CSR's SAN and for the SAN of a
  * server-side key from its registration (BTD-65, BTD-191): the
  * ApplicationUri of the registration, once; the name types and counts of
- * the profile; no wildcard unless it allows them. label names the
- * source in messages. */
+ * the profile; no wildcard unless it allows them; the registered host of
+ * an HTTPS profile among the dNSNames (BTD-353). label names the source
+ * in messages. */
 static void sanRules(const GENERAL_NAMES *san, const CsrPolicy &policy,
 		const QString &label)
 {
 	QMap<int, int> counts;
 	int uris = 0;
+	/* san.dns_from_cn makes a dNSName of the CN, which is the host */
+	bool host = policy.registeredHost.isEmpty() || policy.dnsFromCn;
 	for (int i = 0; i < sk_GENERAL_NAME_num(san); i++) {
 		const GENERAL_NAME *gn = sk_GENERAL_NAME_value(san, i);
 		if (gn->type == GEN_URI) {
@@ -312,6 +315,12 @@ static void sanRules(const GENERAL_NAMES *san, const CsrPolicy &policy,
 			throw serviceError("csr_san_wildcard",
 				tr("The profile allows no wildcard dNSName, %1 asks for %2")
 				.arg(label, entryText(gn)));
+		if (gn->type == GEN_DNS)
+			host |= QString::fromLatin1((const char *)
+				ASN1_STRING_get0_data(gn->d.dNSName),
+				ASN1_STRING_get_length(gn->d.dNSName))
+				.compare(policy.registeredHost,
+					Qt::CaseInsensitive) == 0;
 		counts[gn->type]++;
 	}
 	for (auto c = policy.sanCounts.begin(); c != policy.sanCounts.end(); ++c) {
@@ -327,6 +336,46 @@ static void sanRules(const GENERAL_NAMES *san, const CsrPolicy &policy,
 			tr("%1 has %2 DNS names and IP addresses, the profile needs at least %3")
 			.arg(label).arg(counts.value(GEN_DNS) + counts.value(GEN_IPADD))
 			.arg(policy.dnsOrIpMin));
+	if (!host)
+		throw serviceError("csr_host_mismatch",
+			tr("The registered host '%1' is no dNSName of %2")
+			.arg(policy.registeredHost, label));
+}
+
+/* Every value of attribute nid in the subject of a CSR is the registered
+ * one, compared in the normal form of a name policy (BTD-347); a value
+ * without a normal form is never equal. Returns their number. */
+static int registeredValues(X509_REQ *req, int nid, const QString &registered,
+		const QString &error, const QString &label)
+{
+	const X509_NAME *subject = X509_REQ_get_subject_name(req);
+	NameForm want = NameForm::ofDn(registered);
+	int n = 0;
+	for (int i = -1; (i = X509_NAME_get_index_by_NID(subject, nid, i)) >= 0;
+	     n++) {
+		QString value = NameForm::dnText(X509_NAME_ENTRY_get_data(
+					X509_NAME_get_entry(subject, i)));
+		NameForm got = NameForm::ofDn(value);
+		if (!got.ok() || !want.ok() || got.text != want.text)
+			throw serviceError(error,
+				tr("The %1 '%2' of %3 is not the registered '%4'")
+				.arg(OBJ_nid2sn(nid), value, label, registered));
+	}
+	return n;
+}
+
+/* The bytes of the extension are the DER of what was decoded: with other
+ * lengths or bytes behind the names, the certificate would carry what no
+ * rule has seen (BTD-353) */
+static bool isDer(X509_EXTENSION *ext, const GENERAL_NAMES *names)
+{
+	unsigned char *der = nullptr;
+	int len = i2d_GENERAL_NAMES(names, &der);
+	const ASN1_OCTET_STRING *data = X509_EXTENSION_get_data(ext);
+	bool same = len >= 0 && len == ASN1_STRING_get_length(data) &&
+		!memcmp(der, ASN1_STRING_get0_data(data), len);
+	OPENSSL_free(der);
+	return same;
 }
 
 /* The SAN a profile built from the registration of a server-side key,
@@ -429,14 +478,15 @@ void IssuanceChecks::request(const IssuanceSpec &spec, AuditParams &params)
 		if (error.isEmpty() &&
 		    OBJ_obj2nid(X509_EXTENSION_get_object(e)) == NID_subject_alt_name) {
 			san.reset((GENERAL_NAMES *)X509V3_EXT_d2i(e));
-			if (!san)
+			/* a profile copies the bytes of the CSR */
+			if (!san || (policy.profile && !isDer(e, san.get())))
 				error = "csr_san_invalid";
 		}
 		if (!error.isEmpty()) {
 			sk_X509_EXTENSION_pop_free(exts, X509_EXTENSION_free);
 			ign_openssl_error();
 			throw serviceError(error, error == "csr_san_invalid" ?
-				tr("The subject alternative name of '%1' does not decode").arg(csr) :
+				tr("The subject alternative name of '%1' is no valid DER").arg(csr) :
 				tr("'%1' requests the extension %2 more than once").arg(csr, oid));
 		}
 	}
@@ -496,9 +546,21 @@ void IssuanceChecks::request(const IssuanceSpec &spec, AuditParams &params)
 		}
 	}
 
-	/* the SAN under a profile (BTD-65) */
-	if (policy.profile)
-		sanRules(san.get(), policy, QString("'%1'").arg(csr));
+	if (!policy.profile)
+		return;
+	/* the SAN under a profile (BTD-65), then the subject of the CSR, not
+	 * spec.subject, which a profile may have normalized (BTD-353) */
+	QString label = QString("'%1'").arg(csr);
+	sanRules(san.get(), policy, label);
+	if (!policy.registeredCn.isEmpty() &&
+	    !registeredValues(req, NID_commonName, policy.registeredCn,
+				"csr_cn_mismatch", label))
+		throw serviceError("csr_cn_mismatch",
+			tr("%1 has no common name, the registered one is '%2'")
+			.arg(label, policy.registeredCn));
+	if (!policy.missingO.isEmpty())
+		registeredValues(req, NID_organizationName, policy.missingO,
+				"csr_o_mismatch", label);
 }
 
 /* OPC UA chains (OPC 10000-6 6.2, PLAN.md 14.4) */
