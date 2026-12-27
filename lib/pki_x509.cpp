@@ -971,6 +971,14 @@ bool pki_x509::verify_only(const pki_x509 *signer) const
 	return verified != 0;
 }
 
+bool pki_x509::signatureVerifies(const pki_x509 *signer) const
+{
+	EVP_PKEY *pub = X509_get0_pubkey(signer->getCert());
+	bool ok = pub && X509_verify(cert, pub) == 1;
+	ign_openssl_error();
+	return ok;
+}
+
 bool pki_x509::verify(pki_x509 *signer)
 {
 	if (getSigner() || !signer)

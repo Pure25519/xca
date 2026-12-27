@@ -94,6 +94,9 @@ class pki_x509 : public pki_x509super
 		QString getIndexEntry();
 		bool verify(pki_x509 *signer);
 		bool verify_only(const pki_x509 *signer) const;
+		/* The signature verifies with the key of signer, positively:
+		 * one that cannot be checked does not (BTD-344) */
+		bool signatureVerifies(const pki_x509 *signer) const;
 		pki_key *getPubKey() const;
 		void setPubKey(pki_key *key);
 		pki_x509 *getSigner() const;

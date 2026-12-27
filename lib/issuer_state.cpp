@@ -1218,17 +1218,11 @@ QString IssuerState::restoredText(const QStringList &restored)
  * no key or a failed verification is no */
 static bool signedBy(const pki_x509 *cert, const QList<pki_x509 *> &gens)
 {
-	bool ok = false;
 	for (pki_x509 *g : gens) {
-		X509 *issuer = g->getCert();
-		EVP_PKEY *key = issuer ? X509_get0_pubkey(issuer) : nullptr;
-		if (key && X509_verify(cert->getCert(), key) == 1) {
-			ok = true;
-			break;
-		}
+		if (cert->signatureVerifies(g))
+			return true;
 	}
-	ign_openssl_error();
-	return ok;
+	return false;
 }
 
 QList<x509rev> IssuerState::crlEntries(const pki_x509 *ca,
