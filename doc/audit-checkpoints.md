@@ -325,7 +325,8 @@ schema must hold no trigger and nothing but a table under the name of one of the
 
 With the verified password, a writable file and no audit check, XCA rebuilds the damaged indexes
 (`REINDEX`), checks every table and the whole file again and keeps the result only if all of it is
-clean. It then warns `database_reindexed`, names the CAs whose latest CRL lacks a revocation and
+clean. It then warns `database_reindexed`, names the CAs with a private key in this database whose
+latest CRL lacks a revocation (check a CA whose key was removed yourself) and
 writes the audit entry `database.reindex` with `tables` and `findings`. A database of an older
 schema is copied first; while a finding is left it is not upgraded at all.
 
@@ -342,10 +343,15 @@ While it stays:
 - `xca-server` does not start
 
 What another program commits while the database is open is checked before the next signature or
-deletion. While a problem is known, XCA reads without the indexes.
+deletion.
+
+While a problem is known, XCA loads the objects and looks up CAs, keys and revocations without the
+indexes. Lists with a filter and saved queries still use them and may be wrong or incomplete. This
+is slow in a large database: import or export many objects only after the repair.
 
 Repair by hand. Close the database everywhere and work on a copy of the file. The commands are
-for the `sqlite3` shell; its defensive mode has to be off for them.
+for the `sqlite3` shell; its defensive mode has to be off for them. Remove triggers first: they also
+run during the `DELETE` below.
 
 - a trigger: `sqlite3 pki.xdb 'DROP TRIGGER "name"'`, with the name of the warning. If the finding
   stays, the trigger is stored in a form that `DROP TRIGGER` leaves alone. This removes every

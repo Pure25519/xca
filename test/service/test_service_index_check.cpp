@@ -152,6 +152,7 @@ class test_service_index_check : public ServiceTestCase
 	void auditCheckWritesNothing();
 	void dumpHasTheKeyAnIndexHides();
 	void certificateKeepsItsOwnKey();
+	void unusedKeysWithAProblem();
 	void importedCrlFindsAHiddenCa();
 	void crlDaysGoToTheirOwnCa();
 	void everyDeletionIsRefused_data();
@@ -1402,6 +1403,28 @@ void test_service_index_check::certificateKeepsItsOwnKey()
 	}
 }
 
+void test_service_index_check::unusedKeysWithAProblem()
+{
+	pki_x509 *alice = issue("alice", nullptr);
+	QVERIFY(alice && alice->getRefKey());
+	QVERIFY(Database.model<db_key>()->newKey(
+			keyjob("EC:prime256v1"), "spare"));
+	auto unused = []() {
+		QStringList names;
+		for (pki_key *key : Database.model<db_key>()->getUnusedKeys())
+			names << key->getIntName();
+		return names;
+	};
+	QStringList healthy = unused();
+	QCOMPARE(healthy, QStringList{ "spare" });
+	QVERIFY(hiddenRow("x509super", "pkey",
+		"pkey != " + alice->getRefKey()->getSqlItemId().toString()));
+	QVERIFY(duplicates());
+	reopenDatabase();
+	QVERIFY(IndexCheck::anyProblem());
+	QCOMPARE(unused(), healthy);
+}
+
 /* An index hides the CA from the import of its CRL */
 void test_service_index_check::importedCrlFindsAHiddenCa()
 {
@@ -1498,6 +1521,8 @@ void test_service_index_check::replacingAKeyIsRefused()
 	QCOMPARE(errorOf([&]() {
 		Database.model<db_key>()->insert(priv);
 	}), QString("database_index_damaged"));
+	/* a refused key stays with the caller */
+	delete priv;
 	QCOMPARE(keyRows(), before);
 }
 

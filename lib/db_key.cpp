@@ -81,12 +81,19 @@ QList<pki_key *> db_key::getAllKeys()
 
 QList<pki_key *> db_key::getUnusedKeys()
 {
-	QString raw = IndexCheck::avoidIndex();
-	return Store.sqlSELECTpki<pki_key>(
-		"SELECT public_keys.item FROM public_keys" + raw +
-		" LEFT OUTER JOIN x509super" + raw +
-		" ON x509super.pkey= public_keys.item "
-		"WHERE x509super.item IS NULL");
+	QString select = "SELECT public_keys.item FROM public_keys "
+		"LEFT OUTER JOIN x509super ON x509super.pkey= public_keys.item "
+		"WHERE x509super.item IS NULL";
+	/* as in db_base::loadContainer(): the subquery gets an index of its
+	 * own, NOT INDEXED in the join itself would be quadratic */
+	if (IndexCheck::anyProblem()) {
+		select.replace("public_keys LEFT",
+			"public_keys NOT INDEXED LEFT");
+		select.replace("JOIN x509super ON",
+			"JOIN (SELECT * FROM x509super NOT INDEXED "
+			"LIMIT -1 OFFSET 0) AS x509super ON");
+	}
+	return Store.sqlSELECTpki<pki_key>(select);
 }
 
 void db_key::remFromCont(pki_base *pki)
