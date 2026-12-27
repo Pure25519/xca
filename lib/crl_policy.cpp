@@ -24,6 +24,7 @@
 #include "func.h"
 #include "issuance_checks.h"
 #include "pki_crl.h"
+#include "pki_evp.h"
 #include "pki_key.h"
 #include "pki_x509.h"
 #include "sql.h"
@@ -200,11 +201,11 @@ class OldSetting
 			execOrThrow(q);
 			int d = 0;
 			if (q.first() && !q.value(0).isNull()) {
-				/* SQLite keeps a text in the column */
+				/* SQLite keeps a text or 64 bits */
 				bool number;
-				d = qMax(0, q.value(0).toInt(&number));
-				if (!number)
-					d = -1;
+				qint64 l = q.value(0).toLongLong(&number);
+				d = !number || l > INT_MAX ? -1 :
+						(int)qMax<qint64>(0, l);
 			}
 			if (d)
 				allDays[id.toLongLong()] = d;
@@ -285,7 +286,9 @@ int CrlPolicy::days(const pki_x509 *ca)
 		return of(ca).wholeDays();
 	} catch (errorEx &err) {
 		qWarning() << err.getString();
-		return const_cast<pki_x509 *>(ca)->getCrlDays();
+		/* 0 for a text; a CRL must not end when it begins */
+		int d = const_cast<pki_x509 *>(ca)->getCrlDays();
+		return d > 0 ? d : pki_x509::defaultCrlDays;
 	}
 }
 
@@ -430,8 +433,10 @@ static QList<pki_x509 *> withOldSetting()
 		if (hasRow(ca))
 			continue;
 		try {
-			OldSetting(ca).policy(ca);
-			list << ca;
+			OldSetting old(ca);
+			old.policy(ca);
+			if (old.from.isValid())
+				list << ca;
 		} catch (serviceError &err) {
 			if (err.code != "crl_settings_invalid")
 				throw;
@@ -607,29 +612,50 @@ static QString damagedRevocations()
 	return QString();
 }
 
-/* The database names a key for the certificate that was not loaded: its row
- * does not decode. No CA without a key, the job must not pass over it */
+/* An item that is not in memory was left out on loading because its row does
+ * not decode, or another process has added it since */
+template <class T> static bool decodes(const QVariant &b64)
+{
+	T pki;
+	QByteArray der = QByteArray::fromBase64(b64.toByteArray());
+	try {
+		pki.d2i(der);
+	} catch (errorEx &) {
+		ign_openssl_error();
+		return false;
+	}
+	return true;
+}
+
+/* No CA without a key: the certificate names one that does not decode */
 static bool keyUnreadable(const pki_x509 *ca)
 {
 	XSqlQuery q;
-	SQL_PREPARE(q, "SELECT pkey FROM x509super WHERE item=?");
+	SQL_PREPARE(q, "SELECT x509super.pkey, public_keys.\"public\" "
+		"FROM x509super LEFT JOIN public_keys "
+		"ON public_keys.item=x509super.pkey WHERE x509super.item=?");
 	q.bindValue(0, ca->getSqlItemId());
 	execOrThrow(q);
 	return q.first() && q.value(0).toULongLong() &&
-		!Store.find(q.value(0).toULongLong());
+		!decodes<pki_evp>(q.value(1));
 }
 
-static bool hasCrlRow(const pki_x509 *ca)
+/* None of the CRLs in the database decodes, and there is one */
+static bool crlsUnreadable(const pki_x509 *ca)
 {
+	bool found = false;
 	XSqlQuery q;
-	SQL_PREPARE(q, "SELECT item FROM crls WHERE issuer=?");
+	SQL_PREPARE(q, "SELECT crl FROM crls WHERE issuer=?");
 	for (const QVariant &id : IssuerState::ids(ca)) {
 		q.bindValue(0, id);
 		execOrThrow(q);
-		if (q.first())
-			return true;
+		while (nextOrThrow(q)) {
+			if (decodes<pki_crl>(q.value(0)))
+				return false;
+			found = true;
+		}
 	}
-	return false;
+	return found;
 }
 
 CrlCheck CrlPolicy::check(const pki_x509 *ca, const QDateTime &now)
@@ -699,9 +725,10 @@ CrlCheck CrlPolicy::check(const pki_x509 *ca, const QDateTime &now,
 	if (c.latest && !damaged.isEmpty()) {
 		because(serviceError("database_damaged", damaged),
 			CrlCheck::blocked);
+		c.everyCa = true;
 		return c;
 	}
-	if (!c.latest && hasCrlRow(ca) && !issuedElsewhere(ca)) {
+	if (!c.latest && crlsUnreadable(ca)) {
 		because(serviceError("database_damaged", QObject::tr(
 			"The CRL of '%1' is in the database but cannot be read")
 			.arg(c.ca->getIntName())), CrlCheck::blocked);
@@ -746,26 +773,30 @@ QList<CrlCheck> CrlPolicy::checkAll(const QDateTime &now)
 
 QList<QPair<qint64, QString> > CrlPolicy::unreadableCas()
 {
-	QList<QPair<qint64, QString> > list;
+	struct Row { qint64 id; QString name, issuer; };
+	QList<Row> rows;
+	QSet<QString> known;
 	XSqlQuery q;
-	SQL_PREPARE(q, "SELECT certs.item, items.name, certs.cert FROM certs "
-			"JOIN items ON items.id=certs.item WHERE certs.ca=1 "
-			"AND items.del=0 ORDER BY certs.item");
+	SQL_PREPARE(q, "SELECT certs.item, items.name, certs.cert, "
+		"x509super.subj_hash, x509super.key_hash FROM certs "
+		"JOIN items ON items.id=certs.item "
+		"JOIN x509super ON x509super.item=certs.item "
+		"WHERE certs.ca=1 AND items.del=0 ORDER BY certs.item");
 	execOrThrow(q);
 	while (nextOrThrow(q)) {
+		QString issuer = q.value(3).toString() + ":" +
+				q.value(4).toString();
 		if (Store.find(q.value(0).toULongLong()))
-			continue;
-		try {
-			/* one that another process has added is no damage */
-			pki_x509 cert;
-			cert.d2i(QByteArray::fromBase64(
-						q.value(2).toByteArray()));
-		} catch (errorEx &) {
-			ign_openssl_error();
-			list << qMakePair(q.value(0).toLongLong(),
-					q.value(1).toString());
-		}
+			known << issuer;
+		else if (!decodes<pki_x509>(q.value(2)))
+			rows << Row{ q.value(0).toLongLong(),
+				q.value(1).toString(), issuer };
 	}
+	/* another generation speaks for its issuer in checkAll() */
+	QList<QPair<qint64, QString> > list;
+	for (const Row &r : rows)
+		if (!known.contains(r.issuer))
+			list << qMakePair(r.id, r.name);
 	return list;
 }
 

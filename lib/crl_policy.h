@@ -60,8 +60,8 @@ class CrlPolicy
 	 * serviceError crl_settings_invalid naming the CA and the member
 	 * for a stored row that is not a valid setting */
 	static CrlPolicy of(const pki_x509 *ca);
-	/* Its validity in days, for the dialogs; crlDays if the setting
-	 * cannot be read */
+	/* Its validity in days, for the dialogs; crlDays, or the default if
+	 * that is no number of days, if the setting cannot be read */
 	static int days(const pki_x509 *ca);
 	/* Stores the setting of the issuer ca, and crlDays of every
 	 * generation, in the caller's transaction (or one of its own) and
@@ -115,8 +115,8 @@ class CrlPolicy
 	static CrlCheck check(const pki_x509 *ca, const QDateTime &now);
 	/* Every issuer, the CRL that expires first in front */
 	static QList<CrlCheck> checkAll(const QDateTime &now);
-	/* Item id and name of the CA certificates that do not decode: they
-	 * are not loaded, so checkAll() does not know them */
+	/* Item id and name of the CA certificates that do not decode, of
+	 * issuers without a loaded one: checkAll() does not know them */
 	static QList<QPair<qint64, QString> > unreadableCas();
 	/* The database has a later CRL of the issuer than this process has
 	 * loaded: another process issued it. In a write transaction */
@@ -164,6 +164,7 @@ class CrlCheck
 	CrlPolicy policy{};
 	QString reason{};           // CrlPolicy::reissueReason()
 	QString code{}, detail{};   // skipped and blocked
+	bool everyCa{};             // blocked, and so is every CA with a CRL
 };
 
 #endif

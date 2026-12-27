@@ -433,10 +433,10 @@ static void notIssued(CommandContext &ctx, const QJsonObject &r)
 			r["code"].toString(), r["detail"].toString()));
 }
 
-/* One CA; returns whether it is without the CRL it needs. audited: what
- * has its failure entry; a damaged row blocks every CA for one reason */
+/* One CA; returns whether it is without the CRL it needs. audited:
+ * the failure entry for what blocks every CA is written */
 static bool checkOne(CommandContext &ctx, const CrlCheck &c, bool named,
-		QStringList *audited)
+		bool *audited)
 {
 	QJsonObject r;
 	bool failed = false;
@@ -479,11 +479,9 @@ static bool checkOne(CommandContext &ctx, const CrlCheck &c, bool named,
 		r["result"] = "failed";
 		r["code"] = c.code;
 		r["detail"] = c.detail;
-		if (c.code == "database_damaged") {
-			if (audited->contains(c.detail))
-				break;
-			*audited << c.detail;
-		}
+		if (c.everyCa && *audited)
+			break;
+		*audited = *audited || c.everyCa;
 		AuditParams params;
 		params.set("ca_id", c.ca->getSqlItemId().toLongLong());
 		if (!c.reason.isEmpty())
@@ -536,7 +534,7 @@ static void crlIfDue(CommandContext &ctx)
 	} else {
 		checks = CrlPolicy::checkAll(nowSeconds());
 	}
-	QStringList audited;
+	bool audited = false;
 	for (const CrlCheck &c : checks)
 		if (checkOne(ctx, c, named, &audited))
 			ctx.status = exitFailure;

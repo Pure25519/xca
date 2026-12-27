@@ -308,8 +308,9 @@ released certificateHold may come back. Commands that only read write nothing an
   its settings ends with `crl_settings_invalid`, and an older generation's row is not used instead.
   Giving all three options replaces them; the entry names all of them in `discarded_settings`. An older
   build that opens the database afterwards finds the validity in `crlDays` and the default fraction
-  and size budget; what it changes there is not used by this version and is overwritten without a trace
-  by the next change of the settings.
+  and size budget; what it changes there is not used by this version and goes without a trace
+  with the next change of the settings or with that certificate. A `crlDays` that is no number of days counts
+  as damaged, like a row.
 - The row is read fail-closed
   (BTD-211): broken JSON, no object, an unknown or missing member, another issuer, a validity that the option
   would refuse, a fraction outside (0, 1/2) or a size budget below 512 or not whole is
@@ -345,12 +346,12 @@ database, so the command then ends with `database_in_use`.
 | `not_due` | nothing to do, nothing written |
 | `already_issued` | another process issued one after this one read the database |
 | `skipped` | `no_private_signing_key`, `issuer_expired`, or `crl_missing`: a CA without any CRL never gets its first one automatically, because an imported CA may have CRLs with higher numbers elsewhere. `crl --ca` issues it |
-| `failed` | `code` says why, e.g. `clock_behind`, `crl_settings_invalid`, `database_damaged` or a wrong key password; warning `crl_not_issued` and a failure entry `crl.generate` |
+| `failed` | `code` says why, e.g. `clock_behind`, `crl_settings_invalid`, `database_damaged` or a wrong key password; warning `crl_not_issued` and a failure entry `crl.generate` (one for all CAs when a damaged row of the revocations is the reason, none for a certificate that does not decode: the opening writes `database.rows_skipped`) |
 
 - A damaged row in the table of revocations (`database_damaged`) fails every CA that has a CRL and a key,
   due or not: no CRL can be issued, and the row may be the revocation that the latest one lacks. A CA whose
-  certificate, key or only CRL is in the database but does not decode fails with the same code, never as
-  `skipped`. When reading the items stopped with an error of the database the command ends with that error
+  key, only CRL or only certificate is in the database but does not decode fails with the same code. (One that
+  has no private key or is expired stays `skipped`.) When reading the items stopped with an error of the database the command ends with that error
   before it looks at any CA. Repair the database or restore a backup.
 - Exit code 0: nothing was due, or every due CRL was issued. 1: at least one CA `failed`; with `--ca`
   also when that CA was `skipped`. The result document is printed in both cases.

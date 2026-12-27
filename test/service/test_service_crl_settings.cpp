@@ -96,7 +96,9 @@ class test_service_crl_settings : public ServiceTestCase
 	void rekeyCopiesThem();
 	void rekeyOfDamagedOnes();
 	void rekeyToAnExistingIssuer();
+	void damagedCrlDays_data();
 	void damagedCrlDays();
+	void notLoadedIsNotDamaged();
 	void reasons();
 	void whoSigns();
 	void expiredCa();
@@ -612,19 +614,31 @@ void test_service_crl_settings::rekeyToAnExistingIssuer()
 	QCOMPARE(settingEntries().size(), entries);
 }
 
-/* No number in crlDays is no reason for the defaults */
+/* No number of days in crlDays is no reason for the defaults */
+void test_service_crl_settings::damagedCrlDays_data()
+{
+	QTest::addColumn<QVariant>("value");
+	QTest::newRow("text") << QVariant("abc");
+	QTest::newRow("64 bits") << QVariant((qint64)3000000000);
+	QTest::newRow("7 in the low bits") << QVariant((qint64)4294967303);
+}
+
 void test_service_crl_settings::damagedCrlDays()
 {
+	QFETCH(QVariant, value);
 	pki_x509 *ca = issue("Text CA");
 	QVERIFY(ca);
-	sql("UPDATE authority SET crlDays='abc' WHERE item=?",
-		{ ca->getSqlItemId() });
+	sql("UPDATE authority SET crlDays=? WHERE item=?",
+		{ value, ca->getSqlItemId() });
+	ca->setCrlDays(0);
 	int entries = settingEntries().size();
 	CrlPolicy::adoptOld();
 	QVERIFY(issuerRow(ca).isEmpty());
 	QCOMPARE(settingEntries().size(), entries);
 	QCOMPARE(code([&]() { CrlPolicy::of(ca); }),
 		QString("crl_settings_invalid"));
+	/* no CRL that ends when it begins */
+	QCOMPARE(CrlPolicy::days(ca), 7);
 	/* the way out, which names what it replaces; the same for a
 	 * damaged row of this version */
 	store(ca, "P30D");
@@ -637,6 +651,42 @@ void test_service_crl_settings::damagedCrlDays()
 	QCOMPARE(settingEntries().last().params["discarded_settings"]
 		.toString(), QString("invalid"));
 	QCOMPARE(validity(ca), QString("P3D"));
+}
+
+/* What another process added after the load is no damage, and an issuer
+ * with a readable generation has its own check */
+void test_service_crl_settings::notLoadedIsNotDamaged()
+{
+	pki_x509 *ca = issue("Late CA");
+	QVERIFY(ca);
+	pki_x509 *nu = renew(ca);
+	QVERIFY(nu);
+	pki_key *key = ca->getRefKey();
+	QVERIFY(key);
+	const QVariant kid = key->getSqlItemId(), cid = ca->getSqlItemId();
+	Store.remove(kid);
+	CrlCheck c = CrlPolicy::check(ca, now());
+	sql("UPDATE public_keys SET \"public\"='/////w==' WHERE item=?",
+		{ kid });
+	CrlCheck damaged = CrlPolicy::check(ca, now());
+	Store.add(kid, key);
+	QCOMPARE(c.state, CrlCheck::skipped);
+	QCOMPARE(c.code, QString("no_private_signing_key"));
+	QCOMPARE(damaged.state, CrlCheck::blocked);
+	QCOMPARE(damaged.code, QString("database_damaged"));
+
+	const QVariant nid = nu->getSqlItemId();
+	Store.remove(cid);
+	Store.remove(nid);
+	int readable = CrlPolicy::unreadableCas().size();
+	sql("UPDATE certs SET cert='/////w==' WHERE item=?", { cid });
+	int alone = CrlPolicy::unreadableCas().size();
+	Store.add(nid, nu);
+	int withSibling = CrlPolicy::unreadableCas().size();
+	Store.add(cid, ca);
+	QCOMPARE(readable, 0);
+	QCOMPARE(alone, 1);
+	QCOMPARE(withSibling, 0);
 }
 
 void test_service_crl_settings::rekeyCopiesThem()
