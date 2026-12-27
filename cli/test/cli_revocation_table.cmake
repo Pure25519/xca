@@ -3,8 +3,7 @@
 # refuses every CRL (database_damaged, naming the row), is reported by
 # xca --audit-verify and leaves a refused revocation unstored; reading and
 # exporting stay possible; certificates that do not load completely stop
-# every signature, while keys stay exportable; settings that cannot be
-# read are an error, not a database with defaults.
+# every signature, while keys stay exportable.
 
 include("${LIB}")
 
@@ -75,6 +74,12 @@ foreach(damage "caId = caId + 0.25" "caId = CAST(caId AS BLOB)"
   if(NOT out MATCHES "^1")
     fail("${damage}: expected the one row, got ${out}")
   endif()
+  # a stored CRL that may lack entries is not handed out as complete
+  file(REMOVE_RECURSE "${WORK}/trust")
+  file(MAKE_DIRECTORY "${WORK}/trust")
+  bxc("trust list: ${damage}" 1 export --db "${DB}" ${PW}
+      --format trustlist "Root" --no-reissue --out trust)
+  expect_error("trust list: ${damage}" crl_incomplete)
   bxc("show: ${damage}" 0 show alice --db "${DB}" ${PW} --type certificate)
   bxc("export key: ${damage}" 0 export "Root" --db "${DB}" ${PW}
       --type key --format pem --export-pass env:BXC_DB_PW

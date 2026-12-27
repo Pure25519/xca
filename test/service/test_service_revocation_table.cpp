@@ -24,9 +24,11 @@
 #include "lib/db_x509.h"
 #include "lib/exception.h"
 #include "lib/issuance.h"
+#include "lib/issuer_state.h"
 #include "lib/pki_crl.h"
 #include "lib/pki_evp.h"
 #include "lib/pki_x509.h"
+#include "lib/profile_store.h"
 #include "ServiceTestCase.h"
 
 static const char overflow[] = "abs(-9223372036854775808)";
@@ -86,6 +88,11 @@ class test_service_revocation_table : public ServiceTestCase
 	void failingReadOfSettings();
 	void loadFailureRefusesSignatures();
 	void reloadFailureKeepsObjects();
+	void reloadFailureKeepsTree();
+	void importRefusedAfterLoadFailure();
+	void damagedRowPerDriver();
+	void failingReadOfDecidingReaders_data();
+	void failingReadOfDecidingReaders();
 };
 
 pki_x509 *test_service_revocation_table::issue(const QString &cn,
@@ -194,6 +201,7 @@ void test_service_revocation_table::damagedRow()
 		QVERIFY2(result.startsWith("error: database_damaged "),
 			CCHAR(result));
 		QVERIFY2(result.contains("revocations"), CCHAR(result));
+		QVERIFY2(result.contains("row with CA '"), CCHAR(result));
 	}
 	QCOMPARE(number("SELECT COUNT(*) FROM crls"), 0LL);
 	QVERIFY(!AuditLog::verify().ok());
@@ -382,13 +390,127 @@ void test_service_revocation_table::reloadFailureKeepsObjects()
 	QCOMPARE(before, 3);
 	QVERIFY(failingCertificateView(bob->getSqlItemId().toLongLong()));
 
+	/* the message must not come while the model is being reset: a
+	 * dialog there lets the views paint a part of it */
+	int inReset = 0, reportedInReset = -1;
+	auto begun = connect(certs(), &db_base::modelAboutToBeReset,
+			[&inReset] { inReset++; });
+	auto ended = connect(certs(), &db_base::modelReset,
+			[&inReset] { inReset--; });
+	warning->onMessage = [&] { reportedInReset = inReset; };
 	warning->expectMessage("could not be loaded");
 	certs()->reloadContainer(QList<enum pki_type>() << x509);
+	warning->onMessage = nullptr;
+	disconnect(begun);
+	disconnect(ended);
 
+	QCOMPARE(reportedInReset, 0);
 	QCOMPARE(count(), before);
 	QCOMPARE(certs()->getByName("bob"), static_cast<pki_base *>(bob));
 	QString result = crl(ca);
 	QVERIFY2(result.startsWith("error: database_damaged "), CCHAR(result));
+}
+
+/* The objects that a failed reload keeps stay where the tree had them */
+void test_service_revocation_table::reloadFailureKeepsTree()
+{
+	pki_x509 *ca = issue("Root", nullptr);
+	pki_x509 *alice = issue("alice", ca);
+	pki_x509 *bob = issue("bob", ca);
+	QVERIFY(failingCertificateView(alice->getSqlItemId().toLongLong()));
+
+	warning->expectMessage("could not be loaded");
+	certs()->reloadContainer(QList<enum pki_type>() << x509);
+
+	QCOMPARE(certs()->rowCount(QModelIndex()), 1);
+	QModelIndex root = certs()->index(0, 0, QModelIndex());
+	QCOMPARE(certs()->rowCount(root), 2);
+	for (pki_x509 *c : { alice, bob }) {
+		QCOMPARE(c->getParent(), static_cast<pki_base *>(ca));
+		QCOMPARE(certs()->parent(certs()->index(c)), root);
+	}
+}
+
+/* A CRL or certificate that comes in while a part is missing may find no
+ * CA, and its revocations would never reach the table */
+void test_service_revocation_table::importRefusedAfterLoadFailure()
+{
+	pki_x509 *ca = issue("Root", nullptr);
+	pki_x509 *alice = issue("alice", ca);
+	revoke(alice);
+	pki_crl *stored = crls()->newCrl(ctx, crljob(ca));
+	QByteArray der = stored->i2d();
+	QVERIFY(failingCertificateView(alice->getSqlItemId().toLongLong()));
+	warning->expectMessage("could not be loaded");
+	reopenDatabase();
+
+	pki_crl *again = new pki_crl("again");
+	again->d2i(der);
+	QCOMPARE(errorCode([again] { crls()->insert(again); }),
+		QString("database_damaged"));
+	delete again;
+}
+
+/* SQLite alone has storage classes of its own; MariaDB hands out the text
+ * of a column with a binary collation as bytes */
+void test_service_revocation_table::damagedRowPerDriver()
+{
+	QVERIFY(IssuerState::damagedRow(1, QByteArray("0A"), true));
+	QVERIFY(!IssuerState::damagedRow(1, QByteArray("0A"), false));
+	QVERIFY(!IssuerState::damagedRow(1, QString("-0a"), true));
+	QVERIFY(IssuerState::damagedRow(QVariant(), QString("0A"), false));
+	QVERIFY(IssuerState::damagedRow(1, QByteArray("0Z"), false));
+}
+
+/* Each reader that decides something reports a read that fails part way.
+ * The view fails on its second row. */
+void test_service_revocation_table::failingReadOfDecidingReaders_data()
+{
+	QTest::addColumn<QString>("reader");
+
+	for (const char *reader : { "lookup", "searchIssuer", "assignments" })
+		QTest::newRow(reader) << reader;
+}
+
+void test_service_revocation_table::failingReadOfDecidingReaders()
+{
+	QFETCH(QString, reader);
+	pki_x509 *ca = issue("Root", nullptr);
+	pki_x509 *alice = issue("alice", ca);
+	const QString fault = QString("CASE WHEN n=2 THEN %1 ELSE 0 END")
+				.arg(overflow);
+	QString code;
+
+	if (reader == "assignments") {
+		QVERIFY(sql(QString("CREATE TEMP VIEW assignments AS SELECT "
+			"'ca' AS owner_type, '%1' AS owner, 'policy' AS kind, "
+			"'p' || n || %2 AS name FROM (SELECT 1 AS n UNION ALL "
+			"SELECT 2)").arg(ca->getSqlItemId().toLongLong())
+			.arg(fault)));
+		code = errorCode([ca] {
+			ProfileStore::assigned(ca, "policy");
+		});
+	} else if (reader == "lookup") {
+		QVERIFY(sql(QString("CREATE TEMP VIEW takeys AS SELECT "
+			"%1 AS item, %2 AS value FROM (SELECT 1 AS n UNION ALL "
+			"SELECT 2)").arg(ca->getSqlItemId().toLongLong())
+			.arg(fault)));
+		code = errorCode([] {
+			Store.sqlSELECTpki<pki_x509>(
+				"SELECT item, value FROM takeys");
+		});
+	} else {
+		/* a second CA of the same name: the search fails at its
+		 * row, the second one it reads */
+		pki_x509 *twin = issue("Root", nullptr);
+		QVERIFY(sql(QString("CREATE TEMP VIEW certs AS SELECT item, "
+			"hash, iss_hash, serial, issuer, CASE WHEN item=%1 "
+			"THEN %2 ELSE ca END AS ca, cert FROM main.certs")
+			.arg(twin->getSqlItemId().toLongLong())
+			.arg(overflow)));
+		code = errorCode([alice] { alice->searchIssuer(); });
+	}
+	QCOMPARE(code, QString("database_error"));
 }
 
 XCA_SERVICE_TEST_MAIN(test_service_revocation_table)

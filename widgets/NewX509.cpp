@@ -177,7 +177,16 @@ NewX509::NewX509(QWidget *w) : XcaDetail(w)
 	newKeyDone(NULL);
 
 	// any PKCS#10 requests to be used ?
-	QList<pki_x509req *> requests = getAllRequests();
+	/* a constructor: an error is shown here, the dialog then offers
+	 * no request and no issuer (BTD-371) */
+	QList<pki_x509req *> requests;
+	QList<pki_x509 *> issuers;
+	try {
+		requests = getAllRequests();
+		issuers = getAllIssuers();
+	} catch (errorEx &ex) {
+		XCA_ERROR(ex);
+	}
 	if (requests.isEmpty()) {
 		fromReqCB->setDisabled(true);
 		fromReqCB->setChecked(false);
@@ -187,7 +196,6 @@ NewX509::NewX509(QWidget *w) : XcaDetail(w)
 	on_fromReqCB_clicked();
 
 	// How about signing certificates ?
-	QList<pki_x509*> issuers = getAllIssuers();
 	if (issuers.isEmpty()) {
 		foreignSignRB->setDisabled(true);
 	} else {

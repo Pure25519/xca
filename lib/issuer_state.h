@@ -82,6 +82,10 @@ class IssuerState
 	 * integer or serial is no text as a1int::toHex() writes it, in any
 	 * case and with leading zeros (BTD-371) */
 	static bool damagedRow(const QVariant &caId, const QVariant &serial);
+	/* storageTypes: the driver hands out the type of the stored value
+	 * (SQLite). MariaDB hands out text of a binary collation as bytes */
+	static bool damagedRow(const QVariant &caId, const QVariant &serial,
+			bool storageTypes);
 	/* database_damaged, naming the row, if the table (or the rows of
 	 * caId) holds such a row */
 	static void refuseDamagedRows(const QVariant &caId = QVariant());

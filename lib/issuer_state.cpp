@@ -147,14 +147,21 @@ QString IssuerState::searchableTable()
 
 bool IssuerState::damagedRow(const QVariant &caId, const QVariant &serial)
 {
+	return damagedRow(caId, serial, !noIndex().isEmpty());
+}
+
+bool IssuerState::damagedRow(const QVariant &caId, const QVariant &serial,
+		bool storageTypes)
+{
 	static const QRegularExpression hex(
 			QRegularExpression::anchoredPattern("-?[0-9A-Fa-f]+"));
-	/* the drivers give each value the type of its storage */
 	int t = caId.userType();
-	return caId.isNull() ||
-		(t != QMetaType::Int && t != QMetaType::LongLong) ||
-		serial.userType() != QMetaType::QString ||
-		!hex.match(serial.toString()).hasMatch();
+	if (caId.isNull() || !hex.match(serial.toString()).hasMatch())
+		return true;
+	/* only SQLite stores anything else in these columns */
+	return storageTypes &&
+		((t != QMetaType::Int && t != QMetaType::LongLong) ||
+		 serial.userType() != QMetaType::QString);
 }
 
 void IssuerState::refuseDamagedRows(const QVariant &caId)
@@ -185,9 +192,8 @@ static QString normalized(const QString &stored)
 	return serial.toHex();
 }
 
-/* The serial as stored in the row of serial, null if caId has none. By
- * the index (caId, serial); the scan of the serials only for a miss,
- * which may be another spelling */
+/* The serial as stored in the row of serial, null if caId has none. The
+ * exact text first; the other spellings are compared only after a miss */
 static QString storedSerial(const QVariant &caId, const QString &hex)
 {
 	XSqlQuery q;
@@ -1254,6 +1260,12 @@ QList<x509rev> IssuerState::crlEntries(const pki_x509 *ca,
 
 bool IssuerState::lacksEntries(const pki_x509 *ca, pki_crl *crl)
 {
+	/* of a damaged table no CRL is known to be complete */
+	try {
+		refuseDamagedRows();
+	} catch (serviceError &) {
+		return true;
+	}
 	QSet<QString> listed;
 	foreach(x509rev r, crlRevocations(crl, ca, true))
 		listed << r.getSerial().toHex();

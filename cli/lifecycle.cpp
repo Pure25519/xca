@@ -564,7 +564,7 @@ static void cmdRevoke(CommandContext &ctx)
 	const QString revocation = ctx.step;
 	try {
 		crl = issueCrl(ctx, issuer, CrlPolicy::of(issuer), "revoke");
-	} catch (errorEx &) {
+	} catch (...) {
 		/* one transaction: a refused CRL leaves no revocation, and
 		 * the message must say that (BTD-371) */
 		ctx.step = revocation;

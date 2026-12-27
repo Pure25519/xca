@@ -5,6 +5,8 @@
  * All rights reserved.
  */
 
+#include <QHash>
+#include <QSet>
 #include "db_base.h"
 #include "ca_urls.h"
 #include "database_model.h"
@@ -205,6 +207,41 @@ void db_base::retire(pki_base *pki)
 		retired << pki;
 }
 
+/* The objects of the last good load, in their places, and whatever the
+ * stopped load added beside them (BTD-371) */
+void db_base::keepLastLoad(const QList<pki_base *> &before,
+		const QHash<pki_base *, QList<pki_base *>> &tree)
+{
+	QList<pki_base *> all;
+	QSet<pki_base *> seen, placed;
+
+	for (pki_base *pki : before + rootItem->getChildItems()) {
+		if (seen.contains(pki) ||
+		    Store.find(pki->getSqlItemId().toULongLong()) != pki)
+			continue;
+		seen << pki;
+		all << pki;
+	}
+	rootItem->clear();
+	treeItem->clear();
+	for (pki_base *pki : all) {
+		pki->clear();
+		rootItem->insertAt(rootItem->childCount(), pki);
+	}
+	for (pki_base *node : QList<pki_base *>{ treeItem } + all) {
+		for (pki_base *child : tree.value(node)) {
+			if (!seen.contains(child) || placed.contains(child))
+				continue;
+			node->insertAt(node->childCount(), child);
+			placed << child;
+		}
+	}
+	for (pki_base *pki : all) {
+		if (!placed.contains(pki))
+			treeItem->insertAt(treeItem->childCount(), pki);
+	}
+}
+
 void db_base::reloadContainer(const QList<enum pki_type> &typelist)
 {
 	bool match = false;
@@ -219,6 +256,11 @@ void db_base::reloadContainer(const QList<enum pki_type> &typelist)
 		return;
 	qDebug() << "RELOAD" << class_name << all_types << typelist;
 	QList<pki_base *> before = rootItem->getChildItems();
+	/* who hangs below whom, in case the load stops part way */
+	QHash<pki_base *, QList<pki_base *>> tree;
+	tree[treeItem] = treeItem->getChildItems();
+	for (pki_base *pki : before)
+		tree[pki] = pki->getChildItems();
 	/* the rows load inside the reset bracket: views and proxies read
 	 * the new rows at modelReset (BTD-239) */
 	beginResetModel();
@@ -226,22 +268,18 @@ void db_base::reloadContainer(const QList<enum pki_type> &typelist)
 	treeItem->clear();
 	loadContainer();
 	/* the objects whose row is gone: out of the Store and the model.
-	 * After a load that stopped part way nothing is gone for certain:
-	 * the objects of the last good load stay (BTD-371) */
-	for (pki_base *pki : before) {
-		if (rootItem->indexOf(pki) != -1 ||
-		    Store.find(pki->getSqlItemId().toULongLong()) != pki)
-			continue;
-		if (!database_model::load_incomplete) {
-			retire(pki);
-			continue;
+	 * After a load that stopped part way nothing is gone for certain */
+	if (database_model::load_incomplete) {
+		keepLastLoad(before, tree);
+	} else {
+		for (pki_base *pki : before) {
+			if (rootItem->indexOf(pki) == -1 && Store.find(
+					pki->getSqlItemId().toULongLong()) == pki)
+				retire(pki);
 		}
-		rootItem->insert(pki);
-		pki_base *parent = pki->getParent();
-		if (!parent || parent->indexOf(pki) == -1)
-			treeItem->insert(pki);
 	}
 	endResetModel();
+	database_model::reportLoadFailure();
 	QList<SkippedRow> rows = takeSkippedRows();
 	if (!rows.isEmpty())
 		XCA_WARN(skippedRowsText(rows));
@@ -275,8 +313,14 @@ dbheaderList db_base::getHeaders()
 
 void db_base::saveHeaderState()
 {
-	if (QSqlDatabase::database().isOpen())
-		Settings[class_name + "_hdView"] = allHeaders.toData();
+	/* also from the destructor: settings that cannot be read must not
+	 * end the program (BTD-371) */
+	try {
+		if (QSqlDatabase::database().isOpen())
+			Settings[class_name + "_hdView"] = allHeaders.toData();
+	} catch (errorEx &ex) {
+		qWarning() << "The column layout is not saved:" << ex.getString();
+	}
 }
 
 void db_base::setVisualIndex(int i, int visualIndex)

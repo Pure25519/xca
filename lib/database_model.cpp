@@ -60,11 +60,22 @@ bool database_model::open_without_password = false;
 bool database_model::read_only = false;
 bool database_model::load_incomplete = false;
 
+/* of the first failed load, until reportLoadFailure() has shown it */
+static QString unreportedLoadFailure;
+
 void database_model::loadFailed(const QString &reason)
 {
-	bool first = !load_incomplete;
+	qWarning() << "Items could not be loaded:" << reason;
+	if (!load_incomplete)
+		unreportedLoadFailure = reason;
 	load_incomplete = true;
-	if (first)
+}
+
+void database_model::reportLoadFailure()
+{
+	QString reason;
+	reason.swap(unreportedLoadFailure);
+	if (load_incomplete && !reason.isEmpty())
 		XCA_WARN(tr("Items of the database could not be loaded: %1\n"
 			"Nothing is signed until the database is opened "
 			"again. Repair the database or restore a backup.")
@@ -687,6 +698,7 @@ database_model::database_model(const QString &name, const Passwd &pass)
 		}
 		reportSkippedRows(ServiceContext::processPasswordVerified &&
 				  !read_only);
+		reportLoadFailure();
 
 		foreach(db_base *m, models) {
 			Q_CHECK_PTR(m);

@@ -792,10 +792,15 @@ void MainWindow::close_database()
 		return;
 	}
 
-	Settings["mw_geometry"] = QString("%1,%2,%3")
-			.arg(size().width())
-			.arg(size().height())
-			.arg(tabView->currentIndex());
+	/* settings that cannot be read must not keep the database open */
+	try {
+		Settings["mw_geometry"] = QString("%1,%2,%3")
+				.arg(size().width())
+				.arg(size().height())
+				.arg(tabView->currentIndex());
+	} catch (errorEx &ex) {
+		XCA_ERROR(ex);
+	}
 
 	history.addEntry(Database.name());
 	foreach(XcaTreeView *v, views)

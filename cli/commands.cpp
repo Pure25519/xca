@@ -230,6 +230,8 @@ static pki_key *obtainKey(CommandContext &ctx, const QString &name,
  * PIN) without making a signature */
 void unlockCheck(const pki_key *key)
 {
+	/* the run refuses every signature then, and so does its plan */
+	database_model::refuseIncomplete();
 	if (!key)
 		return;
 	EVP_PKEY *pkey = key->decryptKey();
