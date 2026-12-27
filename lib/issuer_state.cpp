@@ -185,7 +185,7 @@ void IssuerState::refuseDamagedRows(const QVariant &caId)
 }
 
 /* as a1int::toHex() writes it: rows of older databases may differ */
-static QString normalized(const QString &stored)
+QString IssuerState::normalized(const QString &stored)
 {
 	a1int serial;
 	serial.setHex(stored);
@@ -212,7 +212,7 @@ static QString storedSerial(const QVariant &caId, const QString &hex)
 	while (nextOrThrow(q)) {
 		if (IssuerState::damagedRow(caId.toLongLong(), q.value(0)))
 			continue;
-		if (normalized(q.value(0).toString()) == hex)
+		if (IssuerState::normalized(q.value(0).toString()) == hex)
 			return q.value(0).toString();
 	}
 	return QString();
@@ -223,7 +223,7 @@ static QHash<QString, revocationRow> rowMap(const QVariant &caId)
 {
 	QHash<QString, revocationRow> map;
 	for (const revocationRow &r : IssuerState::rows(caId))
-		map.insert(normalized(r.serial), r);
+		map.insert(IssuerState::normalized(r.serial), r);
 	return map;
 }
 
@@ -321,6 +321,20 @@ bool IssuerState::isRevoked(const pki_x509 *ca, const a1int &serial)
 	for (const QVariant &id : ids(ca)) {
 		if (!storedSerial(id, serial.toHex()).isNull())
 			return true;
+	}
+	return false;
+}
+
+bool IssuerState::keyCompromised(const pki_x509 *ca, const a1int &serial)
+{
+	const QString hex = serial.toHex();
+	for (const QVariant &id : primaryFirst(ca)) {
+		for (const revocationRow &r : rows(id)) {
+			if (normalized(r.serial) == hex &&
+			    r.record.value(4).toInt() ==
+						CRL_REASON_KEY_COMPROMISE)
+				return true;
+		}
 	}
 	return false;
 }

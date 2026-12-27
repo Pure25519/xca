@@ -497,13 +497,17 @@ IssuanceSpec RenewalSpec::issuanceSpec() const
 			QCoreApplication::translate("RenewalSpec",
 			"The signature of '%1' does not verify with the key of its issuer '%2'; such a certificate is never renewed")
 			.arg(predecessor->getIntName(), signer->getIntName()));
-	x509rev rev = predecessor->getRevocation();
-	if (predecessor->isRevoked() && !rekey() &&
-	    rev.getReasonBit() == CRL_REASON_KEY_COMPROMISE)
-		throw serviceError("key_compromised",
-			QCoreApplication::translate("RenewalSpec",
-			"'%1' is revoked for key compromise; its key is never used again, only a re-key renews it")
-			.arg(predecessor->getIntName()));
+	/* From the table, not from the object in memory, and a damaged row
+	 * may be the one of this certificate (BTD-372) */
+	if (!rekey()) {
+		if (IssuerState::keyCompromised(signer,
+						predecessor->getSerial()))
+			throw serviceError("key_compromised",
+				QCoreApplication::translate("RenewalSpec",
+				"'%1' is revoked for key compromise; its key is never used again, only a re-key renews it")
+				.arg(predecessor->getIntName()));
+		IssuerState::refuseDamagedRows();
+	}
 
 	IssuanceSpec spec;
 	spec.name = name.isEmpty() ? predecessor->getIntName() : name;

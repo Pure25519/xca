@@ -545,7 +545,10 @@ static void cmdRevoke(CommandContext &ctx)
 			throw serviceError("self_signed", QObject::tr(
 				"The self-signed certificate '%1' has no issuer "
 				"to revoke it").arg(cert->getIntName()));
-		if (cert->isRevoked())
+		/* isRevoked(): the rows of every generation of the issuer,
+		 * as db_x509::revoke() decides */
+		if (cert->isRevoked() ||
+		    IssuerState::isRevoked(issuer, cert->getSerial()))
 			throw serviceError("already_revoked", QObject::tr(
 				"The certificate '%1' is already revoked")
 				.arg(cert->getIntName()));

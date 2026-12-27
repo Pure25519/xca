@@ -287,17 +287,26 @@ policies, profiles, assignments, settings and certificates are not reported.
 
 The revocations are read from the table itself, not through an index (BTD-371). A row that XCA cannot
 have written (`caId` not an integer, or `serial` not a hexadecimal text with an optional minus sign)
-is a mismatch of the field `row`. While it exists no CRL is created and no stored CRL is handed out
-in a trust list (`database_damaged`). A command that has to create a CRL (`init`, `bootstrap`,
-`revoke`, `crl`, or `sign` and `renew` when the CRL is due or lacks an entry) fails as a whole;
-otherwise certificates are still issued. Repair the database or restore a backup.
+is a mismatch of the field `row`. While it exists (BTD-372):
+
+- no CRL is created (`database_damaged`); no stored CRL is handed out in a trust list: with
+  `--no-reissue` or without the CA key the code is `crl_incomplete`, and `--allow-stale-crl` exports
+  it with a warning
+- no certificate is renewed with its own key (`database_damaged`); `renew --rekey` and `sign` go on
+- no index file and no index or hierarchy report is made, and a policy that counts revoked
+  certificates refuses the issuance
+- the opening warns `database_damaged`: the certificate of the row may be shown as not revoked
+
+A command that has to create a CRL (`init`, `bootstrap`, `revoke`, `crl`, or `sign` and `renew` when
+the CRL is due or lacks an entry) fails as a whole; otherwise certificates are still issued.
+
+Repair: restore a backup. Without one, revoke the certificate again in XCA (this writes a new row)
+and then delete the damaged row. With `bxc-pki` only, delete the row and then revoke again before
+anything is renewed. A deleted row or a changed reason is found by `--audit-verify` only.
 
 When a read of the items stops with an SQL error, XCA reports it and signs no certificate, request or
 CRL until the database is opened again; audit checkpoints are still signed. A row that only does not
 decode is left out and reported (BTD-95); that is no load failure.
-
-Known limit until BTD-372: a certificate whose own revocation row is damaged is shown as not revoked,
-and its renewal with the same key is not refused.
 
 Remaining limits, for someone who can write the database file (the pins of the next section find the
 first three):

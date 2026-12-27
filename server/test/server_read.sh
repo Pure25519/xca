@@ -627,6 +627,20 @@ get "$R/e-prof" scoped /v1/profiles/gone-profile
 expect "the binding is read again" "$R/e-prof" 404 document_not_found
 ok "C4 an error while the rows are read is no short list"
 
+# a damaged revocation row: no index; the role with a CA scope learns
+# neither the CA nor the serial of the row, which may be another's (BTD-372)
+sql "INSERT INTO revocations (caId, serial) VALUES (999999, 'ZZFOREIGN')"
+for q in "" "?hierarchy=true"; do
+    get "$R/d-idx" admin "/v1/export/index$q"
+    expect "index$q with a damaged revocation row" "$R/d-idx" 500 database_damaged
+    grep -q ZZFOREIGN "$R/d-idx.body" || fail "index$q: admin is not told the row"
+    get "$R/d-sidx" scoped "/v1/export/index$q"
+    expect "scoped index$q with a damaged revocation row" "$R/d-sidx" 500 database_damaged
+    grep -q 'ZZFOREIGN\|999999' "$R/d-sidx.body" && fail "scoped index$q names the row"
+done
+sql "DELETE FROM revocations WHERE serial = 'ZZFOREIGN'"
+ok "C5 no index while a revocation row is damaged"
+
 # === D. the audit log ===================================================================
 cli_db() {
     cp "$DB" "$WORK/$1.xdb" || die "copy of the database"

@@ -97,6 +97,10 @@ class database_model: public QObject
 		static void loadFailed(const QString &reason);
 		/* the message about the first failed load, once */
 		static void reportLoadFailure();
+		/* A row of revocations that cannot be read: warned once per
+		 * opening, by reportLoadFailure() */
+		static void damagedRevocation(const QString &caId,
+				const QString &serial);
 		static void refuseIncomplete();
 		/* false: the PKCS#11 libraries that the database names are
 		 * never loaded, accepted or not (xca-server, BTD-370). Set

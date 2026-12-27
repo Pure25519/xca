@@ -456,8 +456,17 @@ QJsonObject indexJob(bool hierarchy, const CaScope &cas)
 		return hierarchy ? JsonReport::hierarchy() : JsonReport::index();
 	QSet<qint64> visible = idSet(QString("SELECT items.id FROM items WHERE "
 		"%1").arg(scopeCondition("certificates", scope)), {});
-	return hierarchy ? JsonReport::hierarchy(&visible) :
-			JsonReport::index(&visible);
+	try {
+		return hierarchy ? JsonReport::hierarchy(&visible) :
+				JsonReport::index(&visible);
+	} catch (serviceError &err) {
+		if (err.code != "database_damaged")
+			throw;
+		/* the CA and serial of the row may lie outside the scope */
+		throw serviceError(err.code, QObject::tr("The table "
+			"revocations of the database is damaged. Repair the "
+			"database or restore a backup"));
+	}
 }
 
 QJsonObject tokensJob()

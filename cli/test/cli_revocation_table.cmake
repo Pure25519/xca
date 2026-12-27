@@ -93,7 +93,12 @@ foreach(damage "caId = caId + 0.25" "caId = CAST(caId AS BLOB)"
   # a damaged row refuses CRLs, never a new certificate: the stored CRL of
   # the CA is not due
   bxc("sign: ${damage}" 0 sign carol --db "${DB}" ${PW} --ca "Root")
-  bxc("renew: ${damage}" 0 renew bob --db "${DB}" ${PW})
+  # the damaged row may revoke their keys (BTD-372): only a new key
+  foreach(n alice bob)
+    bxc("renew ${n}: ${damage}" 1 renew ${n} --db "${DB}" ${PW})
+    expect_error("renew ${n}: ${damage}" database_damaged)
+  endforeach()
+  bxc("rekey: ${damage}" 0 renew bob --db "${DB}" ${PW} --rekey)
   sql("certificates" "SELECT COUNT(*) FROM certs")
   if(NOT out MATCHES "^6")
     fail("${damage}: sign and renew stored ${out} certificates, expected 6")

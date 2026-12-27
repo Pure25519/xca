@@ -517,7 +517,9 @@ export password, PKCS#12 included; `--interactive` asks for a new password twice
   of the database. A new key gets its own subject key identifier (and, self-signed, authority
   key identifier); all other extensions are copied as they are.
 - A predecessor revoked for keyCompromise is never renewed with its own key (`key_compromised`);
-  with a new key the result carries the warning `predecessor_key_compromised`.
+  with a new key the result carries the warning `predecessor_key_compromised`. While a row of the
+  revocations table cannot be read no certificate is renewed with its own key (`database_damaged`,
+  see `doc/audit-checkpoints.md`).
 - Only a certificate whose signature verifies with the key of its issuer is renewed or re-keyed
   (`signature_not_verified`, BTD-344). One that cannot be checked (signature that is no valid
   encoding, algorithm this build has disabled or cannot compute) stays listed under the issuer it

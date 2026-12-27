@@ -62,6 +62,17 @@ bool database_model::load_incomplete = false;
 
 /* of the first failed load, until reportLoadFailure() has shown it */
 static QString unreportedLoadFailure;
+/* the first damaged revocation row of this opening */
+static QString damagedRevocationRow;
+static bool damagedRevocationShown;
+
+void database_model::damagedRevocation(const QString &caId,
+		const QString &serial)
+{
+	if (damagedRevocationRow.isEmpty())
+		damagedRevocationRow = tr("CA '%1', serial '%2'")
+			.arg(caId, serial);
+}
 
 void database_model::loadFailed(const QString &reason)
 {
@@ -75,6 +86,15 @@ void database_model::reportLoadFailure()
 {
 	QString reason;
 	reason.swap(unreportedLoadFailure);
+	if (!damagedRevocationRow.isEmpty() && !damagedRevocationShown) {
+		damagedRevocationShown = true;
+		xcaWarning::codeWarning("database_damaged", tr(
+			"A row of the table revocations cannot be read (%1). A "
+			"certificate that this row revokes may be shown as not "
+			"revoked. Until the database is repaired no CRL is "
+			"created and no certificate is renewed with the same "
+			"key.").arg(damagedRevocationRow));
+	}
 	if (load_incomplete && !reason.isEmpty())
 		XCA_WARN(tr("Items of the database could not be loaded: %1\n"
 			"Nothing is signed until the database is opened "
@@ -567,6 +587,8 @@ database_model::database_model(const QString &name, const Passwd &pass)
 
 	read_only = false;
 	load_incomplete = false;
+	damagedRevocationRow.clear();
+	damagedRevocationShown = false;
 #ifndef APPSTORE_COMPLIANT
 	dbName = name;
 #else

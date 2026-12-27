@@ -89,6 +89,11 @@ class IssuerState
 	/* database_damaged, naming the row, if the table (or the rows of
 	 * caId) holds such a row */
 	static void refuseDamagedRows(const QVariant &caId = QVariant());
+	/* A serial of the table as a1int::toHex() writes it */
+	static QString normalized(const QString &stored);
+	/* A row of any generation of ca revokes serial for keyCompromise;
+	 * damaged rows are not seen */
+	static bool keyCompromised(const pki_x509 *ca, const a1int &serial);
 	/* The highest CRL number of all generations */
 	static a1int crlNumber(const pki_x509 *ca);
 	/* authority.crlNo of all generations; in a write transaction */
