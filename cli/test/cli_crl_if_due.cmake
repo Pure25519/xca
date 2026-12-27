@@ -53,6 +53,29 @@ function(number ca var)
   set(${var} "${v}" PARENT_SCOPE)
 endfunction()
 
+# check_new_crls(<condition>): a new row of crls has to meet it, those that are
+# there pass the check of the opening. Empty: no condition again. No trigger:
+# with one in the file nothing is signed (BTD-372)
+set(CRLS_CHECK "")
+function(check_new_crls condition)
+  set(change "replace(sql, '${CRLS_CHECK}', ')')")
+  if(condition)
+    sql("newest item" "SELECT MAX(id) FROM items")
+    string(STRIP "${out}" newest)
+    set(CRLS_CHECK ", CHECK (item<=${newest} OR ${condition}))")
+    set(change "substr(sql, 1, length(sql)-1) || '${CRLS_CHECK}'")
+  else()
+    set(CRLS_CHECK "")
+  endif()
+  execute_process(COMMAND "${SQL_EXEC}" "${DB}" -c "PRAGMA writable_schema=ON"
+    -c "UPDATE sqlite_master SET sql=${change} WHERE type='table' AND name='crls'"
+    RESULT_VARIABLE rc ERROR_VARIABLE e TIMEOUT ${T60})
+  if(NOT rc EQUAL 0)
+    fail("condition '${condition}': sql_exec failed (${rc}): ${e}")
+  endif()
+  set(CRLS_CHECK "${CRLS_CHECK}" PARENT_SCOPE)
+endfunction()
+
 foreach(ca Fresh Due First)
   bxc("init ${ca}" 0 init --db "${DB}" ${PW} --cn "${ca}" --key ec-p256)
 endforeach()
@@ -169,7 +192,9 @@ sql("repair" "DELETE FROM settings WHERE key_='${key}'")
 bxc("First due" 0 crl --ca First --db "${DB}" ${PW} --this-update ${OLD}
     --allow-stale-crl)
 number(First n1)
-sql("fault" "CREATE TRIGGER fault BEFORE INSERT ON crls WHEN NEW.issuer=(SELECT id FROM items JOIN authority ON id=item WHERE name='Due') BEGIN SELECT RAISE(ABORT, 'fault'); END")
+sql("id of Due" "SELECT id FROM items JOIN authority ON id=item WHERE name='Due'")
+string(STRIP "${out}" due)
+check_new_crls("issuer<>${due}")
 number(Due n0)
 bxc("write failure" 1 crl --if-due --db "${DB}" ${PW})
 one_doc("write failure" "${out}" cli-result r)
@@ -182,15 +207,13 @@ math(EXPR want "${n1} + 1")
 if(NOT objs STREQUAL "crl:First" OR NOT n EQUAL n0 OR NOT n2 EQUAL want)
   fail("write failure: objects '${objs}', Due ${n0} -> ${n}, First ${n1} -> ${n2}")
 endif()
-sql("no fault" "DROP TRIGGER fault")
+check_new_crls("")
 
 # --- killed between the signature and the commit ------------------------------------------
-# the trigger never ends, so the run stands behind the INSERT of the signed
-# CRL, with the journal of its open transaction beside the database
+# the condition takes hours, so the run stands in the INSERT of the signed CRL, with the journal of its open transaction beside the database
 state(before)
 number(Due n1)
-sql("endless" "CREATE VIEW endless AS WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT 1 FROM n) SELECT MAX(i) AS m FROM n")
-sql("stop there" "CREATE TRIGGER stand AFTER INSERT ON crls BEGIN SELECT m FROM endless; END")
+check_new_crls("instr(zeroblob(50000000 + item*0), CAST(zeroblob(1000000) || char(1) AS BLOB))=0")
 execute_process(COMMAND sh -c "'${BXC_PKI}' crl --if-due --db '${DB}' --password env:BXC_DB_PW >k.out 2>k.err & p=$!; i=0; while [ ! -e '${DB}-journal' ] && [ $i -lt ${T60} ]; do sleep 1; i=$((i+1)); done; sleep 2; [ -e '${DB}-journal' ] && echo in_transaction; kill -9 $p; wait $p; echo exit=$?"
   WORKING_DIRECTORY "${WORK}" OUTPUT_VARIABLE codes ERROR_VARIABLE e
   TIMEOUT ${T120})
@@ -200,8 +223,7 @@ if(NOT codes MATCHES "in_transaction" OR NOT codes MATCHES "exit=137" OR
    NOT o STREQUAL "")
   fail("the run was not killed in its transaction: ${codes} ${e}\n${o}")
 endif()
-sql("go on" "DROP TRIGGER stand")
-sql("no view" "DROP VIEW endless")
+check_new_crls("")
 state(after)
 if(NOT before STREQUAL after)
   fail("a killed run left something: ${before} -> ${after}")
@@ -394,15 +416,18 @@ endforeach()
 # --- certificates that do not load completely -----------------------------------------------------------
 # neither a check nor the settings of an older build from a part of the CAs
 file(COPY_FILE "${WORK}/good.xdb" "${DB}")
-sql("view" "SELECT replace(substr(sql, instr(sql, ' AS ') + 4), char(10), ' ') FROM sqlite_master WHERE name='view_certs'")
-string(STRIP "${out}" body)
 sql("Fresh" "SELECT id FROM items JOIN authority ON id=item WHERE name='Fresh'")
 string(STRIP "${out}" fid)
 sql("last" "SELECT MAX(item) FROM certs")
 string(STRIP "${out}" last)
 sql("old setting" "UPDATE authority SET crlDays=30 WHERE item=${fid}")
-sql("drop view" "DROP VIEW view_certs")
-sql("failing view" "CREATE VIEW view_certs AS SELECT v.*, CASE WHEN v.id=${last} THEN abs(-9223372036854775808) END AS fault FROM (${body}) v")
+# the column cert of the last one fails
+execute_process(COMMAND "${SQL_EXEC}" "${DB}" -c "PRAGMA writable_schema=ON"
+  -c "UPDATE sqlite_master SET sql=replace(sql, 'cert TEXT', 'cert_raw TEXT, cert TEXT AS (CASE WHEN item=${last} THEN abs(-9223372036854775808) ELSE cert_raw END)') WHERE type='table' AND name='certs'"
+  RESULT_VARIABLE rc ERROR_VARIABLE e TIMEOUT ${T60})
+if(NOT rc EQUAL 0)
+  fail("failing column: sql_exec failed (${rc}): ${e}")
+endif()
 foreach(plan "" "--plan")
   bxc("half loaded ${plan}" 1 crl --if-due ${plan} --db "${DB}" ${PW})
   expect_error("half loaded ${plan}" database_damaged)
