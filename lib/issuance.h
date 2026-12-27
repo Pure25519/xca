@@ -358,6 +358,9 @@ class RenewalSpec
 	 * issuer's name and key that is valid now (BTD-344). NULL when the
 	 * database has no issuer. */
 	static pki_x509 *issuerOf(pki_x509 *cert);
+	/* The newest CA certificate with the name and key of stored that may
+	 * sign, is valid now and not revoked; stored when there is none */
+	static pki_x509 *currentGeneration(pki_x509 *stored);
 	/* A new key that differs from the predecessor's */
 	bool rekey() const;
 	/* The issuance of the renewal. Throws serviceError

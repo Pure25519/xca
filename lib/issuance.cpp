@@ -436,7 +436,7 @@ static bool selfNamed(const pki_x509 *cert)
 
 /* The newest CA certificate with the name and key of stored that may sign,
  * is valid now and not revoked; stored when there is none */
-static pki_x509 *currentGeneration(pki_x509 *stored)
+pki_x509 *RenewalSpec::currentGeneration(pki_x509 *stored)
 {
 	QDateTime now = QDateTime::currentDateTimeUtc();
 	pki_x509 *best = nullptr;

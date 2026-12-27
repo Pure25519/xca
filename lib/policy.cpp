@@ -592,32 +592,42 @@ void Policy::checkCovered(const NameCover &cover, const pki_x509 *cert,
 	if (!cover.active)
 		return;
 	QList<Name> registered;
+	/* for a CN only: compared as text, it need not be a host name */
+	QStringList commonNames;
 	if (cover.renewed) {
 		X509 *old = cover.renewed->getCert();
 		registered = sanNames(old);
 		const X509_NAME *s = X509_get_subject_name(old);
-		for (int i = 0; i < X509_NAME_entry_count(s); i++)
-			registered << subjectName(X509_NAME_get_entry(s, i));
-	} else if (!cover.host.isEmpty()) {
-		registered << Name{ "dns", cover.host };
+		for (int i = 0; i < X509_NAME_entry_count(s); i++) {
+			const X509_NAME_ENTRY *e = X509_NAME_get_entry(s, i);
+			registered << subjectName(e);
+			if (OBJ_obj2nid(X509_NAME_ENTRY_get_object(e)) ==
+							NID_commonName)
+				commonNames << registered.last().value;
+		}
+	} else {
+		if (!cover.host.isEmpty())
+			registered << Name{ "dns", cover.host };
+		if (!cover.user.isEmpty())
+			commonNames << cover.user;
 	}
 
 	auto covered = [&](const Name &n, bool cn) {
 		for (const Name &r : registered)
 			if (sameName(r, n))
 				return true;
+		NameForm value = NameForm::ofDn(n.value);
+		for (const QString &c : commonNames) {
+			NameForm f = NameForm::ofDn(c);
+			if (cn && f.ok() && value.ok() && f.text == value.text)
+				return true;
+		}
 		if (cover.renewed)
 			return false;
 		/* the bytes that were compared with the registration */
 		if (n.form == "uri" && !cover.uri.isEmpty() &&
 		    n.value == cover.uri)
 			return true;
-		if (cn && !cover.user.isEmpty()) {
-			NameForm user = NameForm::ofDn(cover.user);
-			NameForm value = NameForm::ofDn(n.value);
-			if (user.ok() && value.ok() && user.text == value.text)
-				return true;
-		}
 		if (cover.listed)
 			return anyMatches(n.form == "dns" ? cover.hosts :
 				n.form == "ip" ? cover.addresses :

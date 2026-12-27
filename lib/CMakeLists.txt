@@ -61,6 +61,8 @@ inventory_filter.cpp	inventory_filter.h
 dn_text.cpp	dn_text.h
 saved_queries.cpp	saved_queries.h
 enrollment.cpp	enrollment.h
+enrollment_rules.cpp	enrollment_rules.h
+enrollment_issue.cpp
 template.cpp	template.h
 XcaPresentation.cpp	XcaPresentation.h
 json_report.cpp	json_report.h
