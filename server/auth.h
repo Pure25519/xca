@@ -46,13 +46,17 @@
  * the others share the window of the peer "*"; at most
  * auth.denied_total_per_minute single entries over all peers, then one
  * summary entry rate_limited_total of the peer "*", which also counts the
- * refusals the job queue had no place for (AuthAudit, DeniedLimit).
+ * refusals the job queue had no place for (AuthAudit, DeniedLimit). Every
+ * listener has these limits for itself (BTD-357), so that noise on EST or HTTP
+ * does not hide a refusal on REST; the entries that wait in the job queue are
+ * limited together. Each entry and summary names its listener.
  */
 
 #ifndef __XCA_SERVER_AUTH_H
 #define __XCA_SERVER_AUTH_H
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <memory>
 #include <mutex>
@@ -68,6 +72,7 @@
 
 #include "config.h"
 #include "denied_limit.h"
+#include "listener.h"
 
 namespace xcaserver {
 
@@ -224,6 +229,10 @@ Access authorize(const Identity &identity, const Operation &op,
 class DeniedEvent
 {
   public:
+	/* no default: it decides whose limit the refusal uses up */
+	explicit DeniedEvent(Listener l) : listener(l) { }
+
+	Listener listener;
 	/* empty: the channel default (the server's user) */
 	QString actor{};
 	/* tls_handshake_failed, unauthenticated or forbidden */
@@ -240,7 +249,14 @@ class AuthAudit
 	DbWorker &worker;
 	const qint64 timeoutS;
 	std::mutex mutex{};
-	DeniedLimit limit;
+	class Due
+	{
+	  public:
+		Listener listener;
+		DeniedLimit::Summary summary;
+	};
+	/* by Listener */
+	std::array<DeniedLimit, 3> limits;
 	/* entries that nobody waits for: at most queuedMax of them are in
 	 * the job queue, so that those of clients that have proved nothing
 	 * leave it to the requests (a quarter of queue_max, at least one).
@@ -249,7 +265,7 @@ class AuthAudit
 	std::shared_ptr<std::atomic<int>> queued{
 				std::make_shared<std::atomic<int>>(0) };
 	/* summaries the next tick() writes, and how many are in the queue */
-	QList<DeniedLimit::Summary> due{};
+	QList<Due> due{};
 	std::shared_ptr<std::atomic<int>> queuedSummaries{
 				std::make_shared<std::atomic<int>>(0) };
 
@@ -265,14 +281,25 @@ class AuthAudit
 		const QVariantMap &values, const QString &result,
 		const QString &errorCode, bool wait = true,
 		bool summary = false);
+	DeniedLimit &limitOf(Listener l)
+	{
+		return limits[size_t(l)];
+	}
+	/* the mutex is held */
+	void add(Listener l, const QList<DeniedLimit::Summary> &ended);
 	/* Queues them */
-	void summaries(const QList<DeniedLimit::Summary> &ended);
+	void summaries(const QList<Due> &ended);
+	static DeniedLimit limitFrom(const Config &config)
+	{
+		return DeniedLimit(config.deniedPerMinute, config.deniedPeersMax,
+				config.deniedTotalPerMinute);
+	}
 
   public:
 	AuthAudit(DbWorker &w, const Config &config)
 		: worker(w), timeoutS(config.limits.jobTimeoutS),
-		  limit(config.deniedPerMinute, config.deniedPeersMax,
-			config.deniedTotalPerMinute),
+		  limits{ { limitFrom(config), limitFrom(config),
+				limitFrom(config) } },
 		  queuedMax(int(std::max<qint64>(1,
 				config.limits.queueMax / 4)))
 	{

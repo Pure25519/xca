@@ -16,7 +16,8 @@
  * intermediate CA, is checked against the CRLs of tls.client_crl, one per
  * client CA. The CRLs in use are an immutable snapshot (ClientCrls) that a
  * reload replaces as a whole; each check uses the snapshot it took, so a
- * reload never changes the SSL_CTX or its store while handshakes run. Fail
+ * reload of them never changes an SSL_CTX or its store. Another server
+ * certificate is a new SSL_CTX (ListenerServer::setContext()). Fail
  * closed: a revoked certificate, a CA without CRL (also one that only the
  * client sends) and a CRL past its nextUpdate (or before its thisUpdate, or
  * with a bad signature) all refuse the handshake; the refusal carries a
@@ -30,6 +31,12 @@
  * A handshake is not the only check: an open connection has its certificate
  * checked again for each request (verifyPeer()), and there is no session
  * resumption, which would bring a client in without any check.
+ *
+ * The EST listener (BTD-357, setupEstTls()) asks for a client certificate and
+ * goes on with any, or none: whether it counts is decided for each request
+ * from the database. TLS still proves that the client has the key.
+ * SSL_get_verify_result() is X509_V_OK for every certificate there and says
+ * nothing. No resumption either.
  *
  * Per connection, the identities that have an auth.login entry are kept
  * with the SSL object (loggedIn()).
@@ -49,6 +56,8 @@
 
 #include <QString>
 
+#include "listener.h"
+
 class Passwd;
 
 namespace xcaserver {
@@ -58,6 +67,7 @@ class Config;
 class HandshakeRefusal
 {
   public:
+	Listener listener{};
 	QString peer{};
 	QString alert{};
 	QString verifyError{};
@@ -164,8 +174,12 @@ QString revocationReason(int code);
 
 /* Sets up ctx for config (keyPassword: the secret of tls.key_password or
  * empty) and the client CAs; false with the JSON pointer and the message of
- * the member at fault. Before any connection. */
+ * the member at fault. Before the first connection with ctx. */
 bool setupTls(SSL_CTX *ctx, const Config &config, const ClientCas &cas,
+		const Passwd &keyPassword, QString *pointer, QString *message);
+/* The same for the EST listener: its certificate chain and key; the pointers
+ * are below /est/tls */
+bool setupEstTls(SSL_CTX *ctx, const QString &cert, const QString &key,
 		const Passwd &keyPassword, QString *pointer, QString *message);
 /* The function called for a refused handshake, on the connection's
  * thread; set before the server listens, cleared after it stopped */

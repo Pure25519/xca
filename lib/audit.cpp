@@ -202,6 +202,9 @@ const QStringList &AuditParams::allowList()
 		/* xca-server start and stop (BTD-154): where it listens,
 		 * the cpp-httplib version and the process id */
 		"listen_address", "listen_port", "http_library", "pid",
+		/* the ports of its other listeners, and on which one a client
+		 * was refused: rest, est or http (BTD-357) */
+		"est_port", "http_port", "listener",
 		/* xca-server authentication (BTD-155): who connected from
 		 * where, why a request or a TLS handshake was refused, the
 		 * rate limit summary and what a reload changed; the key id,

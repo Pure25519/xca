@@ -140,7 +140,9 @@ class Config
 	Limits limits{};
 	/* auth.api_keys: X-API-Key besides client certificates */
 	bool apiKeys{};
-	/* auth.denied_per_minute: single auth.denied entries per peer
+	/* The limits of auth.denied hold for each listener on its own
+	 * (BTD-357).
+	 * auth.denied_per_minute: single auth.denied entries per peer
 	 * address and minute */
 	qint64 deniedPerMinute{};
 	/* auth.denied_peers_max: peers with a rate-limit window of their

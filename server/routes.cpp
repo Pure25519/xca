@@ -221,7 +221,7 @@ DeniedEvent deniedEvent(const httplib::Request &req, const QString &code,
 		const Identity &id, const Operation *op, const QString &reason,
 		const QVariantMap &extra)
 {
-	DeniedEvent e;
+	DeniedEvent e(Listener::rest);
 	e.actor = id.actor;
 	e.errorCode = code;
 	e.objectType = op ? "operation" : "connection";

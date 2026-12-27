@@ -462,10 +462,10 @@ if start a "$WORK/a.json"; then
 
     # audit of run A
     w_peer="$(pj peer_address) = '127.0.0.1'"
-    have "handshake refusals" +3 "action = 'auth.denied' AND error_code = 'tls_handshake_failed' AND $w_peer AND $(pj tls_alert) IS NOT NULL"
+    have "handshake refusals" +3 "action = 'auth.denied' AND error_code = 'tls_handshake_failed' AND $w_peer AND $(pj tls_alert) IS NOT NULL AND $(pj listener) = 'rest'"
     have "foreign certificate refusal" +1 "action = 'auth.denied' AND error_code = 'tls_handshake_failed' AND $(pj subject) = 'CN=foreign' AND $(pj issuer) = 'CN=foreign CA'"
     have "TLS 1.1 refusal" +1 "action = 'auth.denied' AND error_code = 'tls_handshake_failed' AND $(pj tls_alert) LIKE '%protocol%'"
-    have "no role" 1 "action = 'auth.denied' AND actor = 'cert:$(fp norole)' AND error_code = 'forbidden' AND $(pj reason) = 'role' AND $(pj operation_id) = 'getStatus' AND $(pj subject) = 'CN=norole' AND $(pj issuer) = '$CA1' AND $w_peer AND result = 'denied'"
+    have "no role" 1 "action = 'auth.denied' AND actor = 'cert:$(fp norole)' AND error_code = 'forbidden' AND $(pj reason) = 'role' AND $(pj operation_id) = 'getStatus' AND $(pj subject) = 'CN=norole' AND $(pj issuer) = '$CA1' AND $w_peer AND result = 'denied' AND $(pj listener) = 'rest'"
     have "other issuer" 1 "action = 'auth.denied' AND actor = 'cert:$(fp twin)' AND $(pj issuer) = 'CN=second client CA'"
     have "pin mismatch" 1 "action = 'auth.denied' AND actor = 'cert:$(fp pinned)' AND $(pj reason) = 'role'"
     # 3 of A5 and 2 of the table test (generateCrl, setRevocations for ca-b)
@@ -552,7 +552,7 @@ if start d "$WORK/d.json"; then
     done
     stop d
     have "single refusals" 3 "action = 'auth.denied' AND error_code = 'forbidden'"
-    have "summary" 1 "action = 'auth.denied' AND error_code = 'rate_limited' AND result = 'denied' AND $(pj peer_address) = '127.0.0.1' AND $(pj suppressed) = 2"
+    have "summary" 1 "action = 'auth.denied' AND error_code = 'rate_limited' AND result = 'denied' AND $(pj peer_address) = '127.0.0.1' AND $(pj suppressed) = 2 AND $(pj listener) = 'rest'"
     ok "D rate limit: 3 entries and a summary of 2"
 fi
 # D2: the total cap (BTD-314) below the limit of the peer
