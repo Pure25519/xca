@@ -45,6 +45,7 @@ class pki_x509req;
 class Registration;
 class ServiceContext;
 class Policy;
+class Profile;
 class TemplateSpec;
 
 namespace ProfileStore
@@ -132,6 +133,8 @@ namespace ProfileStore
 	/* The newest version as rules; invalid_policy with the policy and the
 	 * member if it was stored with a mistake (BTD-347) */
 	Policy policy(const QString &name);
+	/* The same for a profile, version 0: the newest one (BTD-374) */
+	Profile profile(const QString &name, int version = 0);
 
 	/* What issue() would hand to db_x509::newCert(); only reads (--plan).
 	 * Throws profile_not_assigned, profile_option_unused and the errors

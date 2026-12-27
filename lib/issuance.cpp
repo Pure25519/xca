@@ -558,10 +558,30 @@ IssuanceSpec RenewalSpec::issuanceSpec() const
 	if (nextOrThrow(q) && !q.value(0).isNull()) {
 		spec.profile = q.value(0).toString();
 		spec.profileVersion = q.value(1).toInt();
-		Profile profile = Profile::fromJson(ProfileStore::show(
-			"profile", spec.profile, spec.profileVersion).document);
-		if (profile.family == "opcua")
+		/* a profile with a mistake issues nothing until a newer
+		 * version is right; then a certificate of the faulty version
+		 * is renewed with a warning, since the names and extensions
+		 * it copies were issued without that rule (BTD-374) */
+		ProfileStore::profile(spec.profile);
+		try {
+			ProfileStore::profile(spec.profile, spec.profileVersion);
+		} catch (serviceError &err) {
+			if (err.code != "invalid_profile")
+				throw;
+			spec.profileFault = err.details["rule"].toString("?");
+		}
+		/* the family on its own: it decides the chain rules */
+		QString family = ProfileStore::show("profile", spec.profile,
+			spec.profileVersion).document["family"].toString();
+		if (family == "opcua")
 			spec.chainRules = IssuanceSpec::chain_opcua;
+		else if (family != "tls" && family != "generic")
+			throw serviceError("invalid_profile",
+				QCoreApplication::translate("RenewalSpec",
+				"Version %1 of the profile '%2' names no family, so '%3' cannot be renewed; issue a new certificate instead")
+				.arg(spec.profileVersion).arg(spec.profile,
+					predecessor->getIntName()))
+				.with("rule", "family");
 	}
 	return spec;
 }

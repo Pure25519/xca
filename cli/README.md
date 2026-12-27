@@ -87,7 +87,7 @@ Members of part 2 (BTD-42), present only when a command sets them:
 | `renewal` | renew (BTD-56) | `predecessor` and `successor` (each `id`, `name`, `serial`; `successor` null with `--plan`), `rekey` |
 | `ca_urls` | ca-urls (BTD-354) | `ca_id`, `ca_name`, `issuer_id`, the lists `crl_distribution_points`, `ca_issuers` and `ocsp` after the command (with `--plan`: as they would be), `changed` |
 | `trust_list` | export trustlist | `target_format`, `size` (DER bytes of the CA certificates, CRLs and leaves), `budget`, `within_budget`, `on_budget_exceeded`, `ca_count`, `leaf_count` |
-| `warnings` | any | `code` and `detail` of what was accepted but must be seen: `budget_exceeded`, `crl_expired`, `crl_reissue_due`, `crl_missing` (trustlist with `--allow-stale-crl`), `cleanup_incomplete` (trustlist), `crl_not_issued` (init of a CA not valid now), `predecessor_key_compromised` (renew --rekey of a certificate revoked for keyCompromise, cACompromise or aACompromise), `no_cdp`, `ca_url_replaced`, `ca_url_kept`, `csr_extensions_ignored`, `ca_urls_not_inherited`, `ca_urls_invalid` (see URLs of a CA), `profile_not_used`, `profile_warning` (see Profiles and policies), `revocations_restored` and `revocations_incomplete` (see Revocations of an issuer); also printed on stderr |
+| `warnings` | any | `code` and `detail` of what was accepted but must be seen: `budget_exceeded`, `crl_expired`, `crl_reissue_due`, `crl_missing` (trustlist with `--allow-stale-crl`), `cleanup_incomplete` (trustlist), `crl_not_issued` (init of a CA not valid now), `predecessor_key_compromised` (renew --rekey of a certificate revoked for keyCompromise, cACompromise or aACompromise), `no_cdp`, `ca_url_replaced`, `ca_url_kept`, `csr_extensions_ignored`, `ca_urls_not_inherited`, `ca_urls_invalid` (see URLs of a CA), `profile_not_used`, `profile_warning`, `profile_version_faulty` (see Profiles and policies), `revocations_restored` and `revocations_incomplete` (see Revocations of an issuer); also printed on stderr |
 
 `--plan` (writing commands): nothing is generated, signed or stored. The handlers run the checks
 that need no signature — key type, inputs, `IssuanceChecks::preflight()` (spec, issuer chain,
@@ -305,8 +305,8 @@ user. Without `--profile` they are `conflicting_options`:
 `version`, `created`, `retired` and `cas`: `id` and `name` of every CA certificate the assignment
 counts for, all generations. A policy also has `profiles`, those it is assigned to.
 `profile-show <name>` and `policy-show <name>` print the stored document of the newest version as it
-is; a policy stored with a mistake is shown with the warning `invalid_policy` on stderr. The lists
-take `--text`. An unknown name is `document_not_found`.
+is; one stored with a mistake is shown with the warning `invalid_policy` or `invalid_profile` on
+stderr. The lists take `--text`. An unknown name is `document_not_found`.
 
 ### CRL lifecycle (rule 7, PLAN.md 14.6)
 
@@ -586,6 +586,16 @@ export password, PKCS#12 included; `--interactive` asks for a new password twice
   opens as before; `bootstrap` reports the mistake of a policy its file names (also
   with `--plan`), `bootstrap` with the corrected document (same id) replaces the policy, without the
   id in `policies` of the CA it takes back an assignment it made.
+- A profile document has the members, values and combinations of `schemas/profile.schema.json` of
+  bxc-pki, no others: a mistake is refused with `invalid_profile`, which names the path of the member
+  (`san.uri.count`), also as `rule` (BTD-374). A profile stored with such a mistake (an earlier build
+  took it) issues nothing until it is corrected: `sign --profile`, `renew` of a certificate issued
+  under it and the assignment to a CA are refused. The way out is `bootstrap` with the corrected
+  document (same id); it is stored as a new version, also for a retired profile, which is in use
+  again then. A certificate issued under the faulty version is renewed after that with the warning
+  `profile_version_faulty` (audit: `warning`, `profile_fault`), because its names and extensions are
+  copied from a certificate issued without the rule. `bootstrap` only warns (`invalid_profile`) when
+  `issued_with` names such a stored profile.
 - Name rules compare the normal form of a name, the same for `deny` and `allow` (`lib/name_form.h`):
   hosts as lower-case A-labels, URIs without the default port, IPv4-mapped addresses as IPv4. A name
   with rules but no normal form (line break, NUL, backslash, space in a host, encoded letters, slash,

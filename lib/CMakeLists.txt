@@ -46,6 +46,7 @@ issuance.cpp	issuance.h
 issuance_checks.cpp	issuance_checks.h
 key_types.cpp	key_types.h
 name_form.cpp	name_form.h
+document_reader.cpp	document_reader.h
 policy.cpp	policy.h
 profile.cpp	profile.h
 profile_store.cpp	profile_store.h

@@ -683,6 +683,21 @@ static void warnLeftBehind(CommandContext &ctx, const pki_x509 *old,
 			"new CA: %1").arg(left.join(", ")));
 }
 
+/* The predecessor was issued under a profile version with a mistake that a
+ * newer version corrects (BTD-374) */
+static void warnFaultyVersion(CommandContext &ctx, const IssuanceSpec &spec)
+{
+	if (spec.profileFault.isEmpty())
+		return;
+	ctx.result->warning("profile_version_faulty", QObject::tr(
+		"'%1' was issued under version %2 of the profile '%3', in which "
+		"'%4' is wrong; its names and extensions are copied, also what "
+		"the corrected profile would refuse").arg(
+		spec.predecessor->getIntName(),
+		QString::number(spec.profileVersion), spec.profile,
+		spec.profileFault));
+}
+
 /* BTD-56: subject, extensions and issuer of the predecessor through
  * db_x509::renew(); the predecessor stays (revoke is its own command) */
 static void cmdRenew(CommandContext &ctx)
@@ -764,6 +779,7 @@ static void cmdRenew(CommandContext &ctx)
 		 * inside the transaction --plan rolls back; the result
 		 * carries no document */
 		IssuanceSpec spec = r.issuanceSpec();
+		warnFaultyVersion(ctx, spec);
 		warnLeftBehind(ctx, old,
 			Database.model<db_x509>()->renew(ctx.svc, { r },
 							&notes)[0]);
@@ -784,6 +800,7 @@ static void cmdRenew(CommandContext &ctx)
 	/* the spec it was issued from, for the cap (validity_capped) */
 	IssuanceSpec spec = r.issuanceSpec();
 	ctx.result->writtenCertificate(cert, spec);
+	warnFaultyVersion(ctx, spec);
 	warnLeftBehind(ctx, old, cert);
 	warnCaUrls(ctx, notes[0], cert->getIntName());
 	renewal["successor"] = ref(cert);

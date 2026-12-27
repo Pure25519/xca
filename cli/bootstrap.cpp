@@ -534,10 +534,11 @@ void Run::evaluateDoc(Decision &d)
 			Profile::fromJson(doc.doc);
 		else
 			Policy::fromJson(doc.doc);
-	} catch (errorEx &err) {
-		throw located(doc.pointer, serviceError(QString(),
-			QString("%1: %2").arg(doc.source, err.getString())),
-			JsonReport::error(err)["code"].toString());
+	} catch (serviceError &err) {
+		serviceError e(err.code, QString("%1: %2")
+				.arg(doc.source, err.getString()));
+		e.details = err.details;
+		throw located(doc.pointer, e);
 	}
 	if (!dbOpen) {
 		d.action = "create";
@@ -809,14 +810,19 @@ void Run::references(const CaDef &c) const
 			throw atMember(serviceError("document_retired",
 				QString("%1: %2").arg(ptr, tr("the %1 '%2' "
 				"of the database is retired").arg(kind, id))), ptr);
-		/* assign() and every issuance refuse a stored policy with a
-		 * mistake (BTD-347): said by --plan and when nothing changes */
-		if (kind == "policy" && !inFile(kind, id)) {
-			try {
+		/* assign() and every issuance refuse a stored document with a
+		 * mistake (BTD-347, BTD-374): said by --plan and when nothing
+		 * changes. issued_with only records a name: issuedWithFits()
+		 * warns */
+		if (!assigned || inFile(kind, id))
+			return;
+		try {
+			if (kind == "policy")
 				ProfileStore::policy(id);
-			} catch (serviceError &err) {
-				throw located(ptr, err);
-			}
+			else
+				ProfileStore::profile(id);
+		} catch (serviceError &err) {
+			throw located(ptr, err);
 		}
 	};
 	if (!c.issuedWith.isEmpty())
@@ -844,8 +850,17 @@ void Run::issuedWithFits(const CaDef &c)
 	for (const DocDef &d : f.docs)
 		if (d.kind == "profile" && d.id == c.issuedWith)
 			doc = d.doc;
-	if (doc.isEmpty())
+	QString ptr = jsonMember(c.pointer, "issued_with");
+	if (doc.isEmpty()) {
 		doc = ProfileStore::show("profile", c.issuedWith).document;
+		try {
+			ProfileStore::profile(c.issuedWith);
+		} catch (serviceError &err) {
+			warningList << qMakePair(err.code, QString("%1: %2")
+				.arg(ptr, err.getString()));
+			return;
+		}
+	}
 	Profile p;
 	QDateTime from, to;
 	try {
@@ -860,7 +875,6 @@ void Run::issuedWithFits(const CaDef &c)
 	} catch (errorEx &) {
 		return;  // the profile entry or the CA reports it
 	}
-	QString ptr = jsonMember(c.pointer, "issued_with");
 	for (const auto &m : p.caMismatches(c.key, c.pathLen, from, to))
 		warningList << qMakePair(QString("issued_with_mismatch"),
 			QString("%1: %2 (%3)").arg(ptr, m.second, m.first));

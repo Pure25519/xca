@@ -47,7 +47,8 @@ class test_service_profiles : public ServiceTestCase
 	QString issue(const Profile &p, pki_x509req *req, pki_key *key,
 			const Registration &reg, pki_x509 *ca, pki_x509 **out);
 	pki_x509req *newCsr(const QString &type, const QString &subject,
-			const QString &san);
+			const QString &san,
+			const QString &keyUsage = QString());
 	static QStringList describe(pki_x509 *cert);
 	/* A CSR built with the API: a subject of (NID, ASN.1 type, bytes)
 	 * and a SAN extension with exactly these bytes */
@@ -82,6 +83,8 @@ class test_service_profiles : public ServiceTestCase
 	void opcSignatureHash();
 	void ekuDefaultInProfile_data();
 	void ekuDefaultInProfile();
+	void optionalKeyUsage_data();
+	void optionalKeyUsage();
 	void pssPaddingRefused();
 	void keygenSanRules_data();
 	void keygenSanRules();
@@ -809,10 +812,12 @@ void test_service_profiles::invalidProfile()
 /* A CSR made by the openssl program, so that nothing of XCA's request
  * code is involved; san is an OpenSSL value such as "email:a@b.example" */
 pki_x509req *test_service_profiles::newCsr(const QString &type,
-			const QString &subject, const QString &san)
+			const QString &subject, const QString &san,
+			const QString &keyUsage)
 {
 #ifndef OPENSSL_PROGRAM
 	Q_UNUSED(type); Q_UNUSED(subject); Q_UNUSED(san);
+	Q_UNUSED(keyUsage);
 	return nullptr;
 #else
 	bool ec = type.startsWith("ec");
@@ -824,6 +829,8 @@ pki_x509req *test_service_profiles::newCsr(const QString &type,
 		"-subj", subject };
 	if (!san.isEmpty())
 		args << "-addext" << "subjectAltName=" + san;
+	if (!keyUsage.isEmpty())
+		args << "-addext" << "keyUsage=" + keyUsage;
 	QProcess proc;
 	proc.start(OPENSSL_PROGRAM, args);
 	if (!proc.waitForFinished(30000) || proc.exitCode() != 0)
@@ -1084,6 +1091,7 @@ void test_service_profiles::ekuDefaultInProfile()
 	doc["eku"] = QJsonObject{ { "purposes", QJsonArray{ "serverAuth", "clientAuth" } },
 				  { "critical", false } };
 	doc["eku_default"] = QJsonArray{ "clientAuth" };
+	doc["csr_eku"] = "allowed";
 	Profile p = Profile::fromJson(doc);
 	QString out = dir.filePath(QString("eku-%1.csr").arg(QTest::currentDataTag()));
 	QStringList args { "req", "-new", "-newkey", "ec", "-pkeyopt",
@@ -1111,6 +1119,47 @@ void test_service_profiles::ekuDefaultInProfile()
 		got << OBJ_nid2sn(OBJ_obj2nid(sk_ASN1_OBJECT_value(eku, i)));
 	EXTENDED_KEY_USAGE_free(eku);
 	QCOMPARE(got.join(","), expected);
+#endif
+}
+
+/* optional_bits: only a listed bit that the CSR asks for (BTD-374) */
+void test_service_profiles::optionalKeyUsage_data()
+{
+	QTest::addColumn<QString>("asked");
+	QTest::addColumn<uint>("issued");
+	QTest::newRow("asked") << "digitalSignature,keyAgreement"
+		<< uint(KU_DIGITAL_SIGNATURE | KU_KEY_AGREEMENT);
+	QTest::newRow("not asked") << "digitalSignature"
+		<< uint(KU_DIGITAL_SIGNATURE);
+	QTest::newRow("no key usage in the CSR") << ""
+		<< uint(KU_DIGITAL_SIGNATURE);
+	QTest::newRow("others beside it")
+		<< "nonRepudiation,keyAgreement,encipherOnly"
+		<< uint(KU_DIGITAL_SIGNATURE | KU_KEY_AGREEMENT);
+}
+
+void test_service_profiles::optionalKeyUsage()
+{
+#ifndef OPENSSL_PROGRAM
+	QSKIP("openssl program not found");
+#else
+	QFETCH(QString, asked);
+	QFETCH(uint, issued);
+	QFile f(SERVICE_TEST_DATA "/profiles/generic/xca-tls-client.json");
+	QVERIFY(f.open(QIODevice::ReadOnly));
+	QJsonObject doc = QJsonDocument::fromJson(f.readAll()).object();
+	QJsonObject ku = doc["ku_by_key_type"].toObject();
+	ku["ec"] = QJsonObject{ { "bits", QJsonArray{ "digitalSignature" } },
+		{ "optional_bits", QJsonArray{ "keyAgreement" } },
+		{ "critical", true } };
+	doc["ku_by_key_type"] = ku;
+	pki_x509req *req = newCsr("ec-p256", "/CN=client", QString(), asked);
+	pki_x509 *ca = issuingCa("EC:prime256v1"), *cert = nullptr;
+	QVERIFY(req && ca);
+	QCOMPARE(issue(Profile::fromJson(doc), req, nullptr, Registration(),
+			ca, &cert), QString());
+	QVERIFY(cert);
+	QCOMPARE(uint(X509_get_key_usage(cert->getCert())), issued);
 #endif
 }
 
@@ -1181,6 +1230,7 @@ void test_service_profiles::serverKeyRegistration()
 	subject["add_missing_o"] = true;
 	doc["subject"] = subject;
 	doc["key_source"] = "server";
+	doc["base_profile"] = doc["id"];
 	pki_x509 *ca = issuingCa("EC:prime256v1"), *cert = nullptr;
 	pki_key *key = Database.model<db_key>()->newKey(keyjob("EC:prime256v1"),
 				"device key");

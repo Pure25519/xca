@@ -67,6 +67,7 @@ QJsonObject test_service_profile_key_types::leafProfile(const QJsonArray &types)
 		return QJsonObject();
 	QJsonObject doc = QJsonDocument::fromJson(f.readAll()).object();
 	doc["key_source"] = "server";
+	doc["base_profile"] = doc["id"];
 	doc["key_types"] = types;
 	QJsonObject ds { { "bits", QJsonArray{ "digitalSignature" } },
 			 { "critical", false } };
@@ -94,31 +95,31 @@ pki_x509 *test_service_profile_key_types::issuingCa(const QString &keyJob)
 	return Database.model<db_x509>()->newCert(ctx, s);
 }
 
-/* An unknown value is refused with the JSON pointer of the value */
+/* An unknown value is refused with the path of the value */
 void test_service_profile_key_types::unknownKeyType_data()
 {
 	QTest::addColumn<QJsonArray>("types");
-	QTest::addColumn<QString>("pointer");
+	QTest::addColumn<QString>("path");
 	QTest::newRow("rsa-1024") << QJsonArray{ "rsa-1024", "ec-p256" }
-		<< "/key_types/0";
+		<< "key_types[0]";
 	QTest::newRow("ml-dsa-99") << QJsonArray{ "rsa-2048", "ec-p256",
-		"ml-dsa-99" } << "/key_types/2";
+		"ml-dsa-99" } << "key_types[2]";
 	QTest::newRow("upper case") << QJsonArray{ "ML-DSA-65" }
-		<< "/key_types/0";
+		<< "key_types[0]";
 	QTest::newRow("no string") << QJsonArray{ "ec-p256", 256 }
-		<< "/key_types/1";
+		<< "key_types[1]";
 }
 
 void test_service_profile_key_types::unknownKeyType()
 {
 	QFETCH(QJsonArray, types);
-	QFETCH(QString, pointer);
+	QFETCH(QString, path);
 	try {
 		Profile::fromJson(leafProfile(types));
 		QFAIL("accepted");
 	} catch (serviceError &err) {
 		QCOMPARE(err.code, QString("invalid_profile"));
-		QVERIFY2(err.getString().contains(pointer),
+		QVERIFY2(err.getString().contains(path),
 			CCHAR(err.getString()));
 	}
 }

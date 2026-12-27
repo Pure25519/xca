@@ -168,6 +168,9 @@ const QStringList &AuditParams::allowList()
 		/* the collection of a saved query (BTD-162) */
 		"collection",
 		"version", "dropped_extensions", "profile_warnings",
+		/* renewal: the member that is wrong in profile_version
+		 * (BTD-374) */
+		"profile_fault",
 		/* the merge decision per extension, e.g. "ku=union+csr"
 		 * (mr-processor review of xca#47) */
 		"merge",

@@ -542,6 +542,10 @@ static AuditParams issuanceParams(const IssuanceSpec &spec)
 		p.set("profile", spec.profile);
 	if (spec.profileVersion)
 		p.set("profile_version", spec.profileVersion);
+	if (!spec.profileFault.isEmpty()) {
+		p.warn("profile_version_faulty");
+		p.set("profile_fault", spec.profileFault);
+	}
 	/* a validity capped by the profile's validity.max (BTD-167) */
 	if (spec.profileCappedFrom.isValid()) {
 		p.set("validity_capped", true);

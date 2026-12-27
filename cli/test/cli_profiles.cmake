@@ -46,6 +46,10 @@ file(WRITE "${BS}/b.json" "{\"schema\": \"urn:bxc-pki:schema:bootstrap:v1\",
  \"profiles\": [${docs}], \"policies\": [\"policies/ot-lab-names.json\"],
  \"cas\": [${cas}]}\n")
 bxc("bootstrap" 0 bootstrap --file "${BS}/b.json" --db "${DB}")
+# for the end of the test: the same CAs, the profile in the file again; the
+# policy is damaged by then too
+file(READ "${BS}/b.json" b)
+file(WRITE "${BS}/fixed.json" "${b}")
 fixture("retire" retire profile xca-tls-client)
 
 # --- helpers ---------------------------------------------------------------
@@ -469,10 +473,54 @@ jget(v "${out}" id)
 if(NOT v STREQUAL "ot-lab-names" OR NOT err MATCHES "invalid_policy")
   fail("faulty policy: '${v}'\n${err}")
 endif()
+# the same for a profile (before BTD-374)
+sql("damage" "UPDATE profiles SET document=REPLACE(document, '\"cn_source\"', '\"cnsource\"') WHERE name='tls-server-web'")
+bxc("faulty profile" 0 profile-show tls-server-web --db "${DB}" ${PW})
+jget(v "${out}" id)
+if(NOT v STREQUAL "tls-server-web" OR NOT err MATCHES "invalid_profile" OR
+   NOT err MATCHES "'subject.cnsource'")
+  fail("faulty profile: '${v}'\n${err}")
+endif()
+bxc("list with a faulty profile" 0 profile-list --db "${DB}" ${PW})
+item("${out}" tls-server-web o)
+field("list with a faulty profile" "${o}" 1 version)
 
 counter(after)
 if(NOT after EQUAL before)
   fail("the reading commands wrote ${before} -> ${after} audit entries")
 endif()
+
+# and it signs nothing: refused with the member, one entry in the audit log
+foreach(plan --plan "")
+  refused("faulty profile ${plan}" 1 invalid_profile web --ca "CA ot"
+          --profile tls-server-web ${plan})
+  if(NOT detail MATCHES "'tls-server-web'.*'subject.cnsource'")
+    fail("faulty profile ${plan}: the error names not profile and member: '${detail}'")
+  endif()
+endforeach()
+
+# nor does it renew one, until a newer version is right; then with a warning
+foreach(plan --plan "")
+  bxc("renewal under a faulty profile ${plan}" 1 renew short --db "${DB}" ${PW}
+      --name "short 2" ${plan})
+  expect_error("renewal under a faulty profile ${plan}" invalid_profile)
+  jget(rule "${_edoc}" rule)
+  if(NOT rule STREQUAL "subject.cnsource" OR
+     NOT detail MATCHES "store a corrected version")
+    fail("renewal under a faulty profile ${plan}: '${rule}' '${detail}'")
+  endif()
+endforeach()
+bxc("bootstrap with the corrected profile" 0 bootstrap --file "${BS}/fixed.json" --db "${DB}")
+foreach(plan --plan "")
+  bxc("renewal after the correction ${plan}" 0 renew short --db "${DB}" ${PW}
+      --name "short 2" ${plan})
+  one_doc("renewal after the correction" "${out}" cli-result r)
+  warning_detail("${r}" profile_version_faulty d)
+  if(NOT d MATCHES "'short'.*version 1 .*'tls-server-web'.*'subject.cnsource'")
+    fail("renewal after the correction ${plan}: '${d}'")
+  endif()
+endforeach()
 audit_entries(entries)
+audit_has("${entries}" "\"action\":\"certificate.renew\".*\"profile_fault\":\"subject.cnsource\".*\"warning\":\"profile_version_faulty\""
+  "renewal after the correction")
 message(STATUS "profiles: all checks passed")
