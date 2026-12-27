@@ -56,6 +56,31 @@ void db_x509::loadContainer()
 
 	XSqlQuery q;
 	try {
+	/* The revocation shown: from the table itself and by the serial as
+	 * a number. view_certs joins the text of the serial, and a lookup
+	 * may go through a damaged index (BTD-372). "CA:serial" to row */
+	QHash<QString, x509rev> revoked;
+	QSet<QString> serials;
+	/* as in db_base::loadContainer(): the first row of an item counts */
+	QSet<qlonglong> seen;
+	SQL_PREPARE(q, "SELECT caId, serial, date, invaldate, crlNo, "
+			"reasonBit FROM revocations" + noIndex());
+	execOrThrow(q);
+	while (nextOrThrow(q)) {
+		if (IssuerState::damagedRow(q.value(0), q.value(1))) {
+			database_model::damagedRevocation(
+				q.value(0).toString(), q.value(1).toString());
+			continue;
+		}
+		/* of two rows the first one, as in crlEntries() */
+		const QString serial =
+			IssuerState::normalized(q.value(1).toString());
+		const QString key = QString::number(q.value(0).toLongLong()) +
+				":" + serial;
+		serials << serial;
+		if (!revoked.contains(key))
+			revoked.insert(key, x509rev(q.record(), 1));
+	}
 	SQL_PREPARE(q, "SELECT item, issuer FROM certs "
 			"WHERE issuer is NOT NULL");
 	execOrThrow(q);
@@ -63,6 +88,14 @@ void db_x509::loadContainer()
 		pki_base *root = treeItem;
 		pki_x509 *cert = Store.lookupPki<pki_x509>(q.value(0));
 		pki_x509 *issuer = Store.lookupPki<pki_x509>(q.value(1));
+		if (cert && seen.contains(q.value(0).toLongLong()))
+			continue;
+		if (cert) {
+			seen << q.value(0).toLongLong();
+			cert->setRevoked(revoked.value(
+				QString::number(q.value(1).toLongLong()) +
+				":" + cert->getSerial().toHex()));
+		}
 		if (cert && issuer) {
 			cert->setSigner(issuer);
 			if (cert != issuer)
@@ -74,6 +107,30 @@ void db_x509::loadContainer()
 				<< "to" << root->getIntName();
 			treeItem->takeChild(cert);
 			root->insert(cert);
+		}
+	}
+	/* A row under another generation of the issuer, and a certificate
+	 * whose issuer column is empty since its generation was deleted */
+	QHash<pki_x509 *, QList<QVariant> > generations;
+	for (pki_x509 *cert : Store.getAll<pki_x509>()) {
+		/* issuerOf() walks the store: only for a revoked serial */
+		if (cert->isRevoked() ||
+		    !serials.contains(cert->getSerial().toHex()))
+			continue;
+		pki_x509 *issuer = cert->getSigner();
+		if (!issuer)
+			issuer = RenewalSpec::issuerOf(cert);
+		if (!issuer || issuer == cert)
+			continue;
+		if (!generations.contains(issuer))
+			generations[issuer] = IssuerState::ids(issuer);
+		for (const QVariant &id : generations[issuer]) {
+			const QString key = QString::number(id.toLongLong()) +
+					":" + cert->getSerial().toHex();
+			if (revoked.contains(key)) {
+				cert->setRevoked(revoked[key]);
+				break;
+			}
 		}
 	}
 	} catch (errorEx &ex) {
@@ -297,6 +354,9 @@ QList<pki_x509*> db_x509::getCerts(bool unrevoked)
 
 void db_x509::writeIndex(const QString &fname, bool hierarchy) const
 {
+	/* an index would list the certificate of a damaged revocation row
+	 * as valid (BTD-372) */
+	IssuerState::refuseDamagedRows();
 	if (hierarchy) {
 		QString dir = fname + "/";
 		if (!QDir().mkpath(fname)) {
@@ -490,9 +550,8 @@ static AuditParams issuanceParams(const IssuanceSpec &spec)
 		p.set("rekey", rekey);
 		if (spec.keepSerial)
 			p.set("serial_kept", true);
-		if (rekey && old->isRevoked() &&
-		    old->getRevocation().getReasonBit() ==
-				CRL_REASON_KEY_COMPROMISE)
+		if (rekey && old->isRevoked() && IssuerState::compromisesKey(
+				old->getRevocation().getReasonBit()))
 			p.warn("predecessor_key_compromised");
 	}
 	QStringList policies;
@@ -1677,6 +1736,7 @@ void db_x509::writeItems(const QList<pki_base *> &list,
 	} else if (xport->match_all(F_PKCS7)) {
 		writePKCS7(exportedObjects(list, xport), file);
 	} else if (xport->match_all(F_INDEX)) {
+		IssuerState::refuseDamagedRows();
 		writeIndex(file, certs);
 	} else if (xport->match_all(F_CAL)) {
 		QStringList vcal;

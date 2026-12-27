@@ -99,7 +99,8 @@ QString pki_evp::sessionHash()
 	if (!keys || keys->passHash.isEmpty())
 		return QString();
 	XSqlQuery q;
-	SQL_PREPARE(q, "SELECT value FROM settings WHERE key_='pwhash'");
+	SQL_PREPARE(q, "SELECT value FROM settings" + noIndex() +
+			" WHERE key_='pwhash'");
 	q.exec();
 	/* not readable is not unchanged */
 	if (q.lastError().isValid())

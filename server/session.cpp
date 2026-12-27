@@ -107,8 +107,8 @@ QMap<QString, qint64> bootstrapCas()
 {
 	QMap<QString, qint64> cas;
 	XSqlQuery q;
-	SQL_PREPARE(q, "SELECT value FROM settings WHERE key_ LIKE "
-		"'bootstrap_%'");
+	SQL_PREPARE(q, "SELECT value FROM settings" + noIndex() +
+		" WHERE key_ LIKE 'bootstrap_%'");
 	execOrThrow(q, "CA scope");
 	while (nextOrThrow(q, "CA scope")) {
 		QJsonObject row = QJsonDocument::fromJson(
@@ -220,8 +220,8 @@ QJsonObject statusJob(const QString &actor, const CaScope &scope)
 		{ "on_worker", DbWorker::isWorkerThread() },
 		{ "database", Database.name() },
 		{ "schema_version", XSqlQuery::schemaVersion() },
-		{ "bxc_schema_version", count("SELECT value FROM settings "
-					"WHERE key_='bxc_schema'") },
+		{ "bxc_schema_version", count("SELECT value FROM settings" +
+				noIndex() + " WHERE key_='bxc_schema'") },
 		{ "read_only", database_model::read_only },
 	};
 	if (scope.all) {
@@ -312,8 +312,8 @@ QJsonObject readyJob()
 		SQL_PREPARE(q, "INSERT INTO settings (key_, value) "
 			"VALUES ('xca_server_ready', '')");
 		execOrThrow(q, "readiness");
-		SQL_PREPARE(q, "DELETE FROM settings WHERE "
-			"key_='xca_server_ready'");
+		SQL_PREPARE(q, "DELETE FROM settings" + noIndex() +
+			" WHERE key_='xca_server_ready'");
 		execOrThrow(q, "readiness");
 		TransCommitThrow();
 		auditWritten = true;

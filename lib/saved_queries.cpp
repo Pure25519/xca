@@ -33,7 +33,8 @@ namespace {
 bool exists(const QString &name)
 {
 	XSqlQuery q;
-	SQL_PREPARE(q, "SELECT count(*) FROM saved_queries WHERE name = ?");
+	SQL_PREPARE(q, "SELECT count(*) FROM saved_queries" + noIndex() +
+			" WHERE name = ?");
 	q.bindValue(0, name);
 	q.exec();
 	if (q.lastError().isValid())

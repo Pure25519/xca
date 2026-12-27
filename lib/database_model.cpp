@@ -62,6 +62,27 @@ bool database_model::load_incomplete = false;
 
 /* of the first failed load, until reportLoadFailure() has shown it */
 static QString unreportedLoadFailure;
+/* the first damaged revocation row of this opening */
+static QString damagedRevocationRow;
+static bool damagedRevocationShown;
+
+void database_model::damagedRevocation(const QString &caId,
+		const QString &serial)
+{
+	if (damagedRevocationRow.isEmpty())
+	{
+		/* both are whatever the file holds: no line breaks or escape
+		 * sequences on stderr */
+		QString row = tr("CA '%1', serial '%2'")
+				.arg(caId.left(40), serial.left(40));
+		for (QChar &c : row)
+			/* '<' and '&': the message box would take the text
+			 * for rich text */
+			if (!c.isPrint() || c == '<' || c == '&')
+				c = '?';
+		damagedRevocationRow = row;
+	}
+}
 
 void database_model::loadFailed(const QString &reason)
 {
@@ -75,6 +96,20 @@ void database_model::reportLoadFailure()
 {
 	QString reason;
 	reason.swap(unreportedLoadFailure);
+	if (!damagedRevocationRow.isEmpty() && !damagedRevocationShown) {
+		damagedRevocationShown = true;
+		QString text = tr(
+			"A row of the table revocations cannot be read (%1). A "
+			"certificate that this row revokes may be shown as not "
+			"revoked. Until the database is repaired no CRL is "
+			"created and no certificate is renewed with the same "
+			"key.").arg(damagedRevocationRow);
+		/* the status bar would cut it off */
+		if (IS_GUI_APP)
+			XCA_WARN(text);
+		else
+			xcaWarning::codeWarning("database_damaged", text);
+	}
 	if (load_incomplete && !reason.isEmpty())
 		XCA_WARN(tr("Items of the database could not be loaded: %1\n"
 			"Nothing is signed until the database is opened "
@@ -166,7 +201,8 @@ static unsigned bxcSchemaVersion()
 {
 	XSqlQuery q;
 
-	SQL_PREPARE(q, "SELECT value FROM settings WHERE key_='bxc_schema'");
+	SQL_PREPARE(q, "SELECT value FROM settings" + noIndex() +
+			" WHERE key_='bxc_schema'");
 	execOrThrow(q);
 	return nextOrThrow(q) ? q.value(0).toUInt() : 0;
 }
@@ -369,6 +405,10 @@ QSqlError database_model::initSqlDB()
 				return q.lastError();
 			}
 		}
+		/* a step that does not raise the version read back would be
+		 * run again for ever: the check below refuses (BTD-372) */
+		if (static_cast<unsigned>(XSqlQuery::schemaVersion()) <= i)
+			break;
 	}
 
 	if (i < MAX_SCHEMAS)
@@ -397,6 +437,10 @@ QSqlError database_model::initSqlDB()
 		}
 		if (i == 0)
 			auditCreated = true;
+		/* as above: the step writes the row through the index, the
+		 * version is read from the table */
+		if (bxcSchemaVersion() <= i)
+			break;
 	}
 
 	if (i < BXC_MAX_SCHEMAS)
@@ -566,6 +610,8 @@ database_model::database_model(const QString &name, const Passwd &pass)
 
 	read_only = false;
 	load_incomplete = false;
+	damagedRevocationRow.clear();
+	damagedRevocationShown = false;
 #ifndef APPSTORE_COMPLIANT
 	dbName = name;
 #else
@@ -801,7 +847,15 @@ void database_model::timerEvent(QTimerEvent *event)
 	XSqlQuery q;
 	SQL_PREPARE(q, "SELECT MAX(stamp) from items");
 	q.exec();
-	if (!q.first())
+	bool found = q.first();
+	/* a read that fails changes nothing: the next tick asks again
+	 * (BTD-372) */
+	if (q.lastError().isValid()) {
+		qWarning() << "Database changes not read:"
+				<< q.lastError().text();
+		return;
+	}
+	if (!found)
 		return;
 	stamp = q.value(0).toULongLong();
 	q.finish();
@@ -814,6 +868,12 @@ void database_model::timerEvent(QTimerEvent *event)
 		QList<enum pki_type> typelist;
 		while (q.next())
 			typelist << (enum pki_type)q.value(0).toInt();
+		/* neither a reload of a part of the types nor the stamp */
+		if (q.lastError().isValid()) {
+			qWarning() << "Database changes not read:"
+					<< q.lastError().text();
+			return;
+		}
 
 		q.finish();
 		qDebug() << "CHANGED" << typelist;

@@ -665,11 +665,11 @@ static void cmdRenew(CommandContext &ctx)
 	renewal["predecessor"] = ref(old);
 	renewal["rekey"] = r.rekey();
 	ctx.step = QObject::tr("renewal of '%1'").arg(old->getIntName());
-	if (old->isRevoked() && r.rekey() &&
-	    old->getRevocation().getReasonBit() == CRL_REASON_KEY_COMPROMISE)
+	if (old->isRevoked() && r.rekey() && IssuerState::compromisesKey(
+			old->getRevocation().getReasonBit()))
 		ctx.result->warning("predecessor_key_compromised", QObject::tr(
-			"'%1' is revoked for key compromise; it is renewed "
-			"with a new key").arg(old->getIntName()));
+			"'%1' is revoked for a compromise of its key; it is "
+			"renewed with a new key").arg(old->getIntName()));
 	if (ctx.plan) {
 		/* every check of the real run (review of the CLI chain on
 		 * BTD-56: a green plan must not fail for real): renew() runs
@@ -1093,8 +1093,9 @@ void registerCommands(Registry &r)
 		"serial; the same\n  checks as sign. The certificate is "
 		"chosen as by revoke: a reference, --serial\n  with --ca, or "
 		"--fingerprint. Default validity: the period of the "
-		"predecessor,\n  from now. A key revoked for keyCompromise is "
-		"never used again: --rekey.\n  The predecessor stays; revoke "
+		"predecessor,\n  from now. A certificate revoked for "
+		"keyCompromise,\n  cACompromise or aACompromise is not renewed with its key: "
+		"--rekey.\n  The predecessor stays; revoke "
 		"it with 'bxc-pki revoke'.");
 	c.options = QList<OptionSpec> {
 		opt("serial", OptionSpec::string, "<serial>", QObject::tr(

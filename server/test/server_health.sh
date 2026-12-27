@@ -330,9 +330,10 @@ ok "8. no second server on a port in use"
 # 14. certificates that do not load completely: the server would answer its
 # lists as complete and sign nothing, so it does not start (BTD-371)
 sql2() { "$SQL_EXEC" "$WORK/second.xdb" -c "$1" || die "sql_exec: $1"; }
-body=$(sql2 "SELECT replace(substr(sql, instr(sql, ' AS ') + 4), char(10), ' ') FROM sqlite_master WHERE name='view_certs'")
-sql2 "DROP VIEW view_certs"
-sql2 "CREATE VIEW view_certs AS SELECT v.*, CASE WHEN v.id IS NOT NULL THEN abs(-9223372036854775808) END AS fault FROM ($body) v"
+# the column cert fails on every row
+"$SQL_EXEC" "$WORK/second.xdb" -c "PRAGMA writable_schema=ON" \
+    -c "UPDATE sqlite_master SET sql=replace(sql, 'cert TEXT', 'cert_raw TEXT, cert TEXT AS (CASE WHEN item IS NOT NULL THEN abs(-9223372036854775808) ELSE cert_raw END)') WHERE type='table' AND name='certs'" \
+    || die "sql_exec"
 config "{ \"address\": \"127.0.0.1\", \"port\": $((PORT + 3)) }" listen/port $((PORT + 2)) \
     database/path "$(xs_str "$WORK/second.xdb")" > "$WORK/second.json" || die "no configuration"
 rc=0

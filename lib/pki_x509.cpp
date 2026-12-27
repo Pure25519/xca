@@ -199,6 +199,10 @@ QSqlError pki_x509::deleteSqlData()
 		while (q.next())
 			moved << qMakePair(q.value(0).toString(),
 					q.value(1).toString());
+		/* a part of them is not all of them (BTD-372) */
+		e = q.lastError();
+		if (e.isValid())
+			return e;
 		SQL_PREPARE(q, "INSERT INTO assignments (owner_type, owner, "
 			"kind, name) VALUES ('ca', ?, ?, ?)");
 		for (const auto &m : moved) {
@@ -404,7 +408,8 @@ QString pki_x509::getTaKey()
 		return owner->getTaKey();
 
 	auto load = [&]() {
-		SQL_PREPARE(q, "SELECT value FROM takeys WHERE item = ?");
+		SQL_PREPARE(q, "SELECT value FROM takeys" + noIndex() +
+				" WHERE item = ?");
 		q.bindValue(0, sqlItemId);
 		return q.exec() && q.next();
 	};
@@ -461,7 +466,8 @@ bool pki_x509::importTaKey(const QByteArray &takey)
 	if (!TransBegin())
 		return false;
 
-	SQL_PREPARE(q, "SELECT value FROM takeys WHERE item = ?");
+	SQL_PREPARE(q, "SELECT value FROM takeys" + noIndex() +
+			" WHERE item = ?");
 	q.bindValue(0, sqlItemId);
 	q.exec();
 	if (q.next()) {
@@ -476,7 +482,8 @@ bool pki_x509::importTaKey(const QByteArray &takey)
 		 * bindValue() calls put the item id into the key column and
 		 * searched for the row by the key data. */
 		if (existed) {
-			SQL_PREPARE(q, "UPDATE takeys SET value = ? WHERE item = ?");
+			SQL_PREPARE(q, "UPDATE takeys" + noIndex() +
+					" SET value = ? WHERE item = ?");
 			q.bindValue(0, data.toBase64());
 			q.bindValue(1, sqlItemId);
 		} else {

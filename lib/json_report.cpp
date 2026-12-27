@@ -18,6 +18,7 @@
 #include "audit.h"
 #include "BioByteArray.h"
 #include "database_model.h"
+#include "issuer_state.h"
 #include "func.h"
 #include "pki_crl.h"
 #include "pki_key.h"
@@ -605,12 +606,14 @@ static QList<pki_x509 *> certificates(const QString &sql,
 
 QJsonObject JsonReport::index(const QSet<qint64> *only)
 {
+	IssuerState::refuseDamagedRows();
 	return list("index", indexEntries(certificates(
 				"SELECT item FROM certs"), only));
 }
 
 QJsonObject JsonReport::hierarchy(const QSet<qint64> *only)
 {
+	IssuerState::refuseDamagedRows();
 	QJsonArray a;
 	QList<pki_x509 *> issuers = certificates(
 		"SELECT DISTINCT issuer FROM certs WHERE issuer != item");
