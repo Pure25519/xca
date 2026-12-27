@@ -1,6 +1,6 @@
 # A settings index that lacks every row (BTD-372). The opening repairs it; if
-# it cannot, because a table of another program is damaged too, revoke works
-# without writing the issuer state, and a database that waits for an upgrade
+# it cannot, because a table of another program is damaged too, revoke is
+# refused and nothing is written to the issuer state, and a database that waits for an upgrade
 # is refused instead of being upgraded.
 
 include("${LIB}")
@@ -46,9 +46,11 @@ endif()
 file(COPY_FILE "${WORK}/good.xdb" "${DB}")
 sql("changed CA set" "UPDATE settings SET value='' WHERE key_ LIKE 'bxc_issuer%'")
 empty_indexes()
-bxc("revoke" 0 revoke alice --db "${DB}" ${PW} --reason superseded)
-if(NOT err MATCHES "warning database_index_damaged: [^\n]*settings")
-  fail("revoke: no warning:\n${err}")
+# settings decide what a CRL lists: the revocation and its CRL are refused
+bxc("revoke" 1 revoke alice --db "${DB}" ${PW} --reason superseded)
+if(NOT err MATCHES "warning database_index_damaged: [^\n]*settings" OR
+   NOT err MATCHES "\"code\":\"database_index_damaged\"")
+  fail("revoke: no warning or no refusal:\n${err}")
 endif()
 sql("no marker" "${MARKERS}")
 if(NOT out MATCHES "^0")
