@@ -403,7 +403,7 @@ int XSqlQuery::schemaVersion()
 	return hasSettings() ? Settings["schema"] : 0;
 }
 
-QString XSqlQuery::rewriteQuery(QString _q)
+const QStringList &XSqlQuery::programTables()
 {
 	static const QStringList tables {
 		"items" , "crls" , "private_keys" , "public_keys" ,
@@ -412,7 +412,13 @@ QString XSqlQuery::rewriteQuery(QString _q)
 		"settings" , "takeys", "audit_log", "audit_keys",
 		"profiles", "policies", "assignments", "issued_profiles",
 		"renewals", "cert_index", "cert_san", "saved_queries",
+	};
+	return tables;
+}
 
+QString XSqlQuery::rewriteQuery(QString _q)
+{
+	static const QStringList tables = programTables() + QStringList {
 		"view_public_keys" , "view_certs" , "view_requests" ,
 		"view_crls" , "view_templates" , "view_private",
 	};

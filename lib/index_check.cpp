@@ -1,0 +1,253 @@
+/* vi: set sw=4 ts=4:
+ *
+ * The integrity of an SQLite database (BTD-372), see index_check.h
+ */
+
+#include "index_check.h"
+#include "XcaWarningCore.h"
+#include "base.h"
+#include "exception.h"
+#include "func.h"
+#include "sql.h"
+
+#include <QHash>
+#include <QSqlDatabase>
+#include <QSqlError>
+#include <QSqlQuery>
+
+namespace
+{
+struct State
+{
+	/* "PRAGMA data_version" read before the last clean check */
+	qint64 version{};
+	IndexCheck::Problem problem{};
+};
+}
+
+/* table to its state; the empty name is the whole file */
+static QHash<QString, State> states;
+
+static const char damaged[] = "database_index_damaged";
+static const char unchecked[] = "database_index_unchecked";
+
+static bool isSqlite()
+{
+	return QSqlDatabase::database().driverName() == "QSQLITE";
+}
+
+/* A damaged file says so, any other error means that nobody knows */
+static QString codeOf(const QSqlError &e)
+{
+	switch (e.nativeErrorCode().toInt() & 0xff) {
+	case 1:		/* SQLITE_ERROR */
+	case 11:	/* SQLITE_CORRUPT */
+	case 26:	/* SQLITE_NOTADB */
+		return damaged;
+	}
+	return unchecked;
+}
+
+/* The file names indexes and triggers as it likes: no line breaks or escape
+ * sequences on stderr, and nothing a message box takes for rich text */
+static QString printable(const QString &message)
+{
+	QString text = message.left(200);
+	for (QChar &c : text)
+		if (!c.isPrint() || c == '<' || c == '&')
+			c = '?';
+	return text;
+}
+
+/* the error is valid if the database cannot be read */
+static qint64 dataVersion(QSqlError *error)
+{
+	QSqlQuery q(QSqlDatabase::database());
+	if (q.exec("PRAGMA data_version") && q.next())
+		return q.value(0).toLongLong();
+	*error = q.lastError();
+	return -1;
+}
+
+static void store(const QString &table, qint64 version, const QString &code,
+		const QString &message)
+{
+	states[table] = State{ version,
+		IndexCheck::Problem{ table, code, printable(message) } };
+}
+
+/* Runs statement to its end: the code and message of what is wrong, else
+ * two empty strings. Every row but "ok" is a finding. */
+static QPair<QString, QString> run(const QString &statement)
+{
+	QSqlQuery q(QSqlDatabase::database());
+	QStringList rows;
+	q.setForwardOnly(true);
+	if (q.exec(statement)) {
+		while (q.next()) {
+			QString row = q.value(0).toString();
+			if (row != "ok" && rows.size() < 3)
+				rows << row;
+		}
+	}
+	if (q.lastError().isValid())
+		return { codeOf(q.lastError()), q.lastError().databaseText() };
+	if (rows.isEmpty())
+		return {};
+	return { damaged, rows.join("; ") };
+}
+
+/* A program table name belongs to a table, and there is no trigger */
+static QPair<QString, QString> checkSchema()
+{
+	QSqlQuery q(QSqlDatabase::database());
+	QStringList names;
+	for (const QString &t : XSqlQuery::programTables())
+		names << (XSqlQuery::tablePrefix() + t).toLower();
+	q.setForwardOnly(true);
+	QString broken;
+	if (q.exec("SELECT lower(type), lower(name), name "
+			"FROM main.sqlite_master")) {
+		while (q.next()) {
+			QString type = q.value(0).toString();
+			if (type == "trigger")
+				broken = QString("trigger '%1'")
+						.arg(q.value(2).toString());
+			else if (type != "table" &&
+				 names.contains(q.value(1).toString()))
+				broken = QString("'%1' is no table")
+						.arg(q.value(2).toString());
+		}
+	}
+	if (q.lastError().isValid())
+		return { codeOf(q.lastError()), q.lastError().databaseText() };
+	if (broken.isEmpty())
+		return {};
+	return { damaged, broken };
+}
+
+/* Checks the schema and the tables, those with a known problem excepted.
+ * After the first that could not be checked the others are not tried:
+ * each one would wait for the busy timeout. */
+static void check(const QStringList &tables)
+{
+	QStringList todo = QStringList(QString()) + tables;
+	QSqlError error;
+	qint64 version = dataVersion(&error);
+	/* the message of the first table that could not be checked */
+	QString busy = error.isValid() ? error.databaseText() : QString();
+
+	for (const QString &table : todo) {
+		if (!states.value(table).problem.code.isEmpty())
+			continue;
+		if (!busy.isNull()) {
+			store(table, version, unchecked, busy);
+			continue;
+		}
+		QPair<QString, QString> result = table.isEmpty() ?
+			checkSchema() :
+			run(QString("PRAGMA main.integrity_check(\"%1\")")
+				.arg(XSqlQuery::tablePrefix() + table));
+		if (result.first == unchecked)
+			busy = result.second.isNull() ? QString("") :
+							result.second;
+		store(table, version, result.first, result.second);
+	}
+}
+
+/* The tables of the program that the database has */
+static QStringList existing(const QStringList &tables)
+{
+	QSqlQuery q(QSqlDatabase::database());
+	QStringList have, list;
+	if (q.exec("SELECT lower(name) FROM main.sqlite_master "
+			"WHERE lower(type)='table'"))
+		while (q.next())
+			have << q.value(0).toString();
+	/* unreadable: check them all, each one reports it */
+	if (q.lastError().isValid())
+		return tables;
+	for (const QString &t : tables)
+		if (have.contains((XSqlQuery::tablePrefix() + t).toLower()))
+			list << t;
+	return list;
+}
+
+void IndexCheck::reset()
+{
+	states.clear();
+}
+
+void IndexCheck::checkAll()
+{
+	if (isSqlite())
+		check(existing(XSqlQuery::programTables()));
+}
+
+QList<IndexCheck::Problem> IndexCheck::problems()
+{
+	QList<Problem> list;
+	/* the whole file first, then in the order of the tables */
+	for (const QString &table : QStringList(QString()) +
+					XSqlQuery::programTables()) {
+		Problem p = states.value(table).problem;
+		if (!p.code.isEmpty())
+			list << p;
+	}
+	return list;
+}
+
+static QString describe(const IndexCheck::Problem &p)
+{
+	if (p.code == unchecked)
+		return p.table.isEmpty() ?
+			QObject::tr("The database could not be checked (%1)")
+				.arg(p.message) :
+			QObject::tr("The table %1 of the database could not be "
+				"checked (%2)").arg(p.table, p.message);
+	return p.table.isEmpty() ?
+		QObject::tr("The database is damaged (%1)").arg(p.message) :
+		QObject::tr("The table %1 of the database is damaged (%2)")
+			.arg(p.table, p.message);
+}
+
+void IndexCheck::refuse(const QStringList &tables)
+{
+	if (!isSqlite())
+		return;
+	QSqlError error;
+	qint64 version = dataVersion(&error);
+	if (error.isValid())
+		throwSqlError(error, QObject::tr("The database cannot be read"));
+	QStringList stale;
+	for (const QString &table : tables) {
+		if (!states.contains(table) ||
+		    states.value(table).version != version)
+			stale << table;
+	}
+	if (!stale.isEmpty())
+		check(existing(stale));
+	for (const QString &table : QStringList(QString()) + tables) {
+		Problem p = states.value(table).problem;
+		if (!p.code.isEmpty())
+			throw serviceError(p.code, describe(p));
+	}
+}
+
+void IndexCheck::report()
+{
+	for (const char *code : { damaged, unchecked }) {
+		QStringList lines;
+		for (const Problem &p : problems())
+			if (p.code == code)
+				lines << describe(p);
+		if (lines.isEmpty())
+			continue;
+		QString text = lines.join("; ");
+		/* the status bar would cut it off */
+		if (IS_GUI_APP)
+			XCA_WARN(text);
+		else
+			xcaWarning::codeWarning(code, text);
+	}
+}

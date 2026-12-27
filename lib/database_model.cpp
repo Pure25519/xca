@@ -38,6 +38,7 @@
 #include "db_temp.h"
 #include "audit.h"
 #include "cert_index.h"
+#include "index_check.h"
 #include "staged_file.h"
 #include "test_seams.h"
 
@@ -610,6 +611,7 @@ database_model::database_model(const QString &name, const Passwd &pass)
 
 	read_only = false;
 	load_incomplete = false;
+	IndexCheck::reset();
 	damagedRevocationRow.clear();
 	damagedRevocationShown = false;
 #ifndef APPSTORE_COMPLIANT
@@ -705,6 +707,9 @@ database_model::database_model(const QString &name, const Passwd &pass)
 				"version, which needs the database password. Open "
 				"it with its password.")
 				.arg(compressFilename(dbName)));
+		/* before anything is read through an index (BTD-372) */
+		if (existing)
+			IndexCheck::checkAll();
 		if (existing)
 			initSchema();
 		if (verified && !read_only) {
@@ -745,6 +750,7 @@ database_model::database_model(const QString &name, const Passwd &pass)
 		reportSkippedRows(ServiceContext::processPasswordVerified &&
 				  !read_only);
 		reportLoadFailure();
+		IndexCheck::report();
 
 		foreach(db_base *m, models) {
 			Q_CHECK_PTR(m);
@@ -775,6 +781,7 @@ database_model::database_model(const QString &name, const Passwd &pass)
 		DbTransaction::setHasTransaction(false);
 		read_only = false;
 		load_incomplete = false;
+		IndexCheck::reset();
 		QString connName = QSqlDatabase::database().connectionName();
 		QSqlDatabase::database().close();
 		endKeySession();
@@ -1013,6 +1020,7 @@ database_model::~database_model()
 	DbTransaction::setHasTransaction(false);
 	read_only = false;
 	load_incomplete = false;
+	IndexCheck::reset();
 	if (!QSqlDatabase::database().isOpen()) {
 		endKeySession();
 		QSqlDatabase::removeDatabase(connName);
