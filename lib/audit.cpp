@@ -4,6 +4,7 @@
  */
 
 #include "audit.h"
+#include "index_check.h"
 #include "test_seams.h"
 #include "audit_key.h"
 #include "database_model.h"
@@ -478,6 +479,8 @@ QVariantMap AuditVerifyResult::toMap() const
 	m["pin_warning"] = pins.minCheckpoint > 0 &&
 				pins.checkpointHash.isEmpty() ?
 		QVariant("checkpoint_number_only") : QVariant();
+	m["index_findings"] = indexFindings;
+	m["index_findings_total"] = indexFindingsTotal;
 	return m;
 }
 
@@ -2003,6 +2006,18 @@ class revocationState
 }
 
 AuditVerifyResult AuditLog::verify(const AuditVerifyPins &pins)
+{
+	AuditVerifyResult r = verifyEntries(pins);
+	/* outside of the read transaction: an I/O error would end it */
+	QStringList findings = IndexCheck::inspect();
+	r.indexFindingsTotal = findings.size();
+	r.indexFindings = findings.mid(0, 10);
+	if (!findings.isEmpty() && r.reason.isEmpty())
+		r.reason = "database_index";
+	return r;
+}
+
+AuditVerifyResult AuditLog::verifyEntries(const AuditVerifyPins &pins)
 {
 	typedef QPair<qint64, QString> revKey;
 	AuditVerifyResult r;

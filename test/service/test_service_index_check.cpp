@@ -125,6 +125,8 @@ class test_service_index_check : public ServiceTestCase
 	void damagedTableStopsTheSignature_data();
 	void damagedTableStopsTheSignature();
 	void oneCheckAfterAForeignCommit();
+	void verificationNamesTheDamage();
+	void auditCheckWritesNothing();
 	void dumpsAreClean_data();
 	void dumpsAreClean();
 };
@@ -1205,6 +1207,60 @@ void test_service_index_check::oneCheckAfterAForeignCommit()
 	QCOMPARE(TestSeams::tableChecks() - before, 7);
 	QVERIFY(Database.model<db_crl>()->newCrl(ctx, crljob(root)));
 	QCOMPARE(TestSeams::tableChecks() - before, 7);
+}
+
+/* The index is damaged after the opening: the chain is sound, the report is
+ * not ok */
+void test_service_index_check::verificationNamesTheDamage()
+{
+	QVERIFY(AuditLog::verify().ok());
+	QVERIFY(damage("authority", dbFile));
+	AuditVerifyResult r = AuditLog::verify();
+	QVERIFY(!r.ok());
+	QCOMPARE(r.reason, QString("database_index"));
+	QCOMPARE(r.firstBrokenSeq, qint64(0));
+	QCOMPARE(r.indexFindingsTotal, qint64(1));
+	QVERIFY2(r.indexFindings.value(0).startsWith("authority: "),
+		qPrintable(r.indexFindings.join(" ")));
+	QVERIFY(r.toJson().contains("\"index_findings_total\":1"));
+	/* a check that cannot run is no report */
+	TestSeams::failCheckOf("authority");
+	QString code;
+	try {
+		AuditLog::verify();
+	} catch (serviceError &err) {
+		code = err.code;
+	}
+	QCOMPARE(code, QString("database_index_unchecked"));
+}
+
+/* An audit check leaves the file as it is, also the settings that an
+ * opening with the password would bring up to date */
+void test_service_index_check::auditCheckWritesNothing()
+{
+	QVERIFY(sql("DELETE FROM settings WHERE key_='pkcs12_migrated'"));
+	QVERIFY(sql("INSERT OR REPLACE INTO settings (key_, value) VALUES "
+		"('pkcs12_enc_algo', 'PBE-SHA1-3DES')"));
+	Database.close();
+	auto hash = [this]() {
+		QFile f(dbFile);
+		return f.open(QIODevice::ReadOnly) ?
+			QCryptographicHash::hash(f.readAll(),
+				QCryptographicHash::Sha256) : QByteArray();
+	};
+	QByteArray before = hash();
+	{
+		struct Guard {
+			~Guard() {
+				database_model::refuse_schema_upgrade = false;
+			}
+		} guard;
+		database_model::refuse_schema_upgrade = true;
+		openDatabase();
+		QVERIFY(AuditLog::verify().ok());
+		Database.close();
+	}
+	QCOMPARE(hash(), before);
 }
 
 void test_service_index_check::dumpsAreClean_data()

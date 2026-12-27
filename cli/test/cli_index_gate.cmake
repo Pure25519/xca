@@ -58,3 +58,27 @@ sql("trigger" "CREATE TRIGGER zz AFTER INSERT ON settings BEGIN DELETE FROM revo
 refused("crl with a trigger" crl --ca "Root")
 refused("sign with a trigger" sign bob --ca "Root")
 bxc("list with a trigger" 0 list --db "${DB}" ${PW} --type certificate)
+
+# --audit-verify reports a lying index and writes nothing
+file(COPY_FILE "${WORK}/good.xdb" "${DB}")
+execute_process(COMMAND "${SQL_EXEC}" "${DB}"
+  -c "INSERT INTO revocations (caId, serial, reasonBit) VALUES (99, '0A', 0)"
+  -c "DROP INDEX i_revocations_caId_serial"
+  -c "CREATE INDEX i_revocations_caId_serial ON revocations (caId, reasonBit)"
+  -c "PRAGMA writable_schema=ON"
+  -c "UPDATE sqlite_master SET sql='CREATE INDEX i_revocations_caId_serial ON revocations (caId, serial)' WHERE name='i_revocations_caId_serial'"
+  RESULT_VARIABLE rc ERROR_VARIABLE e TIMEOUT ${T60})
+if(NOT rc EQUAL 0)
+  fail("lying index: sql_exec failed (${rc}): ${e}")
+endif()
+file(SHA256 "${DB}" hash_before)
+xca_run("audit verify" 1 --database "${DB}" ${PW} --audit-verify)
+if(NOT out MATCHES "\"reason\":\"database_index\"" OR
+   NOT out MATCHES "\"index_findings_total\":1" OR
+   NOT out MATCHES "\"ok\":false")
+  fail("audit verify: ${out}")
+endif()
+file(SHA256 "${DB}" hash_after)
+if(NOT hash_before STREQUAL hash_after)
+  fail("audit verify changed the database")
+endif()

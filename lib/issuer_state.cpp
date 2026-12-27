@@ -618,7 +618,7 @@ class History
 	bool sound(qint64 seq)
 	{
 		if (!verified) {
-			broken = AuditLog::verify().firstBrokenSeq;
+			broken = AuditLog::verifyEntries().firstBrokenSeq;
 			verified = true;
 		}
 		return !broken || seq < broken;

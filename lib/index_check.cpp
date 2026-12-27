@@ -410,6 +410,25 @@ void IndexCheck::report()
 	}
 }
 
+QStringList IndexCheck::inspect()
+{
+	QStringList findings;
+	if (QSqlDatabase::database().driverName() != "QSQLITE")
+		return findings;
+	for (const QString &table : QStringList{ "" } +
+			existing(XSqlQuery::programTables())) {
+		QPair<QString, QString> result = table.isEmpty() ?
+			checkSchema() : checkTable(table);
+		if (result.first == unchecked)
+			throw serviceError(unchecked, describe(Problem{ table,
+				result.first, printable(result.second) }));
+		if (!result.first.isEmpty())
+			findings << (table.isEmpty() ? QString() : table + ": ") +
+				printable(result.second);
+	}
+	return findings;
+}
+
 static QStringList crlTables()
 {
 	/* settings: the CRL policy is read by an index until BTD-355 */

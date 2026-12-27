@@ -762,7 +762,8 @@ database_model::database_model(const QString &name, const Passwd &pass)
 			IndexCheck::checkAll();
 		if (existing)
 			initSchema();
-		if (verified && !read_only) {
+		/* an audit check writes nothing (BTD-372) */
+		if (verified && !read_only && !refuse_schema_upgrade) {
 			Settings.migrateOptionflags();
 			migratePkcs12Default(existing);
 		}
@@ -784,7 +785,8 @@ database_model::database_model(const QString &name, const Passwd &pass)
 		models << new db_temp();
 
 		/* nothing is rewritten in a damaged database (BTD-372) */
-		if (dbkey && !read_only && !IndexCheck::anyProblem())
+		if (dbkey && !read_only && !refuse_schema_upgrade &&
+		    !IndexCheck::anyProblem())
 			dbkey->updateKeyEncryptionScheme();
 		/* Certificates without their filter columns (BTD-162): of a
 		 * database before bxc_schema 6, or stored by an older fork
@@ -800,7 +802,7 @@ database_model::database_model(const QString &name, const Passwd &pass)
 					<< n << "certificates";
 		}
 		reportSkippedRows(ServiceContext::processPasswordVerified &&
-				  !read_only);
+				  !read_only && !refuse_schema_upgrade);
 		reportLoadFailure();
 		IndexCheck::report();
 

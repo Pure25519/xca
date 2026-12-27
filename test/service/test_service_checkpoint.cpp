@@ -561,7 +561,8 @@ void test_service_checkpoint::checkpointDatabaseErrorReachesCaller()
 {
 	/* A database error while the checkpoint writes rolls back the
 	 * caller's transaction with it: the caller must see the failure */
-	sql("CREATE TRIGGER fault BEFORE INSERT ON audit_keys BEGIN "
+	/* TEMP: a trigger in the file is a finding (BTD-372) */
+	sql("CREATE TEMP TRIGGER fault BEFORE INSERT ON audit_keys BEGIN "
 		"SELECT RAISE(ABORT, 'BTD-111 checkpoint write'); END");
 	QString code = keyAtCheckpoint(3, "victim");
 	QCOMPARE(code, QString("database_error"));
@@ -595,7 +596,7 @@ void test_service_checkpoint::failureEntryKeepsErrorCode()
 {
 	Settings["audit_checkpoint_interval"] = 3;
 	appendSample(2);
-	sql("CREATE TRIGGER fault BEFORE INSERT ON audit_keys BEGIN "
+	sql("CREATE TEMP TRIGGER fault BEFORE INSERT ON audit_keys BEGIN "
 		"SELECT RAISE(ABORT, 'BTD-143 checkpoint write'); END");
 	QString code = errorCode([&]() {
 		Database.model<db_key>()->deleteItems(ctx, {});
@@ -626,7 +627,7 @@ void test_service_checkpoint::exportCheckpointWriteFails()
 	QVERIFY(key);
 	Settings["audit_checkpoint_interval"] =
 		(int)AuditLog::entries().size() + 1;
-	sql("CREATE TRIGGER fault BEFORE INSERT ON audit_keys BEGIN "
+	sql("CREATE TEMP TRIGGER fault BEFORE INSERT ON audit_keys BEGIN "
 		"SELECT RAISE(ABORT, 'BTD-143 checkpoint write'); END");
 	ExportSpec spec;
 	spec.items << key;
@@ -2797,7 +2798,9 @@ void test_service_checkpoint::orphanAnnouncement()
 		QString("audit_checkpoint_missing"));
 	AuditLog::adoptUnanchored(ctx);
 	r = AuditLog::verify();
-	QVERIFY2(r.ok(), r.toJson().constData());
+	/* the lying index itself is reported (BTD-372) */
+	QCOMPARE(r.reason, QString(hidden ? "database_index" : ""));
+	QCOMPARE(r.ok(), !hidden);
 	QCOMPARE(r.adoptedEntries, qint64(3));
 }
 
@@ -3096,13 +3099,15 @@ void test_service_checkpoint::hiddenCheckpoint()
 		QString("(CASE seq WHEN %1 THEN 'x' ELSE action END)")
 			.arg(cps.last().seq), "(action)"));
 	QCOMPARE(indexedCheckpoint(), all ? 0 : cps[cps.size() - 2].seq);
-	QVERIFY(AuditLog::verify().ok());
+	/* the log is fine, the index is not (BTD-372) */
+	QCOMPARE(AuditLog::verify().reason, QString("database_index"));
 	QCOMPARE(errorCode([&]() { AuditLog::adoptUnanchored(ctx); }),
 		QString("audit_chain_broken"));
 	QCOMPARE(errorCode([&]() { AuditLog::checkpoint(ctx); }),
 		QString("audit_chain_broken"));
 	AuditVerifyResult r = AuditLog::verify();
-	QVERIFY2(r.ok(), r.toJson().constData());
+	QCOMPARE(r.reason, QString("database_index"));
+	QCOMPARE(r.firstBrokenSeq, qint64(0));
 	sql("REINDEX");
 	QCOMPARE(errorCode([&]() { AuditLog::checkpoint(ctx); }), QString());
 	r = AuditLog::verify();

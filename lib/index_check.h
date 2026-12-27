@@ -62,6 +62,11 @@ namespace IndexCheck
 	void refuse(const QStringList &tables);
 	/* Warns once about problems(), after the opening */
 	void report();
+	/* For an audit verification: every table and the schema are checked
+	 * now, "table: message" per finding. The known problems stay as they
+	 * are. Throws serviceError database_index_unchecked if a check
+	 * cannot run */
+	QStringList inspect();
 	/* The gate before a signature (BTD-372), inside its transaction:
 	 * database_damaged for a half loaded database, then refuse() for the
 	 * tables whose indexes can change what is signed. Not listed tables
