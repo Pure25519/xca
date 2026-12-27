@@ -7,6 +7,7 @@
 
 #include <memory>
 
+#include <QDateTime>
 #include <QJsonArray>
 #include <QMap>
 #include <QObject>
@@ -14,8 +15,10 @@
 #include <QStringList>
 
 #include "lib/audit.h"
+#include "lib/cert_index.h"
 #include "lib/database_model.h"
 #include "lib/exception.h"
+#include "lib/inventory_filter.h"
 #include "lib/json_report.h"
 #include "lib/pkcs11.h"
 #include "lib/pki_base.h"
@@ -23,6 +26,7 @@
 #include "lib/pki_x509.h"
 #include "lib/pki_x509req.h"
 #include "lib/profile_store.h"
+#include "lib/saved_queries.h"
 #include "lib/sql.h"
 
 namespace xcaserver {
@@ -52,14 +56,6 @@ QList<enum pki_type> typesOf(const QString &collection)
 	throw serviceError("invalid_value", QObject::tr("'%1' is no "
 		"collection (keys, requests, certificates, crls)")
 		.arg(collection));
-}
-
-QString typeList(const QList<enum pki_type> &types)
-{
-	QStringList t;
-	for (enum pki_type type : types)
-		t << QString::number(int(type));
-	return t.join(',');
 }
 
 /* A CaScope with the item ids of its CA certificates, looked up once per job */
@@ -161,6 +157,60 @@ bool inScope(const pki_base *pki, const Scope &scope)
 	return scope.all || !req || visibleCerts(req, scope) > 0;
 }
 
+/* The filter of a list: the fields given, or the saved query of that name.
+ * A restricted scope must not learn whether the CA of a saved query is
+ * outside or gone: both match nothing (*nothing). */
+InventoryFilter filterOf(const QString &collection, const ListFilter &given,
+		const Scope &scope, bool *nothing)
+{
+	InventoryFilter filter;
+	filter.collection = collection;
+	if (!given.byQuery) {
+		if (!given.fields.isEmpty())
+			filter = InventoryFilter::fromText(collection,
+							given.fields);
+	} else {
+		try {
+			filter = SavedQueries::get(given.query).filter;
+		} catch (serviceError &e) {
+			if (scope.all || e.code != "unknown_reference")
+				throw;
+			*nothing = true;
+			filter.collection = SavedQueries::collectionOf(
+							given.query);
+		}
+		if (filter.collection != collection)
+			throw serviceError("invalid_filter", QObject::tr(
+				"The saved query '%1' does not list %2")
+				.arg(given.query, collection));
+	}
+	/* a certificate can be visible although its issuer is not (a CA below
+	 * another one): the filter must not name that issuer */
+	if (!scope.all && filter.fields.contains("ca") &&
+	    !scope.items.contains(filter.fields["ca"].toInteger()))
+		*nothing = true;
+	return filter;
+}
+
+/* The certificates the scope sees that a filter may miss, because their
+ * filter columns are not written (filter_index_incomplete of bxc-pki list) */
+int missingInIndex(const Scope &scope)
+{
+	QList<qint64> missing = CertIndex::missingItems();
+	if (missing.isEmpty())
+		return 0;
+	QSet<qint64> seen;
+	if (!scope.all)
+		seen = idSet(scope.certs(), {});
+	int n = 0;
+	for (qint64 id : missing)
+		/* one that did not load is in no list */
+		if ((scope.all || seen.contains(id)) &&
+		    Store.lookupPki<pki_base>(QVariant(id)))
+			n++;
+	return n;
+}
+
 /* The document of an object without what lies outside the scope */
 QJsonObject scopedDocument(const pki_base *pki, const Scope &scope)
 {
@@ -253,26 +303,29 @@ class Bindings
 }
 
 QJsonObject listObjectsJob(const QString &collection, const CaScope &cas,
-		qint64 after, int limit)
+		qint64 after, int limit, const ListFilter &given)
 {
 	needDatabase();
+	typesOf(collection);	/* invalid_value for no collection */
 	Scope scope(cas);
+	bool nothing = false;
+	InventoryFilter filter = filterOf(collection, given, scope, &nothing);
 	QString cond = scopeCondition(collection, scope);
-	QString sql = QString("SELECT items.id FROM items WHERE "
-		"items.del = 0 AND items.type IN (%1) AND items.id > ? %2 "
-		"ORDER BY items.id LIMIT ?").arg(typeList(typesOf(collection)),
-		cond.isEmpty() ? QString() : "AND " + cond);
+	/* nor the profile an issuer outside used for a certificate */
+	if (!scope.all && filter.fields.contains("profile"))
+		cond += QString(" AND items.id IN (SELECT item FROM certs "
+			"WHERE issuer IN (%1))").arg(scope.in);
+	qint64 now = QDateTime::currentSecsSinceEpoch();
 	QList<pki_base *> items;
 	qint64 last = after;
-	bool more = true;
-	/* inScope() may drop some of a page: fill it from the next ones */
-	while (more && items.size() < limit) {
-		/* one more than asked: whether a next page exists */
-		int wanted = limit - int(items.size());
-		QList<qint64> page = ids(sql, { last, wanted + 1 });
-		more = page.size() > wanted;
-		if (more)
-			page.removeLast();
+	bool rows = !nothing;
+	/* one visible object more than asked: whether a next page exists. Not
+	 * a row that inScope() drops, next would tell of it; so fill up from
+	 * the next rows */
+	while (rows && items.size() <= limit) {
+		int wanted = limit + 1 - int(items.size());
+		QList<qint64> page = filter.page(last, wanted, cond, now);
+		rows = page.size() == wanted;
 		for (qint64 id : page) {
 			pki_base *pki = Store.lookupPki<pki_base>(QVariant(id));
 			if (pki && inScope(pki, scope))
@@ -280,9 +333,53 @@ QJsonObject listObjectsJob(const QString &collection, const CaScope &cas,
 			last = id;
 		}
 	}
+	bool more = items.size() > limit;
+	if (more)
+		items.removeLast();
 	QJsonObject list = JsonReport::itemList(items);
-	list["next"] = more ? QJsonValue(last) : QJsonValue();
-	return list;
+	list["next"] = more ? QJsonValue(items.last()->getSqlItemId()
+					.toLongLong()) : QJsonValue();
+	QJsonObject o{ { "list", list } };
+	if (collection == "certificates" && !filter.fields.isEmpty() && !nothing)
+		o["index_missing"] = missingInIndex(scope);
+	return o;
+}
+
+QJsonObject listQueriesJob()
+{
+	needDatabase();
+	QStringList unreadable;
+	QJsonArray a;
+	for (const SavedQueries::Query &q : SavedQueries::list(&unreadable))
+		a.append(q.toJson());
+	return QJsonObject{ { "list", JsonReport::queryList(a) },
+		{ "unreadable", int(unreadable.size()) } };
+}
+
+QJsonObject getQueryJob(const QString &name)
+{
+	needDatabase();
+	return JsonReport::savedQuery(SavedQueries::get(name).toJson());
+}
+
+QJsonObject createQueryJob(const QString &actor, const QString &name,
+		const QString &collection, const QJsonObject &filter)
+{
+	needDatabase();
+	/* first: a bad name is invalid_query_name, as on the CLI */
+	SavedQueries::checkName(name);
+	SavedQueries::save(ServiceContext(ServiceContext::rest, actor), name,
+			InventoryFilter::fromJson(collection, filter));
+	return getQueryJob(name);
+}
+
+QJsonObject deleteQueryJob(const QString &actor, const QString &name)
+{
+	needDatabase();
+	/* what is no name goes into no audit entry, it can be of any length */
+	SavedQueries::checkName(name);
+	return JsonReport::savedQuery(SavedQueries::remove(ServiceContext(
+		ServiceContext::rest, actor), name).toJson());
 }
 
 QJsonObject getObjectJob(const QString &collection, qint64 id,

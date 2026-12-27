@@ -58,7 +58,7 @@ QList<QVariant> IssuerState::ids(const pki_x509 *ca)
 	q.bindValue(1, QVariant(self->pubHash()));
 	execOrThrow(q);
 	bool seen = false;
-	while (q.next()) {
+	while (nextOrThrow(q)) {
 		QVariant id = q.value(0);
 		/* an item another process added is not in memory: the
 		 * hashes of name and key have to do for it */
@@ -1057,7 +1057,7 @@ QList<qint64> IssuerState::revokedElsewhere()
 			"WHERE r.caId = c.issuer AND r.serial = c.serial)")
 			.arg(members.join(",")));
 		execOrThrow(q);
-		while (q.next())
+		while (nextOrThrow(q))
 			items << q.value(0).toLongLong();
 	}
 	return items;

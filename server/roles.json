@@ -1,5 +1,5 @@
 {
-  "source": "api/openapi.yaml@a32bb2cb",
+  "source": "api/openapi.yaml of BTD-162",
   "path_params": {
     "collection": [
       "keys",
@@ -285,6 +285,50 @@
       "path": "/profiles/{profileId}/retire",
       "roles": [
         "ca_admin"
+      ],
+      "ca_param": null
+    },
+    {
+      "operation_id": "listQueries",
+      "method": "GET",
+      "path": "/queries",
+      "roles": [
+        "reader",
+        "ra_operator",
+        "ca_admin",
+        "auditor"
+      ],
+      "ca_param": null
+    },
+    {
+      "operation_id": "createQuery",
+      "method": "POST",
+      "path": "/queries",
+      "roles": [
+        "ca_admin",
+        "auditor"
+      ],
+      "ca_param": null
+    },
+    {
+      "operation_id": "getQuery",
+      "method": "GET",
+      "path": "/queries/{queryName}",
+      "roles": [
+        "reader",
+        "ra_operator",
+        "ca_admin",
+        "auditor"
+      ],
+      "ca_param": null
+    },
+    {
+      "operation_id": "deleteQuery",
+      "method": "DELETE",
+      "path": "/queries/{queryName}",
+      "roles": [
+        "ca_admin",
+        "auditor"
       ],
       "ca_param": null
     },

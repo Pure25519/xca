@@ -100,10 +100,6 @@ QString canonicalSubject(const QString &text)
 	} catch (serviceError &e) {
 		bad(e.getString());
 	}
-	/* escapes make it longer; a saved query has to read it again */
-	if (dn.size() > maxText)
-		bad(QObject::tr("subject is longer than %1 characters")
-			.arg(maxText));
 	return dn;
 }
 
@@ -404,6 +400,11 @@ InventoryFilter InventoryFilter::fromJson(const QString &collection,
 				f.fields[field] = canonicalSan(v.toString());
 			else
 				f.fields[field] = CertIndex::withoutNul(v.toString());
+			/* escapes make it longer; a saved query has to read
+			 * it again */
+			if (f.fields[field].toString().size() > maxText)
+				bad(QObject::tr("%1 is longer than %2 characters")
+					.arg(field).arg(maxText));
 			break;
 		case Bits:
 			if (!v.isDouble() || v.toDouble() != double(v.toInt()) ||
@@ -521,7 +522,7 @@ QList<qint64> InventoryFilter::page(qint64 after, int limit,
 		if (!q.exec())
 			throw serviceError("database_error", q.lastError().text());
 		int rows = 0;
-		while (q.next()) {
+		while (nextOrThrow(q, "list")) {
 			rows++;
 			cursor = q.value(0).toLongLong();
 			if (inMemory && !matchesObject(collection, fields, cursor))
