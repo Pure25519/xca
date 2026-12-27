@@ -297,6 +297,9 @@ pki_crl *db_crl::newCrl(const ServiceContext &ctx, const crljob &task,
 				crl->createCrl(name, cert);
 				crl->pkiSource = generated;
 
+				/* a row that nobody can attribute may belong
+				 * to this CA (BTD-371) */
+				IssuerState::refuseDamagedRows();
 				QStringList listed;
 				foreach(x509rev rev, IssuerState::crlEntries(cert,
 							task.lastUpdate)) {
@@ -326,7 +329,7 @@ pki_crl *db_crl::newCrl(const ServiceContext &ctx, const crljob &task,
 
 				IssuerState::storeCrlNumber(cert, number,
 							task.nextUpdate);
-				SQL_PREPARE(q, "UPDATE revocations set crlNo=? "
+				SQL_PREPARE(q, "UPDATE revocations" + noIndex() + " set crlNo=? "
 						"WHERE crlNo IS NULL AND caId=?");
 				q.bindValue(0, number);
 				q.bindValue(1, cert->getSqlItemId());

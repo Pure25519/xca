@@ -746,9 +746,9 @@ void Policy::check(const IssuanceSpec &spec, const pki_x509 *cert,
 	 * (BTD-201). */
 	QSet<QString> revoked;
 	XSqlQuery q;
-	SQL_PREPARE(q, "SELECT caId, serial FROM revocations");
+	SQL_PREPARE(q, "SELECT caId, serial FROM revocations" + noIndex());
 	execOrThrow(q);
-	while (q.next())
+	while (nextOrThrow(q))
 		revoked << q.value(0).toString() + ":" + q.value(1).toString();
 	qlonglong predecessor = spec.predecessor ?
 			spec.predecessor->getSqlItemId().toLongLong() : 0;
@@ -764,7 +764,7 @@ void Policy::check(const IssuanceSpec &spec, const pki_x509 *cert,
 			"FROM certs c JOIN items i ON i.id = c.item "
 			"WHERE i.del = 0");
 	execOrThrow(q);
-	while (q.next()) {
+	while (nextOrThrow(q)) {
 		/* the certificate a renewal or rekey replaces does not count
 		 * (schema policy, uniqueness; BTD-201) */
 		if (predecessor && q.value(0).toLongLong() == predecessor)

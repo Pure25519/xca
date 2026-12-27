@@ -88,6 +88,12 @@ class database_model: public QObject
 		 * the CLI refuses writing commands and the GUI disables the
 		 * write actions; nothing is written during the open. */
 		static bool read_only;
+		/* Items of the open database could not be loaded: what is in
+		 * memory is a part of it, so nothing is signed until it is
+		 * opened again (BTD-371) */
+		static bool load_incomplete;
+		static void loadFailed(const QString &reason);
+		static void refuseIncomplete();
 		/* false: the PKCS#11 libraries that the database names are
 		 * never loaded, accepted or not (xca-server, BTD-370). Set
 		 * before open() */

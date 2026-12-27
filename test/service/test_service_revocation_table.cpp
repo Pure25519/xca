@@ -1,0 +1,395 @@
+/* vi: set sw=4 ts=4:
+ *
+ * CRLs come from the revocations table itself (BTD-371): an index that
+ * lacks a row does not hide it, a damaged row refuses every CRL and is
+ * reported by the audit verification, a read that fails part way is an
+ * error, and a database that could not be loaded completely signs
+ * nothing.
+ *
+ * Read faults are injected by views whose one row raises "integer
+ * overflow" while it is fetched: the rows before it arrive, as with a
+ * damaged page.
+ */
+
+#include <QSqlError>
+#include <QSqlQuery>
+
+#include <openssl/evp.h>
+#include <openssl/x509.h>
+
+#include "lib/audit.h"
+#include "lib/database_model.h"
+#include "lib/db_crl.h"
+#include "lib/db_key.h"
+#include "lib/db_x509.h"
+#include "lib/exception.h"
+#include "lib/issuance.h"
+#include "lib/pki_crl.h"
+#include "lib/pki_evp.h"
+#include "lib/pki_x509.h"
+#include "ServiceTestCase.h"
+
+static const char overflow[] = "abs(-9223372036854775808)";
+
+class test_service_revocation_table : public ServiceTestCase
+{
+	Q_OBJECT
+
+	ServiceContext ctx{ ServiceContext::cli, "os:service-test" };
+
+	static db_x509 *certs()
+	{
+		return Database.model<db_x509>();
+	}
+	static db_crl *crls()
+	{
+		return Database.model<db_crl>();
+	}
+	static bool sql(const QString &statement)
+	{
+		QSqlQuery q;
+		if (q.exec(statement))
+			return true;
+		qCritical() << statement << q.lastError().text();
+		return false;
+	}
+	static qint64 number(const QString &statement)
+	{
+		QSqlQuery q(statement);
+		return q.next() ? q.value(0).toLongLong() : -1;
+	}
+	static pki_key *newKey(const QString &name)
+	{
+		return Database.model<db_key>()->newKey(
+				keyjob("EC:prime256v1"), name);
+	}
+	pki_x509 *issue(const QString &cn, pki_x509 *signer);
+	/* revoke and return the serial as the table stores it */
+	QString revoke(pki_x509 *cert);
+	/* The number of entries of a new CRL, or "error: <code> <text>" */
+	QString crl(pki_x509 *ca);
+	/* a view replaces the table, for this connection only */
+	bool failingRevocations(const QString &serial);
+	/* a persisted view that fails: certificates load partly */
+	bool failingCertificateView(qint64 item);
+	template<class F> static QString errorCode(F f);
+
+  private slots:
+	void indexLacksRow();
+	void damagedRow_data();
+	void damagedRow();
+	void acceptedSerialNotations();
+	void forgedExpiredCertificate();
+	void failingReadOfRevocations();
+	void failingBaseline();
+	void failingProfileOfRenewal();
+	void failingReadOfSettings();
+	void loadFailureRefusesSignatures();
+	void reloadFailureKeepsObjects();
+};
+
+pki_x509 *test_service_revocation_table::issue(const QString &cn,
+						pki_x509 *signer)
+{
+	QDateTime now = QDateTime::currentDateTimeUtc();
+	IssuanceSpec spec;
+	spec.name = cn;
+	spec.subject.addEntryByNid(NID_commonName, cn);
+	spec.key = newKey(cn + " key");
+	spec.signer = signer;
+	spec.notBefore = a1time(now.addDays(-30));
+	spec.notAfter = a1time(now.addDays(signer ? 90 : 3650));
+	spec.hashAlgo = digest(NID_sha256);
+	spec.extensions.subjectKeyId = true;
+	spec.extensions.authorityKeyId = true;
+	if (signer) {
+		spec.extensions.basicCA = ExtensionSpec::bc_not_ca;
+		spec.extensions.keyUsage << "digitalSignature";
+	} else {
+		spec.extensions.basicCA = ExtensionSpec::bc_ca;
+		spec.extensions.basicCritical = true;
+		spec.extensions.keyUsage << "keyCertSign" << "cRLSign";
+	}
+	return certs()->newCert(ctx, spec);
+}
+
+QString test_service_revocation_table::revoke(pki_x509 *cert)
+{
+	certs()->revoke(ctx, cert, x509rev());
+	return cert->getSerial().toHex();
+}
+
+QString test_service_revocation_table::crl(pki_x509 *ca)
+{
+	try {
+		pki_crl *c = crls()->newCrl(ctx, crljob(ca));
+		return QString::number(c->numRev());
+	} catch (serviceError &err) {
+		return "error: " + err.code + " " + err.getString();
+	}
+}
+
+template<class F> QString test_service_revocation_table::errorCode(F f)
+{
+	try {
+		f();
+	} catch (serviceError &err) {
+		return err.code;
+	} catch (errorEx &err) {
+		return "errorEx: " + err.getString();
+	}
+	return "no error";
+}
+
+/* The index has every row but one, and says it has all of them */
+void test_service_revocation_table::indexLacksRow()
+{
+	pki_x509 *ca = issue("Root", nullptr);
+	QString serial = revoke(issue("alice", ca));
+	QCOMPARE(crl(ca), QString("1"));
+
+	QSqlQuery q("SELECT sql FROM sqlite_master "
+		"WHERE name='i_revocations_caId_serial'");
+	QVERIFY(q.next());
+	QString declared = q.value(0).toString();
+	q.finish();
+	QVERIFY(sql("DROP INDEX i_revocations_caId_serial"));
+	QVERIFY(sql(declared + QString(" WHERE serial<>'%1'").arg(serial)));
+	QVERIFY(sql("PRAGMA writable_schema=ON"));
+	QVERIFY(sql(QString("UPDATE sqlite_master SET sql='%1' WHERE "
+		"name='i_revocations_caId_serial'")
+		.arg(QString(declared).replace("'", "''"))));
+	/* read the schema again; a close would VACUUM and rebuild it */
+	QVERIFY(sql("PRAGMA writable_schema=RESET"));
+	/* the index is the damaged one */
+	QCOMPARE(number("SELECT COUNT(*) FROM revocations INDEXED BY "
+		"i_revocations_caId_serial WHERE caId IS NOT NULL"), 0LL);
+
+	QCOMPARE(crl(ca), QString("1"));
+}
+
+void test_service_revocation_table::damagedRow_data()
+{
+	QTest::addColumn<QString>("damage");
+
+	QTest::newRow("caId REAL") << "caId = caId + 0.25";
+	QTest::newRow("caId BLOB") << "caId = CAST(caId AS BLOB)";
+	QTest::newRow("caId NULL") << "caId = NULL";
+	QTest::newRow("serial not hex") << "serial = serial || 'Z'";
+	QTest::newRow("serial empty") << "serial = ''";
+	QTest::newRow("serial BLOB") << "serial = CAST(serial AS BLOB)";
+}
+
+void test_service_revocation_table::damagedRow()
+{
+	QFETCH(QString, damage);
+	pki_x509 *ca = issue("Root", nullptr);
+	pki_x509 *other = issue("Other Root", nullptr);
+	revoke(issue("alice", ca));
+	QVERIFY(sql("UPDATE revocations SET " + damage));
+
+	/* every CA: the row belongs to none for certain */
+	for (pki_x509 *signer : { ca, other }) {
+		QString result = crl(signer);
+		QVERIFY2(result.startsWith("error: database_damaged "),
+			CCHAR(result));
+		QVERIFY2(result.contains("revocations"), CCHAR(result));
+	}
+	QCOMPARE(number("SELECT COUNT(*) FROM crls"), 0LL);
+	QVERIFY(!AuditLog::verify().ok());
+	/* revoking and reading stay possible */
+	revoke(issue("bob", ca));
+	QVERIFY(!ca->getRevList().isEmpty());
+	/* and the damaged row is not rewritten or dropped */
+	QCOMPARE(number("SELECT COUNT(*) FROM revocations"), 2LL);
+}
+
+/* What older versions wrote and imported CRLs carry is no damage */
+void test_service_revocation_table::acceptedSerialNotations()
+{
+	pki_x509 *ca = issue("Root", nullptr);
+	QString serial = revoke(issue("alice", ca));
+	QVERIFY(sql(QString("UPDATE revocations SET serial='00%1'")
+		.arg(serial.toLower())));
+	QCOMPARE(crl(ca), QString("1"));
+	QVERIFY(sql("UPDATE revocations SET serial='-7F'"));
+	QCOMPARE(crl(ca), QString("1"));
+}
+
+/* An expired certificate leaves the CRL only if a key of the CA signed
+ * it: the date of a certificate that anybody can write is not proof */
+void test_service_revocation_table::forgedExpiredCertificate()
+{
+	pki_x509 *ca = issue("Root", nullptr);
+	pki_x509 *alice = issue("alice", ca);
+	revoke(alice);
+	QCOMPARE(crl(ca), QString("1"));
+
+	X509 *x = X509_dup(alice->getCert());
+	QVERIFY(x);
+	QVERIFY(ASN1_TIME_set(X509_getm_notAfter(x), time(nullptr) - 86400));
+	EVP_PKEY *foreign = EVP_EC_gen("prime256v1");
+	QVERIFY(X509_sign(x, foreign, EVP_sha256()) > 0);
+	EVP_PKEY_free(foreign);
+	unsigned char *der = nullptr;
+	int len = i2d_X509(x, &der);
+	X509_free(x);
+	QVERIFY(len > 0);
+	QString b64 = QByteArray((const char *)der, len).toBase64();
+	OPENSSL_free(der);
+	QVERIFY(sql(QString("UPDATE certs SET cert='%1' WHERE item=%2")
+		.arg(b64).arg(alice->getSqlItemId().toLongLong())));
+	reopenDatabase();
+	ca = static_cast<pki_x509 *>(certs()->getByName("Root"));
+	QVERIFY(ca);
+
+	QCOMPARE(crl(ca), QString("1"));
+}
+
+bool test_service_revocation_table::failingRevocations(const QString &serial)
+{
+	return sql(QString("CREATE TEMP VIEW revocations AS SELECT caId, "
+		"serial, date, CASE WHEN serial='%1' THEN %2 ELSE invaldate "
+		"END AS invaldate, crlNo, reasonBit FROM main.revocations")
+		.arg(serial, overflow));
+}
+
+/* A read that fails after some rows is no shorter list */
+void test_service_revocation_table::failingReadOfRevocations()
+{
+	pki_x509 *ca = issue("Root", nullptr);
+	revoke(issue("alice", ca));
+	QString bob = revoke(issue("bob", ca));
+	QVERIFY(failingRevocations(bob));
+
+	QCOMPARE(errorCode([ca] { ca->getRevList(); }),
+		QString("database_error"));
+	x509revList more;
+	x509rev rev;
+	rev.setSerial(a1int(77L));
+	rev.setDate(a1time(QDateTime::currentDateTimeUtc()));
+	more << rev;
+	QCOMPARE(errorCode([ca, &more] { ca->mergeRevList(more); }),
+		QString("database_error"));
+	QString result = crl(ca);
+	QVERIFY2(result.startsWith("error: database_error "), CCHAR(result));
+
+	QVERIFY(sql("DROP VIEW temp.revocations"));
+	QCOMPARE(number("SELECT COUNT(*) FROM revocations"), 2LL);
+}
+
+void test_service_revocation_table::failingBaseline()
+{
+	pki_x509 *ca = issue("Root", nullptr);
+	revoke(issue("alice", ca));
+	revoke(issue("bob", ca));
+	QSqlQuery last("SELECT MAX(serial) FROM revocations");
+	QVERIFY(last.next());
+	QString bob = last.value(0).toString();
+	last.finish();
+	qint64 entries = number("SELECT COUNT(*) FROM audit_log");
+	QVERIFY(failingRevocations(bob));
+
+	QCOMPARE(errorCode([] { AuditLog::writeBaseline(); }),
+		QString("database_error"));
+	QVERIFY(sql("DROP VIEW temp.revocations"));
+	QCOMPARE(number("SELECT COUNT(*) FROM audit_log"), entries);
+}
+
+/* A renewal must not forget the profile of the certificate it replaces */
+void test_service_revocation_table::failingProfileOfRenewal()
+{
+	pki_x509 *ca = issue("Root", nullptr);
+	pki_x509 *alice = issue("alice", ca);
+	QVERIFY(sql(QString("CREATE TEMP VIEW issued_profiles AS SELECT "
+		"%1 AS item, %2 AS profile, 1 AS version, '' AS policy_names")
+		.arg(alice->getSqlItemId().toLongLong()).arg(overflow)));
+
+	RenewalSpec spec;
+	spec.predecessor = alice;
+	QCOMPARE(errorCode([&spec] { spec.issuanceSpec(); }),
+		QString("database_error"));
+	QVERIFY(sql("DROP VIEW temp.issued_profiles"));
+}
+
+/* Settings decide what is signed and how: a part of them is an error */
+void test_service_revocation_table::failingReadOfSettings()
+{
+	QVERIFY(sql("INSERT INTO settings (key_, value) "
+		"VALUES ('zz_fault', '')"));
+	QVERIFY(sql(QString("CREATE TEMP VIEW settings AS SELECT key_, CASE "
+		"WHEN key_='zz_fault' THEN %1 ELSE value END AS value "
+		"FROM main.settings").arg(overflow)));
+
+	QCOMPARE(errorCode([] { Settings.clear(); }),
+		QString("database_error"));
+	QVERIFY(sql("DROP VIEW temp.settings"));
+	Settings.clear();
+}
+
+bool test_service_revocation_table::failingCertificateView(qint64 item)
+{
+	QSqlQuery q("SELECT sql FROM sqlite_master WHERE name='view_certs'");
+	if (!q.next())
+		return false;
+	QString create = q.value(0).toString();
+	q.finish();
+	/* the view as it is, plus one column that fails on one row */
+	QString body = create.mid(create.indexOf(" AS ",
+			0, Qt::CaseInsensitive) + 4);
+	return sql("DROP VIEW view_certs") && sql(QString(
+		"CREATE VIEW view_certs AS SELECT v.*, CASE WHEN v.id=%1 "
+		"THEN %2 END AS fault FROM (%3) v").arg(item)
+		.arg(overflow, body));
+}
+
+/* The database opens and the keys can be saved, but nothing is signed
+ * with a part of the certificates */
+void test_service_revocation_table::loadFailureRefusesSignatures()
+{
+	pki_x509 *ca = issue("Root", nullptr);
+	issue("alice", ca);
+	pki_x509 *bob = issue("bob", ca);
+	QVERIFY(failingCertificateView(bob->getSqlItemId().toLongLong()));
+
+	warning->expectMessage("could not be loaded");
+	reopenDatabase();
+	QVERIFY(Database.isOpen());
+	ca = static_cast<pki_x509 *>(certs()->getByName("Root"));
+	QVERIFY(ca);
+	pki_evp *key = static_cast<pki_evp *>(
+		Database.model<db_key>()->getByName("Root key"));
+	QVERIFY(key);
+	EVP_PKEY *pkey = key->decryptKey();
+	QVERIFY(pkey);
+	EVP_PKEY_free(pkey);
+
+	QString result = crl(ca);
+	QVERIFY2(result.startsWith("error: database_damaged "), CCHAR(result));
+	QCOMPARE(errorCode([this, ca] { issue("carol", ca); }),
+		QString("database_damaged"));
+}
+
+void test_service_revocation_table::reloadFailureKeepsObjects()
+{
+	pki_x509 *ca = issue("Root", nullptr);
+	issue("alice", ca);
+	pki_x509 *bob = issue("bob", ca);
+	auto count = [] {
+		return Store.getAll<pki_x509>().size();
+	};
+	int before = count();
+	QCOMPARE(before, 3);
+	QVERIFY(failingCertificateView(bob->getSqlItemId().toLongLong()));
+
+	warning->expectMessage("could not be loaded");
+	certs()->reloadContainer(QList<enum pki_type>() << x509);
+
+	QCOMPARE(count(), before);
+	QCOMPARE(certs()->getByName("bob"), static_cast<pki_base *>(bob));
+	QString result = crl(ca);
+	QVERIFY2(result.startsWith("error: database_damaged "), CCHAR(result));
+}
+
+XCA_SERVICE_TEST_MAIN(test_service_revocation_table)
+#include "test_service_revocation_table.moc"

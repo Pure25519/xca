@@ -336,6 +336,12 @@ void throwSqlError(const QSqlError &e, const QString &what)
 				QString("%1: %2").arg(what, reason));
 }
 
+QString noIndex()
+{
+	return QSqlDatabase::database().driverName() == "QSQLITE" ?
+			" NOT INDEXED" : "";
+}
+
 void execOrThrow(XSqlQuery &q, const QString &what)
 {
 	if (!q.exec())

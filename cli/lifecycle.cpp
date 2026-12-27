@@ -313,6 +313,7 @@ pki_crl *issueCrl(CommandContext &ctx, pki_x509 *ca, const CrlPolicy &policy,
 				.arg(ca->getIntName()));
 		AuditParams params;
 		IssuanceChecks::crlIssuer(ca, signkey, job.hashAlgo, params);
+		IssuerState::refuseDamagedRows();
 		unlockCheck(signkey);
 		ctx.result->planned("crl", ca->getIntName());
 		QJsonObject r;
@@ -559,7 +560,16 @@ static void cmdRevoke(CommandContext &ctx)
 	ctx.result->set("revocation", r);
 	/* the CRL of the issuing CA at once, through the same key unlock
 	 * as sign and crl */
-	pki_crl *crl = issueCrl(ctx, issuer, CrlPolicy::of(issuer), "revoke");
+	pki_crl *crl = nullptr;
+	const QString revocation = ctx.step;
+	try {
+		crl = issueCrl(ctx, issuer, CrlPolicy::of(issuer), "revoke");
+	} catch (errorEx &) {
+		/* one transaction: a refused CRL leaves no revocation, and
+		 * the message must say that (BTD-371) */
+		ctx.step = revocation;
+		throw;
+	}
 	writeOut(ctx, crl, "crl");
 }
 

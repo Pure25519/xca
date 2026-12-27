@@ -9,6 +9,8 @@
 #include "pki_base.h"
 #include "func.h"
 #include "exception.h"
+#include "issuer_state.h"
+#include "sql.h"
 #include <openssl/x509v3.h>
 #include <QStringList>
 #include <QVariant>
@@ -270,13 +272,13 @@ x509revList x509revList::fromSql(QVariant caId)
 	XSqlQuery q;
 	x509revList list;
 
-	SQL_PREPARE(q, "SELECT serial, date, invaldate, crlNo, reasonBit "
-			"FROM revocations WHERE caId=?");
+	SQL_PREPARE(q, "SELECT serial, date, invaldate, crlNo, reasonBit, "
+			"caId FROM revocations" + noIndex() + " WHERE caId=?");
 	q.bindValue(0, caId);
-	q.exec();
-	if (q.lastError().isValid())
-		return list;
-	while (q.next()) {
+	execOrThrow(q);
+	while (nextOrThrow(q)) {
+		if (IssuerState::damagedRow(q.value(5), q.value(0)))
+			continue;
 		x509rev r(q.record());
 		list.append(r);
 	}
@@ -291,8 +293,11 @@ void x509revList::sqlUpdate(QVariant caId)
 	TransThrow();
 
 	x509revList oldList = fromSql(caId);
+	/* the rewrite would drop a row that fromSql() leaves out */
+	IssuerState::refuseDamagedRows(caId);
 
-	SQL_PREPARE(q, "DELETE FROM revocations WHERE caId=?");
+	SQL_PREPARE(q, "DELETE FROM revocations" + noIndex() +
+			" WHERE caId=?");
 	q.bindValue(0, caId);
 	execOrThrow(q, QObject::tr("The revocations could not be stored"));
 

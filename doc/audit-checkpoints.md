@@ -282,6 +282,16 @@ report cannot tell the cause: a time without the password, deleted checkpoints, 
 before BTD-351 also a bulk writer or, before BTD-133, an interval above 100. Entries counted in
 `own_entries` are no gap.
 
+`--audit-verify` compares the audit log, the audit keys and the revocations only. Changed rows of
+policies, profiles, assignments, settings and certificates are not reported.
+
+The revocations are read from the table itself, not through an index (BTD-371). A row that XCA cannot
+have written (`caId` not an integer, or `serial` not a hexadecimal text with an optional minus sign)
+is a mismatch of the field `row`, and no CRL of any CA of the database is created while it exists
+(`database_damaged`): nobody can tell which CA it belongs to. Repair the database or restore a
+backup. When items of a database cannot be loaded at all, it still opens, so that keys can be
+exported, but nothing is signed.
+
 Remaining limits, for someone who can write the database file (the pins of the next section find the
 first three):
 

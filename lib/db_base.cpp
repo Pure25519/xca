@@ -7,6 +7,7 @@
 
 #include "db_base.h"
 #include "ca_urls.h"
+#include "database_model.h"
 #include "issuer_state.h"
 #include "profile_store.h"
 
@@ -133,15 +134,13 @@ static QString rowType(enum pki_type t)
 void db_base::loadContainer()
 {
 	XSqlQuery q;
-	QSqlError e;
 	QString stmt;
 
+	try {
 	SQL_PREPARE(q, QString("SELECT * FROM view_") + sqlHashTable);
-	q.exec();
-	e = q.lastError();
-	XCA_SQLERROR(e);
+	execOrThrow(q);
 
-	while (q.next()) {
+	while (nextOrThrow(q)) {
 		enum pki_type t;
 		QSqlRecord rec = q.record();
 		t = (enum pki_type)q.value(VIEW_item_type).toInt();
@@ -177,6 +176,9 @@ void db_base::loadContainer()
 		treeItem->insert(pki);
 		if (!reuse)
 			Store.add(q.value(VIEW_item_id), pki);
+	}
+	} catch (errorEx &ex) {
+		database_model::loadFailed(ex.getString());
 	}
 
 	QString view = Settings[class_name + "_hdView"];
@@ -223,11 +225,22 @@ void db_base::reloadContainer(const QList<enum pki_type> &typelist)
 	rootItem->clear();
 	treeItem->clear();
 	loadContainer();
-	/* the objects whose row is gone: out of the Store and the model */
-	for (pki_base *pki : before)
-		if (rootItem->indexOf(pki) == -1 &&
-		    Store.find(pki->getSqlItemId().toULongLong()) == pki)
+	/* the objects whose row is gone: out of the Store and the model.
+	 * After a load that stopped part way nothing is gone for certain:
+	 * the objects of the last good load stay (BTD-371) */
+	for (pki_base *pki : before) {
+		if (rootItem->indexOf(pki) != -1 ||
+		    Store.find(pki->getSqlItemId().toULongLong()) != pki)
+			continue;
+		if (!database_model::load_incomplete) {
 			retire(pki);
+			continue;
+		}
+		rootItem->insert(pki);
+		pki_base *parent = pki->getParent();
+		if (!parent || parent->indexOf(pki) == -1)
+			treeItem->insert(pki);
+	}
 	endResetModel();
 	QList<SkippedRow> rows = takeSkippedRows();
 	if (!rows.isEmpty())
@@ -734,7 +747,7 @@ static QList<pki_base *> dependentsOf(pki_base *pki, int *revocations)
 				"SELECT item FROM crls WHERE issuer=?", id))
 			list << x;
 		XSqlQuery q;
-		SQL_PREPARE(q, "SELECT COUNT(*) FROM revocations WHERE caId=?");
+		SQL_PREPARE(q, "SELECT COUNT(*) FROM revocations" + noIndex() + " WHERE caId=?");
 		q.bindValue(0, id[0]);
 		q.exec();
 		QSqlError e = q.lastError();

@@ -75,6 +75,16 @@ class IssuerState
 	 * another process may have stored one that is not loaded here */
 	static QVariant heir(const pki_x509 *ca, bool *signs = nullptr);
 	static QList<revocationRow> rows(const QVariant &caId);
+	/* revocations as the source of a correlated subquery that reads
+	 * the table and not its index, once per statement (BTD-371) */
+	static QString searchableTable();
+	/* A row of revocations that XCA cannot have written: caId is no
+	 * integer or serial is no text as a1int::toHex() writes it, in any
+	 * case and with leading zeros (BTD-371) */
+	static bool damagedRow(const QVariant &caId, const QVariant &serial);
+	/* database_damaged, naming the row, if the table (or the rows of
+	 * caId) holds such a row */
+	static void refuseDamagedRows(const QVariant &caId = QVariant());
 	/* The highest CRL number of all generations */
 	static a1int crlNumber(const pki_x509 *ca);
 	/* authority.crlNo of all generations; in a write transaction */

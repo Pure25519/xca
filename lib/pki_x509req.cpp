@@ -351,10 +351,19 @@ int pki_x509req::issuedCerts() const
 	pki_key *k = getPubKey();
 	if (!k)
 		return 0;
-	QList<pki_x509 *> certs = Store.sqlSELECTpki<pki_x509>(
-		"SELECT item FROM x509super LEFT JOIN items ON items.id = x509super.item "
-		"WHERE key_hash=? AND items.type=?",
-		QList<QVariant>() << QVariant(pubHash()) << QVariant(x509));
+	QList<pki_x509 *> certs;
+	/* read while a view paints: an error is logged and counted again */
+	try {
+		certs = Store.sqlSELECTpki<pki_x509>(
+			"SELECT item FROM x509super LEFT JOIN items "
+			"ON items.id = x509super.item "
+			"WHERE key_hash=? AND items.type=?",
+			QList<QVariant>() << QVariant(pubHash())
+				<< QVariant(x509));
+	} catch (errorEx &ex) {
+		qWarning() << ex.getString();
+		return 0;
+	}
 
 	foreach(pki_x509 *x, certs) {
 		if (x->compareRefKey(k))

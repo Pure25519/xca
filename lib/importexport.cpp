@@ -101,11 +101,11 @@ revocationTable readRevocations()
 	XSqlQuery q;
 
 	SQL_PREPARE(q, "SELECT caId, serial, date, invaldate, crlNo, reasonBit "
-			"FROM revocations");
+			"FROM revocations" + noIndex());
 	q.exec();
 	if (q.lastError().isValid())
 		throw errorEx(q.lastError());
-	while (q.next()) {
+	while (nextOrThrow(q)) {
 		revocationRow r;
 		r.date = q.value(2).toString();
 		r.invaldate = q.value(3).toString();
