@@ -9,6 +9,7 @@
 #include "database_model.h"
 #include "exception.h"
 #include "func.h"
+#include "issuer_state.h"
 #include "sql.h"
 #include "test_seams.h"
 
@@ -393,12 +394,35 @@ static void warnUser(const QString &code, const QString &text)
 		xcaWarning::codeWarning(code, text);
 }
 
+/* What was repaired and what to do about it. Never throws: it is part of an
+ * opening that has succeeded */
+static QString repairedText()
+{
+	QString text = QObject::tr("Damaged indexes of the database were "
+		"repaired: tables %1.").arg(lastRepaired.tables.join(", "));
+	/* a CRL signed while an index hid a revocation lacks it */
+	try {
+		QStringList cas = database_model::load_incomplete ?
+			QStringList() : IssuerState::casWithWrongCrl();
+		if (!cas.isEmpty())
+			text += " " + QObject::tr("Issue and publish the CRL "
+				"of these CAs again: %1.").arg(cas.join(", "));
+	} catch (errorEx &err) {
+		qWarning() << "The CRLs were not compared:" << err.getString();
+		text += " " + QObject::tr("The CRLs could not be compared: "
+			"issue and publish every CRL again.");
+	}
+	if (lastRepaired.tables.contains("revocations"))
+		text += " " + QObject::tr("Run xca --audit-verify before the "
+			"next CRL: a revocation that is lost in the table "
+			"leaves no trace after the repair.");
+	return text;
+}
+
 void IndexCheck::report()
 {
 	if (reindexed)
-		warnUser("database_reindexed", QObject::tr(
-			"Damaged indexes of the database were repaired: "
-			"tables %1").arg(lastRepaired.tables.join(", ")));
+		warnUser("database_reindexed", repairedText());
 	for (const char *code : { damaged, unchecked }) {
 		QStringList lines;
 		for (const Problem &p : problems())

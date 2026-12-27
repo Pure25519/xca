@@ -126,6 +126,7 @@ class test_service_index_check : public ServiceTestCase
 	void damagedTableStopsTheSignature();
 	void oneCheckAfterAForeignCommit();
 	void verificationNamesTheDamage();
+	void repairNamesTheCrlsToSignAgain();
 	void auditCheckWritesNothing();
 	void dumpsAreClean_data();
 	void dumpsAreClean();
@@ -1232,6 +1233,27 @@ void test_service_index_check::verificationNamesTheDamage()
 		code = err.code;
 	}
 	QCOMPARE(code, QString("database_index_unchecked"));
+}
+
+/* The CRL of Root lacks a revocation, the one of Second does not */
+void test_service_index_check::repairNamesTheCrlsToSignAgain()
+{
+	pki_x509 *root = issue("Root", nullptr);
+	pki_x509 *second = issue("Second", nullptr);
+	pki_x509 *alice = issue("alice", root);
+	QVERIFY(Database.model<db_crl>()->newCrl(ctx, crljob(root)));
+	QVERIFY(Database.model<db_crl>()->newCrl(ctx, crljob(second)));
+	Database.model<db_x509>()->revoke(ctx, alice, x509rev());
+	QVERIFY(lyingIndex("i_revocations_caId_serial", "revocations",
+			"(caId, reasonBit)", "(caId, serial)"));
+	warning->takeNotices();
+	reopenDatabase();
+	QStringList warned = warning->takeNotices()
+			.filter("[database_reindexed]");
+	QCOMPARE(warned.size(), 1);
+	QVERIFY2(warned[0].contains("again: Root.") &&
+		!warned[0].contains("Second") &&
+		warned[0].contains("--audit-verify"), qPrintable(warned[0]));
 }
 
 /* An audit check leaves the file as it is, also the settings that an

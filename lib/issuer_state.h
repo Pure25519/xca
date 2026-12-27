@@ -155,6 +155,10 @@ class IssuerState
 			const a1time &issued = a1time());
 	/* A stored CRL that lacks one of crlEntries() */
 	static bool lacksEntries(const pki_x509 *ca, pki_crl *crl);
+	/* The CAs whose latest CRL may lack a revocation (BTD-372): after a
+	 * repair of the indexes. All CAs with a CRL if a row of the
+	 * revocations cannot be read. Throws errorEx */
+	static QStringList casWithWrongCrl();
 
 	/* Identifies an issuer beyond the items of the database */
 	static QString issuerId(const pki_x509 *ca);

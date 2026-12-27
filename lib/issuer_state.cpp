@@ -4,6 +4,7 @@
  */
 
 #include "issuer_state.h"
+#include "crl_policy.h"
 #include "audit.h"
 #include "database_model.h"
 #include "db_crl.h"
@@ -1322,6 +1323,24 @@ QList<x509rev> IssuerState::crlEntries(const pki_x509 *ca,
 			list << rev;
 	}
 	return list;
+}
+
+QStringList IssuerState::casWithWrongCrl()
+{
+	bool unreadable = false;
+	try {
+		refuseDamagedRows();
+	} catch (serviceError &) {
+		/* it may belong to any CA */
+		unreadable = true;
+	}
+	QStringList names;
+	for (const auto &issuer : issuers()) {
+		pki_crl *crl = CrlPolicy::latestCrl(issuer.first);
+		if (crl && (unreadable || lacksEntries(issuer.first, crl)))
+			names << issuer.first->getIntName();
+	}
+	return names;
 }
 
 bool IssuerState::lacksEntries(const pki_x509 *ca, pki_crl *crl)
