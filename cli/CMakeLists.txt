@@ -93,6 +93,8 @@ if(BUILD_TESTING)
   # part 2 (BTD-42): revoke, crl, export, --out, trust lists, files
   CliTest(cli_revoke)
   CliTest(cli_crl)
+  # revocations read from the table itself (BTD-371)
+  CliTest(cli_revocation_table)
   CliTest(cli_ca_urls)
   CliTest(cli_export)
   CliTest(cli_out)

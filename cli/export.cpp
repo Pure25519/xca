@@ -392,7 +392,19 @@ static pki_crl *trustListCrl(CommandContext &ctx, pki_x509 *ca,
 	bool canIssue = key && !key->isPubKey() && !o.has("no-reissue");
 	QString trigger;
 
-	bool lacks = crl && IssuerState::lacksEntries(ca, crl);
+	/* a damaged revocation row: see doc/audit-checkpoints.md. Checked
+	 * here, not in lacksEntries(), which sign and renew ask too */
+	bool lacks = false;
+	if (crl) {
+		try {
+			IssuerState::refuseDamagedRows();
+			lacks = IssuerState::lacksEntries(ca, crl);
+		} catch (serviceError &err) {
+			if (err.code != "database_damaged")
+				throw;
+			lacks = true;
+		}
+	}
 	if (canIssue && (!crl || lacks || policy.reissueDue(crl, now))) {
 		trigger = !crl ? "missing" : lacks ? "incomplete" :
 							"reissue_due";

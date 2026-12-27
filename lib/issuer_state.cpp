@@ -89,8 +89,8 @@ QVariant IssuerState::heir(const pki_x509 *ca, bool *signs)
 		if (id.toULongLong() == ca->getSqlItemId().toULongLong())
 			continue;
 		q.bindValue(0, id);
-		q.exec();
-		if (q.next() && q.value(0).toInt()) {
+		execOrThrow(q);
+		if (nextOrThrow(q) && q.value(0).toInt()) {
 			if (signs)
 				*signs = true;
 			return id;
@@ -118,17 +118,70 @@ QList<revocationRow> IssuerState::rows(const QVariant &caId)
 	QList<revocationRow> list;
 	XSqlQuery q;
 
-	SQL_PREPARE(q, "SELECT serial, date, invaldate, crlNo, reasonBit "
-			"FROM revocations WHERE caId=?");
+	SQL_PREPARE(q, "SELECT serial, date, invaldate, crlNo, reasonBit, "
+			"caId FROM revocations" + noIndex() + " WHERE caId=?");
 	q.bindValue(0, caId);
 	execOrThrow(q);
 	while (nextOrThrow(q)) {
+		/* never copied to another generation or into a CRL */
+		if (damagedRow(q.value(5), q.value(0)))
+			continue;
 		revocationRow row;
 		row.serial = q.value(0).toString();
 		row.record = q.record();
 		list << row;
 	}
 	return list;
+}
+
+QString IssuerState::searchableTable()
+{
+	/* NOT INDEXED on the correlated table itself scans it once per
+	 * outer row. The LIMIT keeps the planner from merging the inner
+	 * query, so it reads the table once and indexes what it read */
+	if (noIndex().isEmpty())
+		return "revocations";
+	return "(SELECT caId, serial FROM revocations" + noIndex() +
+			" LIMIT -1 OFFSET 0)";
+}
+
+bool IssuerState::damagedRow(const QVariant &caId, const QVariant &serial)
+{
+	return damagedRow(caId, serial, !noIndex().isEmpty());
+}
+
+bool IssuerState::damagedRow(const QVariant &caId, const QVariant &serial,
+		bool storageTypes)
+{
+	static const QRegularExpression hex(
+			QRegularExpression::anchoredPattern("-?[0-9A-Fa-f]+"));
+	int t = caId.userType();
+	if (caId.isNull() || !hex.match(serial.toString()).hasMatch())
+		return true;
+	/* only SQLite stores anything else in these columns */
+	return storageTypes &&
+		((t != QMetaType::Int && t != QMetaType::LongLong) ||
+		 serial.userType() != QMetaType::QString);
+}
+
+void IssuerState::refuseDamagedRows(const QVariant &caId)
+{
+	XSqlQuery q;
+
+	SQL_PREPARE(q, "SELECT caId, serial FROM revocations" + noIndex() +
+			(caId.isValid() ? " WHERE caId=?" : ""));
+	if (caId.isValid())
+		q.bindValue(0, caId);
+	execOrThrow(q);
+	while (nextOrThrow(q)) {
+		if (!damagedRow(q.value(0), q.value(1)))
+			continue;
+		throw serviceError("database_damaged", QObject::tr(
+			"The table revocations of the database is damaged: the "
+			"row with CA '%1' and serial '%2' cannot be read. "
+			"Repair the database or restore a backup")
+			.arg(q.value(0).toString(), q.value(1).toString()));
+	}
 }
 
 /* as a1int::toHex() writes it: rows of older databases may differ */
@@ -139,24 +192,26 @@ static QString normalized(const QString &stored)
 	return serial.toHex();
 }
 
-/* The serial as stored in the row of serial, null if caId has none. By
- * the index (caId, serial); the scan of the serials only for a miss,
- * which may be another spelling */
+/* The serial as stored in the row of serial, null if caId has none. The
+ * exact text first; the other spellings are compared only after a miss */
 static QString storedSerial(const QVariant &caId, const QString &hex)
 {
 	XSqlQuery q;
 
-	SQL_PREPARE(q, "SELECT serial FROM revocations "
-			"WHERE caId=? AND serial=?");
+	SQL_PREPARE(q, "SELECT serial FROM revocations" + noIndex() +
+			" WHERE caId=? AND serial=?");
 	q.bindValue(0, caId);
 	q.bindValue(1, hex);
 	execOrThrow(q);
 	if (q.first())
 		return q.value(0).toString();
-	SQL_PREPARE(q, "SELECT serial FROM revocations WHERE caId=?");
+	SQL_PREPARE(q, "SELECT serial FROM revocations" + noIndex() +
+			" WHERE caId=?");
 	q.bindValue(0, caId);
 	execOrThrow(q);
 	while (nextOrThrow(q)) {
+		if (IssuerState::damagedRow(caId.toLongLong(), q.value(0)))
+			continue;
 		if (normalized(q.value(0).toString()) == hex)
 			return q.value(0).toString();
 	}
@@ -192,8 +247,8 @@ static void updateRow(const QVariant &caId, const QString &serial,
 {
 	XSqlQuery q;
 
-	SQL_PREPARE(q, "UPDATE revocations SET date=?, invaldate=?, "
-			"reasonBit=? WHERE caId=? AND serial=?");
+	SQL_PREPARE(q, "UPDATE revocations" + noIndex() + " SET date=?, "
+			"invaldate=?, reasonBit=? WHERE caId=? AND serial=?");
 	q.bindValue(0, rev.getDate().toPlain());
 	q.bindValue(1, rev.getInvalDate().toPlain());
 	q.bindValue(2, rev.getReasonBit());
@@ -206,7 +261,8 @@ static void deleteRow(const QVariant &caId, const QString &serial)
 {
 	XSqlQuery q;
 
-	SQL_PREPARE(q, "DELETE FROM revocations WHERE caId=? AND serial=?");
+	SQL_PREPARE(q, "DELETE FROM revocations" + noIndex() +
+			" WHERE caId=? AND serial=?");
 	q.bindValue(0, caId);
 	q.bindValue(1, serial);
 	execOrThrow(q);
@@ -955,7 +1011,7 @@ static QString caSet(const pki_x509 *without = nullptr)
 	XSqlQuery q;
 	SQL_PREPARE(q, "SELECT item FROM certs WHERE ca=1 ORDER BY item");
 	execOrThrow(q);
-	while (q.next()) {
+	while (nextOrThrow(q)) {
 		if (!without || q.value(0).toULongLong() !=
 				without->getSqlItemId().toULongLong())
 			ids += q.value(0).toByteArray() + ',';
@@ -976,6 +1032,10 @@ static QString marker()
 QStringList IssuerState::heal(const ServiceContext &ctx)
 {
 	QStringList restored;
+	/* nothing is written from a part of the items, and the database
+	 * stays usable for saving its keys (BTD-371) */
+	if (database_model::load_incomplete)
+		return restored;
 	Transaction;
 	TransThrow();
 	QString now = caSet(), then = marker();
@@ -1052,10 +1112,11 @@ QList<qint64> IssuerState::revokedElsewhere()
 		XSqlQuery q;
 		SQL_PREPARE(q, QString("SELECT c.item FROM certs c "
 			"WHERE c.issuer IN (%1) AND c.serial IN "
-			"(SELECT serial FROM revocations WHERE caId IN (%1)) "
-			"AND NOT EXISTS (SELECT 1 FROM revocations r "
+			"(SELECT serial FROM revocations%2 "
+			"WHERE caId IN (%1)) "
+			"AND NOT EXISTS (SELECT 1 FROM %3 r "
 			"WHERE r.caId = c.issuer AND r.serial = c.serial)")
-			.arg(members.join(",")));
+			.arg(members.join(","), noIndex(), searchableTable()));
 		execOrThrow(q);
 		while (nextOrThrow(q))
 			items << q.value(0).toLongLong();
@@ -1079,6 +1140,23 @@ QString IssuerState::restoredText(const QStringList &restored)
 
 /* --- the next CRL ------------------------------------------------------- */
 
+/* The signature of cert verifies with the key of one of the generations;
+ * no key or a failed verification is no */
+static bool signedBy(const pki_x509 *cert, const QList<pki_x509 *> &gens)
+{
+	bool ok = false;
+	for (pki_x509 *g : gens) {
+		X509 *issuer = g->getCert();
+		EVP_PKEY *key = issuer ? X509_get0_pubkey(issuer) : nullptr;
+		if (key && X509_verify(cert->getCert(), key) == 1) {
+			ok = true;
+			break;
+		}
+	}
+	ign_openssl_error();
+	return ok;
+}
+
 QList<x509rev> IssuerState::crlEntries(const pki_x509 *ca,
 		const a1time &issued)
 {
@@ -1099,6 +1177,7 @@ QList<x509rev> IssuerState::crlEntries(const pki_x509 *ca,
 
 	/* the latest notAfter of the certificates of each serial */
 	QHash<QString, a1time> expiry;
+	QHash<QString, pki_x509 *> expiring;
 	QSet<qint64> items;
 	for (pki_x509 *g : gens) {
 		foreach(pki_base *p, g->getChildItems()) {
@@ -1110,8 +1189,10 @@ QList<x509rev> IssuerState::crlEntries(const pki_x509 *ca,
 			a1time t = c->getNotAfter();
 			if (!expiry.contains(hex) || t.isUndefined() ||
 			    (!expiry[hex].isUndefined() &&
-			     (QDateTime)t > (QDateTime)expiry[hex]))
+			     (QDateTime)t > (QDateTime)expiry[hex])) {
 				expiry[hex] = t;
+				expiring[hex] = c;
+			}
 		}
 	}
 
@@ -1169,7 +1250,9 @@ QList<x509rev> IssuerState::crlEntries(const pki_x509 *ca,
 					listed = true;
 			}
 		}
-		if (!listed)
+		/* the date of a certificate the CA did not sign proves
+		 * nothing (BTD-371) */
+		if (!listed || !signedBy(expiring.value(hex), gens))
 			list << rev;
 	}
 	return list;

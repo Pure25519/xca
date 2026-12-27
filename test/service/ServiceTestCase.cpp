@@ -152,6 +152,7 @@ void StrictWarning::expectMessage(const QString &substring)
 
 void StrictWarning::reset()
 {
+	onMessage = nullptr;
 	if (!answers.isEmpty())
 		ServiceViolations::add(QString("%1 expected question(s) not "
 				"asked").arg(answers.size()));
@@ -167,6 +168,8 @@ void StrictWarning::reset()
 
 void StrictWarning::message(const char *kind, const QString &msg)
 {
+	if (onMessage)
+		onMessage();
 	for (int i = 0; i < messages.size(); i++) {
 		if (msg.contains(messages[i])) {
 			messages.removeAt(i);

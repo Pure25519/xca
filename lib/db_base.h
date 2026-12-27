@@ -110,6 +110,8 @@ class db_base: public QAbstractItemModel
 		 * not stored and without id (BTD-50); it used to delete it
 		 * and return NULL. */
 		virtual pki_base *insertPKI(pki_base *pki);
+		void keepLastLoad(const QList<pki_base *> &before,
+			const QHash<pki_base *, QList<pki_base *>> &tree);
 		/* Takes an object whose insert was rolled back out of the
 		 * views and the store again; it loses its id (BTD-142).
 		 * Memory only: writes nothing to the database (BTD-130) */

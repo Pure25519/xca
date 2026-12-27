@@ -82,12 +82,18 @@ void db_crl::removeSigner(pki_base *signer)
 	pki_x509 *next = nullptr;
 	pki_x509 *old = dynamic_cast<pki_x509 *>(signer);
 	if (old) {
-		foreach(pki_x509 *g, IssuerState::generations(old)) {
-			if (g != old && Store.find(g->getSqlItemId()
-					.toULongLong()) == g) {
-				next = g;
-				break;
+		/* also runs in commit and rollback handlers, which must
+		 * not end here: the CRLs lose their issuer instead */
+		try {
+			foreach(pki_x509 *g, IssuerState::generations(old)) {
+				if (g != old && Store.find(g->getSqlItemId()
+						.toULongLong()) == g) {
+					next = g;
+					break;
+				}
 			}
+		} catch (errorEx &ex) {
+			database_model::loadFailed(ex.getString());
 		}
 	}
 	foreach(pki_crl *crl, Store.getAll<pki_crl>()) {
@@ -117,6 +123,7 @@ void db_crl::inToCont(pki_base *pki)
 
 pki_base *db_crl::insert(pki_base *item)
 {
+	database_model::refuseIncomplete();
 	pki_crl *crl = dynamic_cast<pki_crl *>(item);
 	pki_crl *oldcrl = dynamic_cast<pki_crl *>(getByReference(crl));
 	if (oldcrl) {
@@ -297,6 +304,9 @@ pki_crl *db_crl::newCrl(const ServiceContext &ctx, const crljob &task,
 				crl->createCrl(name, cert);
 				crl->pkiSource = generated;
 
+				/* a row that nobody can attribute may belong
+				 * to this CA (BTD-371) */
+				IssuerState::refuseDamagedRows();
 				QStringList listed;
 				foreach(x509rev rev, IssuerState::crlEntries(cert,
 							task.lastUpdate)) {
@@ -326,7 +336,7 @@ pki_crl *db_crl::newCrl(const ServiceContext &ctx, const crljob &task,
 
 				IssuerState::storeCrlNumber(cert, number,
 							task.nextUpdate);
-				SQL_PREPARE(q, "UPDATE revocations set crlNo=? "
+				SQL_PREPARE(q, "UPDATE revocations" + noIndex() + " set crlNo=? "
 						"WHERE crlNo IS NULL AND caId=?");
 				q.bindValue(0, number);
 				q.bindValue(1, cert->getSqlItemId());

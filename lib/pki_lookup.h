@@ -71,8 +71,7 @@ class pki_lookup
 		SQL_PREPARE(q, query);
 		for (i = 0; i < num_values; i++)
 			q.bindValue(i, values[i]);
-		q.exec();
-		XCA_SQLERROR(q.lastError());
+		execOrThrow(q);
 		return q;
 	}
 
@@ -82,7 +81,7 @@ class pki_lookup
 	{
 		XSqlQuery q = sqlSELECTpki(query, values);
 		QList<T *> x;
-		while (q.next()) {
+		while (nextOrThrow(q)) {
 			T *pki = lookupPki<T>(q.value(0));
 			if (pki)
 				x << pki;

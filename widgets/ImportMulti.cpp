@@ -96,12 +96,18 @@ void ImportMulti::addItem(pki_base *pki)
 		pki_crl *crl = dynamic_cast<pki_crl *>(pki);
 		pki_x509super *cert_or_req = dynamic_cast<pki_x509super *>(pki);
 
-		if (cert)
-			cert->setSigner(cert->findIssuer());
-		if (cert_or_req)
-			cert_or_req->lookupKey();
-		if (crl)
-			crl->lookupIssuer();
+		/* the item is listed even if the database cannot be searched
+		 * (BTD-371) */
+		try {
+			if (cert)
+				cert->setSigner(cert->findIssuer());
+			if (cert_or_req)
+				cert_or_req->lookupKey();
+			if (crl)
+				crl->lookupIssuer();
+		} catch (errorEx &err) {
+			XCA_ERROR(err);
+		}
 	}
 	if (!dynamic_cast<pki_key*>(pki) &&
 	    !dynamic_cast<pki_x509name*>(pki))

@@ -326,6 +326,20 @@ second() {
 second TLS "$PORT" $((PORT + 2)) "$PORT"
 second health $((PORT + 3)) "$HPORT" "$HPORT"
 ok "8. no second server on a port in use"
+
+# 14. certificates that do not load completely: the server would answer its
+# lists as complete and sign nothing, so it does not start (BTD-371)
+sql2() { "$SQL_EXEC" "$WORK/second.xdb" -c "$1" || die "sql_exec: $1"; }
+body=$(sql2 "SELECT replace(substr(sql, instr(sql, ' AS ') + 4), char(10), ' ') FROM sqlite_master WHERE name='view_certs'")
+sql2 "DROP VIEW view_certs"
+sql2 "CREATE VIEW view_certs AS SELECT v.*, CASE WHEN v.id IS NOT NULL THEN abs(-9223372036854775808) END AS fault FROM ($body) v"
+config "{ \"address\": \"127.0.0.1\", \"port\": $((PORT + 3)) }" listen/port $((PORT + 2)) \
+    database/path "$(xs_str "$WORK/second.xdb")" > "$WORK/second.json" || die "no configuration"
+rc=0
+timeout -s KILL 30 "$SERVER" --config "$WORK/second.json" > "$WORK/second.out" 2> "$WORK/second.err" || rc=$?
+[ "$rc" -ne 0 ] && [ "$rc" -ne 137 ] || fail "a server with a half-loaded database: exit $rc"
+grep -q database_damaged "$WORK/second.err" || fail "a server with a half-loaded database: $(cat "$WORK/second.err")"
+ok "14. no server on a database that does not load"
 stop
 
 # 9. the database is locked at the start

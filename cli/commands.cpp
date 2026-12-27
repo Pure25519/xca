@@ -230,6 +230,8 @@ static pki_key *obtainKey(CommandContext &ctx, const QString &name,
  * PIN) without making a signature */
 void unlockCheck(const pki_key *key)
 {
+	/* the run refuses every signature then, and so does its plan */
+	database_model::refuseIncomplete();
 	if (!key)
 		return;
 	EVP_PKEY *pkey = key->decryptKey();
@@ -393,6 +395,7 @@ CaCreated createCa(CommandContext &ctx, const CaExtras &x)
 	if (ctx.plan) {
 		made.notes = planCertificate(ctx, spec);
 		/* rule 7: the empty CRL of the new CA */
+		IssuerState::refuseDamagedRows();
 		ctx.result->planned("crl", spec.name);
 		writeOut(ctx, spec.key, "key", spec.name);
 		writeOut(ctx, nullptr, "crt", spec.name);

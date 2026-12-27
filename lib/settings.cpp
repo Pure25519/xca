@@ -158,7 +158,8 @@ void settings::load_settings()
 	if (q.lastError().isValid())
 		throwSqlError(q.lastError(), QObject::tr(
 			"The settings of the database cannot be read"));
-	while (q.next()) {
+	while (nextOrThrow(q, QObject::tr(
+			"The settings of the database cannot be read"))) {
 		QString key = q.value(0).toString().simplified();
 		QString value = q.value(1).toString();
 		QStringList l = key.split(":");

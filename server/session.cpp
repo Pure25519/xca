@@ -182,6 +182,15 @@ QJsonObject openSession(const Config &config, const QString &httpLibrary)
 			"The database '%1' is read-only; xca-server needs to "
 			"write its audit entries").arg(config.databasePath));
 	}
+	/* it would answer its lists as complete and sign nothing */
+	if (database_model::load_incomplete) {
+		Database.close();
+		throw serviceError("database_damaged", QObject::tr(
+			"Items of the database '%1' could not be loaded. "
+			"Export the keys with bxc-pki or XCA, then repair the "
+			"database or restore a backup")
+			.arg(config.databasePath));
+	}
 	try {
 		for (const QString &r : IssuerState::heal(serverContext()))
 			qWarning() << "Revocation restored or released:" << r;
@@ -286,6 +295,7 @@ QJsonObject readyJob()
 	if (!Database.isOpen())
 		throw serviceError("no_database",
 			QObject::tr("No database is open"));
+	database_model::refuseIncomplete();
 	/* the probe has given up after two seconds; the requests behind it
 	 * need the worker. Declared first: restored after the transaction */
 	ShortBusyTimeout shortWait(1000);

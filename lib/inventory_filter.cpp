@@ -254,10 +254,11 @@ void certificateSql(const QJsonObject &f, qint64 now, Sql &s)
 		/* a reader does not complete the generations of an issuer */
 		QList<qint64> elsewhere = IssuerState::revokedElsewhere();
 		const QString revoked = QString("(EXISTS (SELECT 1 FROM "
-			"revocations r WHERE r.caId = c.issuer AND "
+			"%2 r WHERE r.caId = c.issuer AND "
 			"r.serial = c.serial)%1)").arg(elsewhere.isEmpty() ?
 			QString() : QString(" OR c.item IN (%1)")
-				.arg(idList(elsewhere)));
+				.arg(idList(elsewhere)),
+			IssuerState::searchableTable());
 		QStringList any;
 		QList<QVariant> av;
 		for (const QJsonValue &st : f["status"].toArray()) {

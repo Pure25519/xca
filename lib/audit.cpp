@@ -7,6 +7,7 @@
 #include "test_seams.h"
 #include "audit_key.h"
 #include "database_model.h"
+#include "issuer_state.h"
 #include "asn1time.h"
 #include "exception.h"
 #include "settings.h"
@@ -1138,15 +1139,6 @@ static bool canonicalParams(const QString &stored, QVariantMap *params)
 	}
 }
 
-/* Appended to a table name: SQLite reads the table itself. In a changed file
- * the content of an index can differ from the table and from its own text.
- * No other plan for a file of XCA: seq is the rowid (BTD-156). */
-static QString noIndex()
-{
-	return QSqlDatabase::database().driverName() == "QSQLITE" ?
-			" NOT INDEXED" : "";
-}
-
 /* Calls each for the entries from fromSeq on (at most limit, 0: all) until it
  * returns false. canonical: its params column is the canonical JSON of an
  * object. Reads a part at a time, so that a large log is not held in memory,
@@ -1944,10 +1936,11 @@ void AuditLog::writeBaseline()
 	Transaction;
 	TransThrow();
 	SQL_PREPARE(q, "SELECT caId, serial, date, invaldate, crlNo, reasonBit "
-			"FROM revocations ORDER BY caId, serial");
+			"FROM revocations" + noIndex() +
+			" ORDER BY caId, serial");
 	q.exec();
 	throwOnError(q);
-	while (q.next()) {
+	while (nextOrThrow(q)) {
 		a1time date, invalDate;
 		date.fromPlain(q.value(2).toString());
 		invalDate.fromPlain(q.value(3).toString());
@@ -2171,11 +2164,15 @@ AuditVerifyResult AuditLog::verify(const AuditVerifyPins &pins)
 	QSet<revKey> seen;
 	for (const QList<QVariant> &row : revocations) {
 		revKey key(row[0].toLongLong(), row[1].toString().toUpper());
-		seen << key;
 		AuditStateMismatch m;
 		m.caId = key.first;
 		m.serial = key.second;
-		if (!state.contains(key)) {
+		/* a row XCA cannot have written is no revocation of the log,
+		 * even if it converts to one (BTD-371) */
+		bool damaged = IssuerState::damagedRow(row[0], row[1]);
+		if (!damaged)
+			seen << key;
+		if (damaged || !state.contains(key)) {
 			/* Neither revoked through the service layer nor in the
 			 * baseline of the upgrade: inserted behind XCA's back,
 			 * or by a build without audit log */

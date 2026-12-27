@@ -6,6 +6,7 @@
 #include "audit_key.h"
 #include "audit.h"
 #include "base.h"
+#include "database_model.h"
 #include "BioByteArray.h"
 #include "exception.h"
 #include "func_base.h"
@@ -328,6 +329,8 @@ void AuditKey::refuseSigning(pki_key *key)
 {
 	XSqlQuery q;
 
+	/* every signature of an item passes here, a checkpoint does not */
+	database_model::refuseIncomplete();
 	if (!key || !key->getPubKey())
 		return;
 	SQL_PREPARE(q, "SELECT 1 FROM audit_keys WHERE key_id=?");
