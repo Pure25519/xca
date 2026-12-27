@@ -28,6 +28,10 @@ struct State
 /* table to its state; the empty name is the whole file */
 static QHash<QString, State> states;
 
+/* of the last repair(), and whether it is committed */
+static IndexCheck::Repaired lastRepaired;
+static bool reindexed;
+
 static const char damaged[] = "database_index_damaged";
 static const char unchecked[] = "database_index_unchecked";
 
@@ -77,8 +81,10 @@ static void store(const QString &table, qint64 version, const QString &code,
 }
 
 /* Runs statement to its end: the code and message of what is wrong, else
- * two empty strings. Every row but "ok" is a finding. */
-static QPair<QString, QString> run(const QString &statement)
+ * two empty strings. Every row but "ok" is a finding. native gets the
+ * primary result code of an error. */
+static QPair<QString, QString> run(const QString &statement,
+				int *native = nullptr)
 {
 	QSqlQuery q(QSqlDatabase::database());
 	QStringList rows;
@@ -90,8 +96,11 @@ static QPair<QString, QString> run(const QString &statement)
 				rows << row;
 		}
 	}
-	if (q.lastError().isValid())
+	if (q.lastError().isValid()) {
+		if (native)
+			*native = q.lastError().nativeErrorCode().toInt() & 0xff;
 		return { codeOf(q.lastError()), q.lastError().databaseText() };
+	}
 	if (rows.isEmpty())
 		return {};
 	return { damaged, rows.join("; ") };
@@ -176,12 +185,87 @@ static QStringList existing(const QStringList &tables)
 void IndexCheck::reset()
 {
 	states.clear();
+	lastRepaired = Repaired();
+	reindexed = false;
 }
 
 void IndexCheck::checkAll()
 {
 	if (isSqlite())
 		check(existing(XSqlQuery::programTables()));
+}
+
+void IndexCheck::recheck()
+{
+	QStringList tables;
+	for (const Problem &p : problems()) {
+		if (!p.table.isEmpty())
+			tables << p.table;
+		states.remove(p.table);
+	}
+	check(existing(tables));
+}
+
+IndexCheck::Repair IndexCheck::repair()
+{
+	Repaired todo;
+	for (const Problem &p : problems()) {
+		/* a trigger or a view is nothing REINDEX removes */
+		if (p.table.isEmpty() && p.code == damaged)
+			return nothing;
+		if (p.code == damaged) {
+			todo.tables << p.table;
+			todo.findings << p.table + ": " + p.message;
+		}
+	}
+	if (todo.tables.isEmpty())
+		return nothing;
+
+	QSqlQuery q(QSqlDatabase::database());
+	for (const QString &table : todo.tables) {
+		if (!q.exec(QString("REINDEX main.\"%1\"")
+				.arg(XSqlQuery::tablePrefix() + table))) {
+			qWarning() << "REINDEX of" << table << "failed:"
+				<< q.lastError().databaseText();
+			return failed;
+		}
+	}
+	/* all tables: the repair of one can have destroyed another */
+	for (const QString &table : existing(XSqlQuery::programTables())) {
+		if (!run(QString("PRAGMA main.integrity_check(\"%1\")")
+				.arg(XSqlQuery::tablePrefix() + table))
+				.first.isEmpty()) {
+			qWarning() << "The table" << table
+				<< "is damaged after REINDEX";
+			return failed;
+		}
+	}
+	/* the pages of the file; a collation of another program that is
+	 * unknown here fails the statement, which says nothing */
+	int native = 0;
+	QPair<QString, QString> file =
+		run("PRAGMA main.integrity_check", &native);
+	if (!file.first.isEmpty() && native != 1) {
+		qWarning() << "The database is damaged after REINDEX:"
+			<< file.second;
+		return failed;
+	}
+	lastRepaired = todo;
+	return repaired;
+}
+
+IndexCheck::Repaired IndexCheck::lastRepair()
+{
+	return lastRepaired;
+}
+
+void IndexCheck::committed()
+{
+	/* also of tables that were not checked before: repair() has checked
+	 * every one */
+	for (State &s : states)
+		s.problem = Problem();
+	reindexed = true;
 }
 
 QList<IndexCheck::Problem> IndexCheck::problems()
@@ -234,8 +318,21 @@ void IndexCheck::refuse(const QStringList &tables)
 	}
 }
 
+static void warnUser(const QString &code, const QString &text)
+{
+	/* the status bar would cut it off */
+	if (IS_GUI_APP)
+		XCA_WARN(text);
+	else
+		xcaWarning::codeWarning(code, text);
+}
+
 void IndexCheck::report()
 {
+	if (reindexed)
+		warnUser("database_reindexed", QObject::tr(
+			"Damaged indexes of the database were repaired: "
+			"tables %1").arg(lastRepaired.tables.join(", ")));
 	for (const char *code : { damaged, unchecked }) {
 		QStringList lines;
 		for (const Problem &p : problems())
@@ -243,11 +340,6 @@ void IndexCheck::report()
 				lines << describe(p);
 		if (lines.isEmpty())
 			continue;
-		QString text = lines.join("; ");
-		/* the status bar would cut it off */
-		if (IS_GUI_APP)
-			XCA_WARN(text);
-		else
-			xcaWarning::codeWarning(code, text);
+		warnUser(code, lines.join("; "));
 	}
 }

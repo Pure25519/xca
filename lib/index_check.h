@@ -31,6 +31,25 @@ namespace IndexCheck
 	void checkAll();
 	/* What is known to be wrong; it stays until reset() */
 	QList<Problem> problems();
+	/* Under the write lock: checks the tables with a problem again */
+	void recheck();
+
+	enum Repair { nothing, failed, repaired };
+	/* REINDEX of the damaged tables inside the transaction of the
+	 * caller, and a check of everything. After "failed" the caller must
+	 * roll back: an index that shares a page with another table destroys
+	 * that one. After "repaired" the problems stay known until
+	 * committed() */
+	Repair repair();
+	/* what repair() has repaired */
+	struct Repaired
+	{
+		QStringList tables{};
+		QStringList findings{};
+	};
+	Repaired lastRepair();
+	/* The repair of repair() is committed: the database is clean */
+	void committed();
 	/* Throws serviceError for a problem of one of the tables or of the
 	 * whole file. A table that is clean is checked again after a commit
 	 * of another program; own commits keep its indexes right. */

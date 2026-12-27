@@ -10,9 +10,14 @@
 #include <QSqlError>
 #include <QSqlQuery>
 
+#include "lib/audit.h"
 #include "lib/database_model.h"
+#include "lib/db_key.h"
 #include "lib/exception.h"
+#include "lib/func_base.h"
 #include "lib/index_check.h"
+#include "lib/pki_evp.h"
+#include "lib/test_seams.h"
 #include "ServiceTestCase.h"
 
 class test_service_index_check : public ServiceTestCase
@@ -37,6 +42,16 @@ class test_service_index_check : public ServiceTestCase
 	static bool lyingRevocations(
 			const QSqlDatabase &db = QSqlDatabase::database());
 	static QStringList found();
+	static QVariant value(const QString &statement)
+	{
+		QSqlQuery q(statement);
+		return q.next() ? q.value(0) : QVariant();
+	}
+	static int reindexEntries();
+	/* two rows that an index of revocations calls unique */
+	static bool duplicates(const QSqlDatabase &db =
+					QSqlDatabase::database());
+	bool loadDump(const QString &dump, const QString &file);
 	static QString refused(const QStringList &tables);
 
   private slots:
@@ -49,6 +64,12 @@ class test_service_index_check : public ServiceTestCase
 	void commitOfAnotherProgramIsChecked();
 	void heldDatabaseIsNotChecked();
 	void warningNamesTheTable();
+	void damagedIndexIsRepaired();
+	void changedByteInTheSettingsIndex();
+	void indexOnThePageOfAnotherTable();
+	void repairThatFailsChangesNothing_data();
+	void repairThatFailsChangesNothing();
+	void olderDatabaseIsNotUpgraded();
 	void dumpsAreClean_data();
 	void dumpsAreClean();
 };
@@ -104,7 +125,8 @@ void test_service_index_check::cleanDatabaseHasNoProblem()
 
 void test_service_index_check::damagedIndexIsFoundAtTheOpening()
 {
-	QVERIFY(lyingRevocations());
+	/* no repair: REINDEX cannot make the duplicates unique */
+	QVERIFY(duplicates());
 	warning->takeNotices();
 	reopenDatabase();
 	QCOMPARE(found(),
@@ -126,7 +148,7 @@ void test_service_index_check::foreignObjectsAreNoFinding()
 		"'CREATE TABLE other (a TEXT COLLATE nosuch)' "
 		"WHERE name='other'"));
 	QVERIFY(sql("PRAGMA writable_schema=RESET"));
-	QVERIFY(lyingRevocations());
+	QVERIFY(duplicates());
 	reopenDatabase();
 	QCOMPARE(found(),
 		QStringList("revocations database_index_damaged"));
@@ -169,14 +191,14 @@ void test_service_index_check::schemaRule()
  * the damaged index, so the finding stays */
 void test_service_index_check::findingStaysUntilTheNextOpening()
 {
-	QVERIFY(lyingRevocations());
+	QVERIFY(duplicates());
 	reopenDatabase();
 	{
 		QSqlDatabase other = QSqlDatabase::addDatabase("QSQLITE",
 							"other");
 		other.setDatabaseName(dbFile);
 		QVERIFY(other.open());
-		QVERIFY(sql("REINDEX revocations", other));
+		QVERIFY(sql("DELETE FROM revocations", other));
 	}
 	QSqlDatabase::removeDatabase("other");
 	QCOMPARE(refused({ "revocations" }),
@@ -228,7 +250,7 @@ void test_service_index_check::heldDatabaseIsNotChecked()
 
 void test_service_index_check::warningNamesTheTable()
 {
-	QVERIFY(lyingRevocations());
+	QVERIFY(duplicates());
 	warning->takeNotices();
 	reopenDatabase();
 	QStringList warned = warning->takeNotices()
@@ -242,6 +264,198 @@ void test_service_index_check::warningNamesTheTable()
 	} gui;
 	warning->expectMessage("table revocations of the database is damaged");
 	reopenDatabase();
+}
+
+int test_service_index_check::reindexEntries()
+{
+	return value("SELECT COUNT(*) FROM audit_log "
+			"WHERE action='database.reindex'").toInt();
+}
+
+bool test_service_index_check::duplicates(const QSqlDatabase &db)
+{
+	QString row = "INSERT INTO revocations (caId, serial, date, "
+		"reasonBit) VALUES (1, '0A', '20260101000000Z', 0)";
+	return sql(row, db) && sql(row, db) &&
+		sql("PRAGMA writable_schema=ON", db) &&
+		sql("UPDATE sqlite_master SET sql='CREATE UNIQUE INDEX "
+			"i_revocations_caId_serial ON revocations "
+			"(caId, serial)' WHERE name='i_revocations_caId_serial'",
+			db) &&
+		sql("PRAGMA writable_schema=RESET", db);
+}
+
+bool test_service_index_check::loadDump(const QString &dump,
+		const QString &file)
+{
+	QProcess load;
+	load.start(QCoreApplication::applicationDirPath() + "/sql_exec",
+		{ file, QString(SERVICE_TEST_DATA) + "/" + dump });
+	return load.waitForFinished(30000) && load.exitCode() == 0;
+}
+
+void test_service_index_check::damagedIndexIsRepaired()
+{
+	QVERIFY(lyingRevocations());
+	warning->takeNotices();
+	reopenDatabase();
+	QStringList warned = warning->takeNotices();
+	QCOMPARE(warned.filter("[database_reindexed]").size(), 1);
+	QVERIFY2(warned.filter("[database_reindexed]")[0]
+			.contains("revocations"), qPrintable(warned.join(" ")));
+	QCOMPARE(warned.filter("[database_index_").size(), 0);
+	QCOMPARE(found(), QStringList());
+	QCOMPARE(refused({ "revocations" }), QString("<passed>"));
+	QCOMPARE(reindexEntries(), 1);
+	QString params = value("SELECT params FROM audit_log "
+		"WHERE action='database.reindex'").toString();
+	QVERIFY2(params.contains("\"tables\":\"revocations\"") &&
+		params.contains("\"count\":1") &&
+		params.contains("\"findings\":\"revocations: "),
+		qPrintable(params));
+	QCOMPARE(value("SELECT COUNT(*) FROM revocations INDEXED BY "
+		"i_revocations_caId_serial WHERE caId=1 AND serial='0A'")
+			.toInt(), 1);
+	/* the row written by hand has no entry: the check of the log says so,
+	 * but the chain is sound */
+	QCOMPARE(AuditLog::verify().firstBrokenSeq, qint64(0));
+	/* nothing is left to repair */
+	reopenDatabase();
+	QCOMPARE(reindexEntries(), 1);
+}
+
+/* The unique index of settings, changed in the file: the settings are read
+ * from the table, so the password of the database is still found */
+void test_service_index_check::changedByteInTheSettingsIndex()
+{
+	QString hash = value("SELECT value FROM settings NOT INDEXED "
+			"WHERE key_='pwhash'").toString();
+	qint64 size = value("PRAGMA page_size").toLongLong();
+	qint64 page = value("SELECT rootpage FROM sqlite_master WHERE "
+		"name='sqlite_autoindex_settings_1'").toLongLong();
+	QVERIFY(!hash.isEmpty() && page > 1);
+	Database.close();
+	QFile f(dbFile);
+	QVERIFY(f.open(QIODevice::ReadWrite));
+	QVERIFY(f.seek((page - 1) * size));
+	QByteArray data = f.read(size);
+	int at = data.indexOf("pwhash");
+	QVERIFY(at >= 0);
+	QVERIFY(f.seek((page - 1) * size + at));
+	QCOMPARE(f.write("pwhasi"), qint64(6));
+	f.close();
+	openDatabase();
+	QCOMPARE(reindexEntries(), 1);
+	QCOMPARE(found(), QStringList());
+	QCOMPARE(value("SELECT value FROM settings WHERE key_='pwhash'")
+			.toString(), hash);
+}
+
+/* REINDEX of requests would write over private_keys, and the check of
+ * requests alone would then say ok */
+void test_service_index_check::indexOnThePageOfAnotherTable()
+{
+	db_key *keys = Database.model<db_key>();
+	for (const char *name : { "one", "two" })
+		QVERIFY(keys->newKey(keyjob("EC:prime256v1"), name));
+	/* changed while the database is closed: the VACUUM of a closing
+	 * program would give every index a page of its own again */
+	Database.close();
+	{
+		QSqlDatabase db = QSqlDatabase::addDatabase("QSQLITE",
+							"raw");
+		db.setDatabaseName(dbFile);
+		QVERIFY(db.open());
+		QVERIFY(sql("PRAGMA writable_schema=ON", db));
+		QVERIFY(sql("UPDATE sqlite_master SET rootpage=(SELECT "
+			"rootpage FROM sqlite_master WHERE "
+			"name='private_keys') WHERE name='i_requests_item'",
+			db));
+	}
+	QSqlDatabase::removeDatabase("raw");
+	warning->takeNotices();
+	openDatabase();
+	QCOMPARE(reindexEntries(), 0);
+	QCOMPARE(warning->takeNotices().filter("[database_reindexed]").size(),
+		0);
+	QCOMPARE(found(), QStringList("requests database_index_damaged"));
+	QCOMPARE(value("SELECT COUNT(*) FROM private_keys").toInt(), 2);
+	for (const char *name : { "one", "two" }) {
+		pki_evp *key = dynamic_cast<pki_evp *>(
+				Database.model<db_key>()->getByName(name));
+		QVERIFY(key);
+		EVP_PKEY *clear = key->decryptKey();
+		QVERIFY(clear);
+		EVP_PKEY_free(clear);
+	}
+}
+
+void test_service_index_check::repairThatFailsChangesNothing_data()
+{
+	QTest::addColumn<QString>("why");
+
+	QTest::newRow("REINDEX fails on duplicates") << "duplicates";
+	QTest::newRow("the commit fails") << "commit";
+	QTest::newRow("a trigger") << "trigger";
+}
+
+/* The database opens, the findings stay and nothing says it was repaired */
+void test_service_index_check::repairThatFailsChangesNothing()
+{
+	QFETCH(QString, why);
+	QVERIFY(why == "duplicates" ? duplicates() : lyingRevocations());
+	if (why == "trigger")
+		QVERIFY(sql("CREATE TRIGGER zz AFTER INSERT ON items BEGIN "
+			"SELECT 1; END"));
+	if (why == "commit")
+		TestSeams::injectNestedRollback();
+	warning->takeNotices();
+	reopenDatabase();
+	QVERIFY(!TestSeams::injectionPending());
+	QStringList warned = warning->takeNotices();
+	QCOMPARE(warned.filter("[database_reindexed]").size(), 0);
+	QCOMPARE(warned.filter("[database_index_damaged]").size(), 1);
+	QVERIFY(found().contains("revocations database_index_damaged"));
+	QCOMPARE(reindexEntries(), 0);
+}
+
+/* A database of an older schema is not migrated with damaged indexes, and no
+ * copy of it stays */
+void test_service_index_check::olderDatabaseIsNotUpgraded()
+{
+	QString file = QFileInfo(dbFile).absolutePath() + "/old.xdb";
+	QVERIFY(loadDump("schema8-bxc3.sql", file));
+	Database.close();
+	{
+		QSqlDatabase db = QSqlDatabase::addDatabase("QSQLITE",
+							"old");
+		db.setDatabaseName(file);
+		QVERIFY(db.open());
+		QVERIFY(duplicates(db));
+	}
+	QSqlDatabase::removeDatabase("old");
+	QString code;
+	pwdialog->expect(dbPassword);
+	try {
+		Database.open(file);
+	} catch (serviceError &err) {
+		code = err.code;
+	}
+	QCOMPARE(code, QString("database_index_damaged"));
+	QCOMPARE(QDir(QFileInfo(file).absolutePath())
+			.entryList({ "old.xdb.*" }, QDir::Files)
+			.filter(".bak"), QStringList());
+	{
+		QSqlDatabase db = QSqlDatabase::addDatabase("QSQLITE",
+							"old");
+		db.setDatabaseName(file);
+		QVERIFY(db.open());
+		QSqlQuery q("SELECT value FROM settings "
+				"WHERE key_='bxc_schema'", db);
+		QVERIFY(q.next());
+		QCOMPARE(q.value(0).toString(), QString("3"));
+	}
+	QSqlDatabase::removeDatabase("old");
 }
 
 void test_service_index_check::dumpsAreClean_data()
@@ -259,11 +473,7 @@ void test_service_index_check::dumpsAreClean()
 {
 	QFETCH(QString, dump);
 	QString file = dbFile + ".dump";
-	QProcess load;
-	load.start(QCoreApplication::applicationDirPath() + "/sql_exec",
-		{ file, QString(SERVICE_TEST_DATA) + "/" + dump });
-	QVERIFY(load.waitForFinished(30000));
-	QCOMPARE(load.exitCode(), 0);
+	QVERIFY(loadDump(dump, file));
 	Database.close();
 	{
 		QSqlDatabase db = QSqlDatabase::addDatabase("QSQLITE");

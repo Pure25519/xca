@@ -373,11 +373,13 @@ QSqlError database_model::initSqlDB()
 
 	bool existing = XSqlQuery::schemaVersion() > 0;
 	bool auditCreated = false;
+	bool older = existing && (XSqlQuery::schemaVersion() < MAX_SCHEMAS ||
+			 bxcSchemaVersion() < BXC_MAX_SCHEMAS);
+	bool reindexed = false;
 
 	/* An older database: an audit check does not migrate what it
 	 * checks; any other open keeps a copy of the old file (BTD-70) */
-	if (existing && (XSqlQuery::schemaVersion() < MAX_SCHEMAS ||
-			 bxcSchemaVersion() < BXC_MAX_SCHEMAS)) {
+	if (older) {
 		if (refuse_schema_upgrade) {
 			TransRollback();
 			throw serviceError("schema_upgrade_required", tr(
@@ -392,6 +394,29 @@ QSqlError database_model::initSqlDB()
 		if (TestSeams::duringMigration)
 			TestSeams::duringMigration();
 #endif
+	}
+
+	/* The indexes of the tables with a problem are built anew, before
+	 * anything is read through them or migrated (BTD-372). Checked again
+	 * under the write lock: clean tables count as checked, the objects
+	 * are loaded later */
+	if (existing && !IndexCheck::problems().isEmpty()) {
+		IndexCheck::recheck();
+		IndexCheck::Repair repair = IndexCheck::nothing;
+		if (ServiceContext::processPasswordVerified && !read_only &&
+		    !refuse_schema_upgrade)
+			repair = IndexCheck::repair();
+		reindexed = repair == IndexCheck::repaired;
+		if (!reindexed && !IndexCheck::problems().isEmpty()) {
+			/* an older one is not upgraded, a current one opens
+			 * with what it has */
+			if (older)
+				IndexCheck::refuse(XSqlQuery::programTables());
+			if (repair == IndexCheck::failed) {
+				TransRollback();
+				return QSqlError();
+			}
+		}
 	}
 
 	for (;;) {
@@ -451,12 +476,37 @@ QSqlError database_model::initSqlDB()
 	 * revocations, so that rows added later without an entry show */
 	if (auditCreated && existing)
 		AuditLog::writeBaseline();
+	/* a current database opens without the repair if it cannot be
+	 * stored, with its findings */
+	if (reindexed) {
+		IndexCheck::Repaired done = IndexCheck::lastRepair();
+		try {
+			AuditLog::append(ServiceContext::localUser(
+					ServiceContext::processChannel),
+				AuditLog::actionReindex, "database", QString(),
+				AuditParams()
+					.set("tables", done.tables.join(","))
+					.set("findings",
+						done.findings.join("; "))
+					.set("count",
+						(qint64)done.tables.size()));
+		} catch (errorEx &err) {
+			if (older)
+				throw;
+			qWarning() << "Repair not stored:" << err.getString();
+			TransRollback();
+			return QSqlError();
+		}
+	}
 
 	if (!TransCommit())
-		return QSqlError(DbTransaction::lastFailure().databaseText(),
+		return reindexed && !older ? QSqlError() :
+			QSqlError(DbTransaction::lastFailure().databaseText(),
 			QObject::tr("Failed to commit the database schema "
 			"update"), QSqlError::TransactionError);
 	copy.name.clear();
+	if (reindexed)
+		IndexCheck::committed();
 	return QSqlError();
 }
 

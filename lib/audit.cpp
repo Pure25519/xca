@@ -42,6 +42,7 @@ const char AuditLog::actionKeyCreate[] = "audit.key_create";
 const char AuditLog::actionSettingsMigrate[] = "settings.migrate";
 const char AuditLog::actionSettingsUpdate[] = "settings.update";
 const char AuditLog::actionRowsSkipped[] = "database.rows_skipped";
+const char AuditLog::actionReindex[] = "database.reindex";
 const char AuditLog::actionServerStart[] = "server.start";
 const char AuditLog::actionServerStop[] = "server.stop";
 const char AuditLog::actionExport[] = "audit.export";
@@ -207,6 +208,8 @@ const QStringList &AuditParams::allowList()
 		/* the earliest nextUpdate of the client CRLs of xca-server
 		 * at its start and reload (BTD-313) */
 		"crl_next_update",
+		/* what database.reindex repaired (BTD-372) */
+		"tables", "findings",
 	};
 	/* Signed checkpoints and the audit keys (BTD-37) */
 	static const QStringList withCheckpoints = list + QStringList {
