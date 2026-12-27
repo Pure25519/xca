@@ -25,6 +25,7 @@
 #include "db_x509.h"
 #include "db_crl.h"
 #include "audit.h"
+#include "crl_policy.h"
 #include "XcaWarningCore.h"
 #include "json_report.h"
 #include "db_temp.h"
@@ -563,6 +564,20 @@ int read_cmdline(int argc, char *argv[], bool console_only,
 		QList<pki_x509*>issuers = certs->getAllIssuers();
 		pki_x509 *issuer = NULL;
 		QString ca = cmd_opts["crlgen"];
+		/* what the command line refuses itself it audits like the
+		 * service would (BTD-106) */
+		auto refuse = [&](const serviceError &err) {
+			AuditParams params;
+			params.set("issuer", ca);
+			if (issuer)
+				params.set("ca_id",
+					issuer->getSqlItemId().toLongLong());
+			AuditLog::appendFailure(ServiceContext::localUser(
+				ServiceContext::cli), AuditLog::actionCrlGenerate,
+				"crl", QString(), params, err.code);
+			report(err);
+			exitcode = EXIT_FAILURE;
+		};
 		foreach(pki_x509 *iss, issuers) {
 			if (iss->getIntName() == ca ||
 			    iss->getSqlItemId().toString() == ca)
@@ -572,23 +587,26 @@ int read_cmdline(int argc, char *argv[], bool console_only,
 			}
 		}
 		if (!issuer) {
-			/* the lookup is the command line's own: it audits
-			 * the refusal like the service would (BTD-106) */
-			AuditParams params;
-			params.set("issuer", ca);
-			AuditLog::appendFailure(ServiceContext::localUser(
-				ServiceContext::cli), AuditLog::actionCrlGenerate,
-				"crl", QString(), params, "unknown_issuer");
-			report(serviceError("unknown_issuer",
-				QString("Issuer '%1' not found")
-					.arg(cmd_opts["crlgen"])));
-			exitcode = EXIT_FAILURE;
+			refuse(serviceError("unknown_issuer",
+				QString("Issuer '%1' not found").arg(ca)));
 		} else {
-			crljob task(issuer);
-			pki_crl *crl = crls->newCrl(ServiceContext::localUser(
-					ServiceContext::cli), task, cmd_opts["name"]);
-			crls->createSuccess(crl);
-			cmdline_items->append_item(crl);
+			bool settings = false;
+			try {
+				/* crljob takes a fallback for damaged ones */
+				CrlPolicy::of(issuer);
+				settings = true;
+			} catch (serviceError &err) {
+				refuse(err);
+			}
+			if (settings) {
+				crljob task(issuer);
+				pki_crl *crl = crls->newCrl(
+					ServiceContext::localUser(
+						ServiceContext::cli), task,
+					cmd_opts["name"]);
+				crls->createSuccess(crl);
+				cmdline_items->append_item(crl);
+			}
 		}
 	}
 	if (!cmd_opts["select"].isEmpty()) {

@@ -247,6 +247,11 @@ void CertTreeView::caProperties()
 	if (!cert || !basemodel)
 		return;
 
+	/* the days are a fallback then */
+	QString problem = CrlPolicy::problem(cert);
+	if (!problem.isEmpty())
+		XCA_WARN(problem);
+
 	w = new QWidget();
 	ui.setupUi(w);
 	ui.days->setSuffix(QString(" ") + tr("days"));

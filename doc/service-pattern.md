@@ -171,7 +171,7 @@ How each command handles it:
 | Command | Check before the service | Handling |
 |---|---|---|
 | `xca --keygen` | key type | none left: `db_key::newKey(ctx, ...)` checks type, size and curve and audits `key.generate` failure (`invalid_key_type`, `invalid_key_size`, `invalid_curve`). The interactive wrapper asks the key-size question only for a known type, so an unknown type with a large size stays `invalid_key_type`. The message names the type as given. |
-| `xca --crlgen` | CA by name or id | `crl.generate` failure `unknown_issuer`, parameter `issuer` = the given reference (`lib/cmdline.cpp`) |
+| `xca --crlgen` | CA by name or id, its CRL settings | `crl.generate` failure `unknown_issuer` or `crl_settings_invalid`, parameter `issuer` = the given reference, `ca_id` for the latter (`lib/cmdline.cpp`) |
 | `xca --migrate-template` | template by name or id | `profile.migrate` failure `unknown_template` (BTD-167, already so) |
 | `xca --import` | none: the files the command line could not read go to `importItems()` (`ImportSpec::failedFiles`) | one `object.import` failure entry per file with `file` and `unreadable_input` or `no_pki_data`, written by the service; the readable items are imported; exit code 1 (BTD-270) |
 | `xca --list-items`, `--issuers`, `--index`, `--hierarchy`, `--print`, `--select`, `--audit-verify`, `--audit-export` | reads | no entry |

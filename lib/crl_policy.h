@@ -61,8 +61,11 @@ class CrlPolicy
 	 * for a stored row that is not a valid setting */
 	static CrlPolicy of(const pki_x509 *ca);
 	/* Its validity in days, for the dialogs; crlDays, or the default if
-	 * that is no number of days, if the setting cannot be read */
+	 * that is no number of days, if the setting cannot be read. Only
+	 * where a person sees problem() and the days before they are used */
 	static int days(const pki_x509 *ca);
+	/* Why the setting cannot be read, or empty */
+	static QString problem(const pki_x509 *ca);
 	/* Stores the setting of the issuer ca, and crlDays of every
 	 * generation, in the caller's transaction (or one of its own) and
 	 * writes one audit entry ca.crl_settings (ca_id, name,

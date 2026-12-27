@@ -48,6 +48,7 @@ class test_service_ca_properties : public ServiceTestCase
 	void crlDaysUpdateTheCrlSetting();
 	void templateChangeIsAudited();
 	void failedStoreKeepsEverything();
+	void damagedSettingIsNoUnchangedOne();
 };
 
 pki_x509 *test_service_ca_properties::rootCa(const QString &cn)
@@ -216,6 +217,34 @@ void test_service_ca_properties::failedStoreKeepsEverything()
 	QCOMPARE(e.errorCode, QString("database_error"));
 	AuditVerifyResult v = AuditLog::verify();
 	QVERIFY2(v.ok(), v.toJson().constData());
+}
+
+/* The dialog shows a fallback for a damaged setting (BTD-355): confirming
+ * exactly that is refused, too, and does not pass for "nothing changed" */
+void test_service_ca_properties::damagedSettingIsNoUnchangedOne()
+{
+	pki_x509 *ca = rootCa("Damaged Root CA");
+	QVERIFY(ca);
+	QVERIFY(CrlPolicy::problem(ca).isEmpty());
+	CrlPolicy p = CrlPolicy::of(ca);
+	p.store(cli, ca);
+	QVERIFY(sql(QString("UPDATE settings SET value='{' WHERE key_="
+		"'crlset_%1'").arg(IssuerState::issuerId(ca).left(13))));
+	QString problem = CrlPolicy::problem(ca);
+	/* the CA and the way out */
+	QVERIFY2(problem.contains("Damaged Root CA") &&
+		problem.contains("bxc-pki crl"), CCHAR(problem));
+	int shown = CrlPolicy::days(ca);
+	for (int days : { shown, shown + 1 }) {
+		QString code;
+		try {
+			setProperties(ca, days, nullptr);
+		} catch (serviceError &err) {
+			code = err.code;
+		}
+		QCOMPARE(code, QString("crl_settings_invalid"));
+	}
+	QCOMPARE(storedPolicy(ca), QString("{"));
 }
 
 XCA_SERVICE_TEST_MAIN(test_service_ca_properties)

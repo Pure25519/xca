@@ -28,7 +28,8 @@ class crljob
 {
 	/* of every generation of the issuer (BTD-342) */
 	static a1int lastNumber(pki_x509 *issuer);
-	/* the CRL setting of the issuer (BTD-355) */
+	/* the CRL setting of the issuer (BTD-355), a fallback for a damaged
+	 * one: without a person who sees it ask CrlPolicy::of() first */
 	static int daysOf(const pki_x509 *issuer);
 
   public:

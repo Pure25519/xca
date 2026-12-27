@@ -54,6 +54,7 @@ class test_main: public QObject
 
 	/* crlRefused.cpp */
 	void crlRefusedWithoutCrlSign();
+	void crlDamagedSettingsWarned();
 
 	/* damagedExtensions.cpp */
 	void damagedCertificateDetails();

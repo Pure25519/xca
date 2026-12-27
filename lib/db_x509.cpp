@@ -2001,14 +2001,15 @@ void db_x509::setCaProperties(const ServiceContext &ctx, pki_x509 *ca,
 	if (!ca)
 		throw serviceError("issuer_not_ca",
 			tr("No CA certificate given"));
-	bool daysChanged = crlDays != CrlPolicy::days(ca);
+	/* the setting the command line uses, with the GUI's days. A broken
+	 * stored one is refused here like in the command line, also when
+	 * the days are the fallback the dialog showed for it */
+	CrlPolicy policy = CrlPolicy::of(ca);
+	bool daysChanged = crlDays != policy.wholeDays();
 	bool templateChanged = templateId != ca->getTemplateSqlId();
 	if (!daysChanged && !templateChanged)
 		return;
 
-	/* the setting the command line uses, with the GUI's days; a
-	 * broken stored row is refused here like in the command line */
-	CrlPolicy policy = CrlPolicy::of(ca);
 	if (daysChanged)
 		policy.validity = CrlPolicy::checkValidity(IsoDuration::parse(
 				QString("P%1D").arg(crlDays)), "crl_days");

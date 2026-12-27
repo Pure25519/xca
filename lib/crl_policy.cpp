@@ -87,8 +87,8 @@ static serviceError settingsInvalid(const pki_x509 *ca, const QString &key,
 {
 	return serviceError("crl_settings_invalid", QObject::tr(
 		"The stored CRL settings of the CA '%1' (settings row %2) are "
-		"invalid: %3 %4; give all of --crl-validity, "
-		"--crl-reissue-fraction and --crl-size-budget to replace them")
+		"invalid: %3 %4; 'bxc-pki crl' with all of --crl-validity, "
+		"--crl-reissue-fraction and --crl-size-budget replaces them")
 		.arg(ca->getIntName(), key, member, why));
 }
 
@@ -290,6 +290,16 @@ int CrlPolicy::days(const pki_x509 *ca)
 		int d = const_cast<pki_x509 *>(ca)->getCrlDays();
 		return d > 0 ? d : pki_x509::defaultCrlDays;
 	}
+}
+
+QString CrlPolicy::problem(const pki_x509 *ca)
+{
+	try {
+		of(ca);
+	} catch (errorEx &err) {
+		return err.getString();
+	}
+	return QString();
 }
 
 /* The validity is whole days (checkValidity()) */

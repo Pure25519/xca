@@ -13,6 +13,7 @@
 #include "XcaWarning.h"
 #include "lib/audit.h"
 #include "lib/base.h"
+#include "lib/crl_policy.h"
 #include "lib/database_model.h"
 #include "lib/db_crl.h"
 #include "lib/func.h"
@@ -78,6 +79,11 @@ NewCrl::~NewCrl()
 
 void NewCrl::newCrl(QWidget *parent, pki_x509 *issuer)
 {
+	/* the days are a fallback then */
+	QString problem = CrlPolicy::problem(issuer);
+	if (!problem.isEmpty())
+		XCA_WARN(problem);
+
 	crljob task(issuer);
 	NewCrl *widget = new NewCrl(task);
 	XcaDialog *dlg = new XcaDialog(parent, revocation, widget,

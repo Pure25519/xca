@@ -317,7 +317,8 @@ released certificateHold may come back. Commands that only read write nothing an
   `crl_settings_invalid` (exit code 1), naming the CA, the row and the member, on every command
   that reads the setting (`crl`, `revoke`, `sign`, the trust list). Giving all three `--crl-*`
   options does not read the row, so `crl` with all three replaces an invalid one
-  (`discarded_settings` is `invalid` then). A re-key is not
+  (`discarded_settings` is `invalid` then). `xca --crlgen` refuses such a CA, too; the dialogs of the GUI
+  show the error before they open with a fallback for the days, and "CA Properties" does not store them. A re-key is not
   stopped: the new CA has the defaults, warning `crl_settings_not_inherited`. A CA without
   the row has the defaults. Per export target the same
   options plus `--trust-list-budget` and `--on-budget-exceeded` override them for one export
