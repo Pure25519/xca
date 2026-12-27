@@ -98,6 +98,7 @@ class test_service_checkpoint : public ServiceTestCase
 	QString writeFile(const QString &name, const QByteArray &data);
 	QString keyAtCheckpoint(int n, const QString &name);
 	void changeFile(const QStringList &statements);
+	void changeOpen(const QStringList &statements);
 	QStringList lyingIndex(const QString &name, const QString &content,
 			const QString &claimed,
 			const QString &table = "audit_log");
@@ -1739,7 +1740,17 @@ QStringList test_service_checkpoint::lyingIndex(const QString &name,
 		create.arg(name, content), "PRAGMA writable_schema=ON",
 		QString("UPDATE sqlite_master SET sql='%1' WHERE name='%2'")
 			.arg(text.replace("'", "''"), name),
-		"PRAGMA writable_schema=OFF" };
+		"PRAGMA writable_schema=RESET" };
+}
+
+/* The same on the connection of the open program: an opening repairs a
+ * lying index (BTD-372), so one is built afterwards */
+void test_service_checkpoint::changeOpen(const QStringList &statements)
+{
+	QSqlQuery q;
+	for (const QString &statement : statements)
+		QVERIFY2(q.exec(statement), qPrintable(statement + ": " +
+			q.lastError().text()));
 }
 
 /* audit_log with a seq that is not the rowid: no query has to read the
@@ -1791,7 +1802,7 @@ void test_service_checkpoint::shortEndOfLog()
 			"result, error_code, prev_hash, hash)"
 		<< lyingIndex("i_b", QString("(CASE seq WHEN 1 THEN '%1' "
 			"ELSE seq END)").arg(end), "(seq)");
-	changeFile(change);
+	changeOpen(change);
 	QCOMPARE(sqlValue("SELECT MAX(seq) FROM audit_log").toLongLong(), end);
 
 	AuditVerifyResult r = AuditLog::verify();
@@ -1900,7 +1911,7 @@ void test_service_checkpoint::revocationInTheIndex()
 	sql("INSERT INTO revocations (caId, serial, date, reasonBit) "
 		"VALUES (1, '0345', '20260101000000Z', 0)");
 	QVERIFY(AuditLog::verify().ok());
-	changeFile(QStringList {
+	changeOpen(QStringList {
 		"UPDATE revocations SET serial='0999'",
 		/* makes the index the cheaper way to read all rows */
 		"ALTER TABLE revocations ADD COLUMN pad CHAR(2000)" }
@@ -2777,7 +2788,7 @@ void test_service_checkpoint::orphanAnnouncement()
 	appendSample(2);
 	sql("DELETE FROM audit_log WHERE seq > 3");
 	if (hidden)
-		changeFile(lyingIndex("i_audit_log_action",
+		changeOpen(lyingIndex("i_audit_log_action",
 			"(CASE seq WHEN 3 THEN 'x' ELSE action END)",
 			"(action)"));
 	AuditVerifyResult r = AuditLog::verify();
@@ -2901,7 +2912,7 @@ void test_service_checkpoint::checkpointOfTheIndex()
 	}
 	change << lyingIndex("i_audit_log_action", "(" + action + ")",
 				"(action)");
-	changeFile(change);
+	changeOpen(change);
 	/* the index does what it was made for */
 	QCOMPARE(indexedCheckpoint(), fake);
 	/* only the checkpoint is skipped, the entries are written */
@@ -2977,7 +2988,7 @@ void test_service_checkpoint::replayedCheckpoint()
 			.arg(content.join(", ")).arg(c.seq),
 			QString("(%1) WHERE seq>=%2")
 			.arg(names.join(", ")).arg(c.seq));
-	changeFile(change);
+	changeOpen(change);
 	QCOMPARE(indexedCheckpoint(), c.seq);
 	/* the query of the scan, from C on: C and nothing else */
 	{
@@ -3050,7 +3061,7 @@ void test_service_checkpoint::checkpointOutOfRange()
 			"THEN %2 ELSE seq END, params)")
 			.arg(AuditLog::actionCheckpoint).arg(number),
 			"(action, seq, params)");
-	changeFile(change);
+	changeOpen(change);
 	QCOMPARE(sqlValue(QString("SELECT seq FROM audit_log INDEXED BY i_c "
 		"WHERE action='%1' ORDER BY seq DESC LIMIT 1")
 		.arg(AuditLog::actionCheckpoint)).toLongLong(), number);
@@ -3079,7 +3090,7 @@ void test_service_checkpoint::hiddenCheckpoint()
 	appendSample(13);
 	QList<AuditEntry> cps = byAction(AuditLog::actionCheckpoint);
 	QVERIFY(cps.size() > 1);
-	changeFile(lyingIndex("i_audit_log_action", all ?
+	changeOpen(lyingIndex("i_audit_log_action", all ?
 		QString("(CASE action WHEN '%1' THEN 'x' ELSE action END)")
 			.arg(AuditLog::actionCheckpoint) :
 		QString("(CASE seq WHEN %1 THEN 'x' ELSE action END)")

@@ -1,6 +1,7 @@
-# A settings index that lacks every row (BTD-372): a changed set of CAs is
-# still noted, so revoke works, and a database that waits for an upgrade is
-# refused instead of being upgraded for ever.
+# A settings index that lacks every row (BTD-372). The opening repairs it; if
+# it cannot, because a table of another program is damaged too, revoke works
+# without writing the issuer state, and a database that waits for an upgrade
+# is refused instead of being upgraded.
 
 include("${LIB}")
 
@@ -23,13 +24,35 @@ function(empty_indexes)
   endif()
 endfunction()
 
+set(MARKERS "SELECT COUNT(*) FROM settings NOT INDEXED WHERE key_ LIKE 'bxc_issuer%' AND value<>''")
+
 file(COPY_FILE "${DB}" "${WORK}/good.xdb")
+
+# the tables that took the pages of the indexes are gone: repaired
+sql("changed CA set" "UPDATE settings SET value='' WHERE key_ LIKE 'bxc_issuer%'")
+empty_indexes()
+sql("tables gone" "DROP TABLE zz1")
+sql("tables gone" "DROP TABLE zz2")
+bxc("repaired" 0 revoke alice --db "${DB}" ${PW} --reason superseded)
+if(NOT err MATCHES "warning database_reindexed: [^\n]*settings")
+  fail("repaired: no warning:\n${err}")
+endif()
+sql("one marker" "${MARKERS}")
+if(NOT out MATCHES "^1")
+  fail("the marker row: ${out}")
+endif()
+
+# they stay, damaged: no repair, and nothing is written to the issuer state
+file(COPY_FILE "${WORK}/good.xdb" "${DB}")
 sql("changed CA set" "UPDATE settings SET value='' WHERE key_ LIKE 'bxc_issuer%'")
 empty_indexes()
 bxc("revoke" 0 revoke alice --db "${DB}" ${PW} --reason superseded)
-sql("one marker" "SELECT COUNT(*) FROM settings NOT INDEXED WHERE key_ LIKE 'bxc_issuer%' AND value<>''")
-if(NOT out MATCHES "^1")
-  fail("the marker row: ${out}")
+if(NOT err MATCHES "warning database_index_damaged: [^\n]*settings")
+  fail("revoke: no warning:\n${err}")
+endif()
+sql("no marker" "${MARKERS}")
+if(NOT out MATCHES "^0")
+  fail("a marker was written: ${out}")
 endif()
 
 file(COPY_FILE "${WORK}/good.xdb" "${DB}")
@@ -37,8 +60,8 @@ sql("old schema" "UPDATE settings SET value='5' WHERE key_='bxc_schema'")
 empty_indexes()
 file(SHA256 "${DB}" before)
 bxc("upgrade" 1 crl --ca "Root" --db "${DB}" ${PW})
-if(NOT err MATCHES "database schema to the current version")
-  fail("upgrade: the message does not name the schema:\n${err}")
+if(NOT err MATCHES "database_index_damaged" OR NOT err MATCHES "settings")
+  fail("upgrade: the message does not name the table:\n${err}")
 endif()
 file(SHA256 "${DB}" after)
 file(GLOB copies "${DB}.bak-*")
