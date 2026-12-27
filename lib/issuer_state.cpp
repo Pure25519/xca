@@ -459,7 +459,7 @@ QString IssuerState::issuerId(const pki_x509 *ca)
 
 QString IssuerState::issuerId(const x509name &name, const EVP_PKEY *key)
 {
-	QByteArray data = name.rfc4514().simplified()
+	QByteArray data = name.idText().simplified()
 				.toCaseFolded().toUtf8() + '\0';
 	unsigned char *der = nullptr;
 	int len = i2d_PUBKEY(key, &der);

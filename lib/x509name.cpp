@@ -82,6 +82,12 @@ QString x509name::rfc4514() const
  * in oids.txt, start here. Read before main(), nothing is created yet. */
 static const int firstOwnNid = OBJ_new_nid(0);
 
+static bool openSslNames(const ASN1_OBJECT *obj)
+{
+	int nid = OBJ_obj2nid(obj);
+	return nid != NID_undef && nid < firstOwnNid;
+}
+
 QString x509name::searchText() const
 {
 	QStringList rdns, parts;
@@ -89,9 +95,9 @@ QString x509name::searchText() const
 	for (int i = 0; i < count; i++) {
 		const X509_NAME_ENTRY *e = X509_NAME_get_entry(get0(), i);
 		const ASN1_OBJECT *obj = X509_NAME_ENTRY_get_object(e);
-		int nid = OBJ_obj2nid(obj);
-		QString type = nid != NID_undef && nid < firstOwnNid ?
-				QString(OBJ_nid2sn(nid)) : OBJ_obj2QString(obj, 1);
+		QString type = openSslNames(obj) ?
+				QString(OBJ_nid2sn(OBJ_obj2nid(obj))) :
+				OBJ_obj2QString(obj, 1);
 		BioByteArray bba;
 		ASN1_STRING_print_ex(bba, X509_NAME_ENTRY_get_data(e),
 				ASN1_STRFLGS_RFC2253 & ~ASN1_STRFLGS_ESC_MSB);
@@ -106,6 +112,34 @@ QString x509name::searchText() const
 	}
 	ign_openssl_error();
 	return rdns.join(',');
+}
+
+QString x509name::idText() const
+{
+	QString text;
+	int set = -1;
+	for (int i = X509_NAME_entry_count(get0()) - 1; i >= 0; i--) {
+		const X509_NAME_ENTRY *e = X509_NAME_get_entry(get0(), i);
+		const ASN1_OBJECT *obj = X509_NAME_ENTRY_get_object(e);
+		unsigned long flags = ASN1_STRFLGS_RFC2253 & ~ASN1_STRFLGS_ESC_MSB;
+		/* X509_NAME_print_ex() cuts an OID to this size, too */
+		char oid[80];
+		const char *type = oid;
+		if (openSslNames(obj)) {
+			type = OBJ_nid2sn(OBJ_obj2nid(obj));
+		} else {
+			OBJ_obj2txt(oid, sizeof oid, obj, 1);
+			flags |= ASN1_STRFLGS_DUMP_ALL;
+		}
+		BioByteArray bba;
+		ASN1_STRING_print_ex(bba, X509_NAME_ENTRY_get_data(e), flags);
+		if (set >= 0)
+			text += X509_NAME_ENTRY_set(e) == set ? '+' : ',';
+		set = X509_NAME_ENTRY_set(e);
+		text += QString(type) + "=" + QString::fromUtf8(bba.byteArray());
+	}
+	ign_openssl_error();
+	return text;
 }
 
 QString x509name::getEntryByNid(int nid) const
