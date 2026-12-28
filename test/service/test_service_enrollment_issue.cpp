@@ -456,15 +456,17 @@ void test_service_enrollment_issue::values()
 	QVERIFY(AuditLog::verify().ok());
 }
 
+/* The pattern is compared in the normal form, the certificate gets what the
+ * request has */
 void test_service_enrollment_issue::exactBytesOfThePattern()
 {
 	prepare();
-	add("{\"application_uri\":{\"pattern\":\"urn:bxc:lab:*\"},"
+	add("{\"application_uri\":{\"pattern\":\"urn:bxc:a%2Ab:*\"},"
 		"\"allowed_names\":[\"plc10\"]}");
 	QCOMPARE(attempt(basic(), csr("/CN=plc10",
-		"URI:urn:bxc:lab:Plc%2d10:A,DNS:plc10")), QString());
+		"URI:URN:bxc:a%2ab:Plc10,DNS:plc10")), QString());
 	QCOMPARE(EnrollmentNames::of(last.cert->getCert()).uris,
-		QStringList("urn:bxc:lab:Plc%2d10:A"));
+		QStringList("URN:bxc:a%2ab:Plc10"));
 }
 
 /* An S7 asks for its application and its web server certificate with one
