@@ -434,16 +434,17 @@ void sameSubject(X509_REQ *request, const X509 *cert, const Profile &p)
 void byCertificate(Grant &g, const Enrollment::Login &l, pki_x509 *cert,
 		pki_x509req *request)
 {
-	g.values.replaces = cert;
 	g.profile = profileOf(cert);
 	bool here = g.profile == g.alias.profile;
 	for (const Enrollment::Registration &r :
 			Enrollment::registrations(l.protocol, l.label)) {
-		if (here)
-			break;
 		try {
-			here = !r.retired && RegistrationRules::fromJson(
-					r.document).profile == g.profile;
+			RegistrationRules rules = RegistrationRules::fromJson(
+								r.document);
+			here |= !r.retired && rules.profile == g.profile;
+			/* a retired one too: it does not stop renewals */
+			if (!rules.user.isEmpty())
+				g.values.cover.users << rules.user;
 		} catch (serviceError &) {
 			/* the row of another device */
 		}
@@ -479,6 +480,7 @@ void decide(Grant &g, const Enrollment::Login &l, pki_x509req *request)
 	/* with one registration every refusal can name it */
 	if (client.rows.size() == 1)
 		g.values.id = client.rows.first().id;
+	g.values.replaces = client.cert;
 
 	/* before anything of the request is believed */
 	if (!request->verify())
@@ -494,7 +496,8 @@ void decide(Grant &g, const Enrollment::Login &l, pki_x509req *request)
 	g.values.cover.active = true;
 	g.values.cover.uri = g.values.applicationUri;
 	g.values.cover.host = g.values.httpsHost;
-	g.values.cover.user = g.values.userName;
+	if (!client.cert && !g.values.userName.isEmpty())
+		g.values.cover.users << g.values.userName;
 
 	QString type = Profile::keyType(
 			X509_REQ_get0_pubkey(request->getReq()));

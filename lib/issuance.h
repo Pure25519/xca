@@ -223,7 +223,9 @@ class NameCover
 	/* the values of the registration; empty: none */
 	QString uri{};
 	QString host{};
-	QString user{};             // covers a CN only
+	/* cover a CN only, and the allow rules for host names do not apply to
+	 * it: alice.smith is a person. In a renewal those of the alias */
+	QStringList users{};
 	/* allowed_names: if listed, only these cover any other name, else
 	 * the allow rules of the name policies do */
 	bool listed{};

@@ -129,6 +129,7 @@ class test_service_enrollment_issue : public ServiceTestCase
 	void checkedForEveryAliasOnly();
 	void commonNameAndPolicy_data();
 	void commonNameAndPolicy();
+	void renewalUnderANewPolicy();
 	void denyBeatsRegistration();
 	void loginRefused();
 	void configurationFaults_data();
@@ -140,6 +141,7 @@ class test_service_enrollment_issue : public ServiceTestCase
 	void renewal();
 	void renewalRefused_data();
 	void renewalRefused();
+	void wrongSignature();
 	void renewalKeepsThePlaceOfAName();
 	void renewalIsNotForeign();
 	void renewalNeedsItsProfile();
@@ -710,9 +712,31 @@ void test_service_enrollment_issue::commonNameAndPolicy()
 		"}");
 	const QString subject("/O=BxC Security/CN=" + cn);
 	QCOMPARE(attempt(basic(), csr(subject, plcSan)), code);
-	/* who got the certificate can renew it */
-	if (code.isEmpty())
-		QCOMPARE(attempt(by(last.cert), csr(subject, plcSan)), code);
+	if (!code.isEmpty())
+		return;
+	/* who got the certificate can renew it, also after the registration
+	 * was retired */
+	QCOMPARE(attempt(by(last.cert), csr(subject, plcSan)), code);
+	Enrollment::Registration r =
+			Enrollment::registrations("est", "opcua").first();
+	r.retired = true;
+	Enrollment::update(ctx, r);
+	QCOMPARE(attempt(by(last.cert), csr(subject, plcSan)), code);
+}
+
+/* A host name in the CN that a new policy does not allow is not renewed */
+void test_service_enrollment_issue::renewalUnderANewPolicy()
+{
+	prepare();
+	add("{\"application_uri\":\"urn:bxc:lab:plc10\","
+		"\"allowed_names\":[\"www.example.org\"]}");
+	const QString subject("/O=BxC Security/CN=www.example.org");
+	QCOMPARE(attempt(basic(), csr(subject, plcSan)), QString());
+	pki_x509 *cert = last.cert;
+	QCOMPARE(attempt(by(cert), csr(subject, plcSan)), QString());
+	assignPolicy("ot-lab-names");
+	QCOMPARE(attempt(by(cert), csr(subject, plcSan)),
+		QString("policy_name_not_allowed"));
 }
 
 void test_service_enrollment_issue::namesFromAPolicy()
@@ -1064,6 +1088,28 @@ void test_service_enrollment_issue::renewalRefused()
 	QCOMPARE(entry.params["predecessor_id"].toLongLong(),
 		cert->getSqlItemId().toLongLong());
 	QCOMPARE(value("SELECT count(*) FROM enroll_issued"), QString("1"));
+}
+
+/* Nothing of the request counts without its signature; the entry of a
+ * renewal names the certificate all the same */
+void test_service_enrollment_issue::wrongSignature()
+{
+	prepare();
+	add(plcRow);
+	QCOMPARE(attempt(basic(), csr("/CN=plc10", plcSan)), QString());
+	pki_x509 *cert = last.cert;
+	Request good = csr("/CN=plc10", plcSan);
+	QVERIFY(good);
+	QByteArray der = good->i2d();
+	der[der.size() - 1] = char(der[der.size() - 1] ^ 1);
+	Request bad(new pki_x509req("wrong signature"));
+	bad->d2i(der);
+	const QString code("invalid_csr_signature");
+	QCOMPARE(attempt(basic(), bad), code);
+	QVERIFY(!entry.params.contains("predecessor_id"));
+	QCOMPARE(attempt(by(cert), bad), code);
+	QCOMPARE(entry.params["predecessor_id"].toLongLong(),
+		cert->getSqlItemId().toLongLong());
 }
 
 /* What only the CN had does not become a name of the SAN */

@@ -567,21 +567,11 @@ bool sameText(const QString &a, const QString &b)
 	return x.ok() && y.ok() && x.text == y.text;
 }
 
-/* A CN that is not taken for a host name although it may look like one: the
- * registered user, and in a renewal what the old certificate has as its CN,
- * which may be a user, too */
-bool isUserName(const NameCover &cover, const QString &cn)
+bool anyIsText(const QStringList &texts, const QString &value)
 {
-	if (!cover.renewed)
-		return sameText(cover.user, cn) && !cn.isEmpty();
-	const X509_NAME *s = X509_get_subject_name(cover.renewed->getCert());
-	for (int i = 0; i < X509_NAME_entry_count(s); i++) {
-		const X509_NAME_ENTRY *e = X509_NAME_get_entry(s, i);
-		if (OBJ_obj2nid(X509_NAME_ENTRY_get_object(e)) ==
-							NID_commonName &&
-		    sameText(NameForm::dnText(X509_NAME_ENTRY_get_data(e)), cn))
+	for (const QString &t : texts)
+		if (sameText(t, value))
 			return true;
-	}
 	return false;
 }
 
@@ -621,6 +611,7 @@ void Policy::checkCovered(const NameCover &cover, const pki_x509 *cert,
 	/* for a name of the subject only; a CN is compared as text, it need
 	 * not be a host name */
 	QList<Name> inSubject;
+	QStringList commonNames;
 	if (cover.renewed) {
 		X509 *old = cover.renewed->getCert();
 		registered = sanNames(old);
@@ -628,10 +619,14 @@ void Policy::checkCovered(const NameCover &cover, const pki_x509 *cert,
 		for (int i = 0; i < X509_NAME_entry_count(s); i++) {
 			const X509_NAME_ENTRY *e = X509_NAME_get_entry(s, i);
 			inSubject << subjectName(e);
+			if (OBJ_obj2nid(X509_NAME_ENTRY_get_object(e)) ==
+							NID_commonName)
+				commonNames << inSubject.last().value;
 		}
 	} else {
 		if (!cover.host.isEmpty())
 			registered << Name{ "dns", cover.host };
+		commonNames = cover.users;
 	}
 
 	enum { san, email, cn };
@@ -640,7 +635,7 @@ void Policy::checkCovered(const NameCover &cover, const pki_x509 *cert,
 						registered + inSubject)
 			if (sameName(r, n))
 				return true;
-		if (place == cn && isUserName(cover, n.value))
+		if (place == cn && anyIsText(commonNames, n.value))
 			return true;
 		if (cover.renewed)
 			return false;
@@ -728,7 +723,7 @@ void Policy::check(const IssuanceSpec &spec, const pki_x509 *cert,
 		 * it before it is signed */
 		if (nid == NID_commonName && spec.cover.active) {
 			Name n = subjectName(e);
-			n.isUser = isUserName(spec.cover, value);
+			n.isUser = anyIsText(spec.cover.users, value);
 			if (n.form == "dns" || n.form == "ip")
 				names << n;
 		}
