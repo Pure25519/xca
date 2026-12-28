@@ -19,6 +19,8 @@
 
 #include <QCryptographicHash>
 #include <QHash>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QSet>
 
 #include <algorithm>
@@ -724,10 +726,10 @@ static bool crlOfIssuer(pki_crl *crl, const pki_x509 *ca)
 	return ok;
 }
 
-x509revList IssuerState::crlRevocations(pki_crl *crl, const pki_x509 *ca,
-		bool withRemoved)
+/* The entries of crl that hold for the issuer ca */
+template <class F> static void ownEntries(const pki_crl *crl,
+		const pki_x509 *ca, F use)
 {
-	x509revList list;
 	X509_CRL *c = const_cast<X509_CRL *>(crl->getCrl());
 	STACK_OF(X509_REVOKED) *revs = X509_CRL_get_REVOKED(c);
 	bool own = true;
@@ -748,15 +750,33 @@ x509revList IssuerState::crlRevocations(pki_crl *crl, const pki_x509 *ca,
 			}
 			GENERAL_NAMES_free(names);
 		}
-		if (!own)
-			continue;
+		if (own)
+			use(r);
+	}
+	ERR_clear_error();
+}
+
+x509revList IssuerState::crlRevocations(pki_crl *crl, const pki_x509 *ca,
+		bool withRemoved)
+{
+	x509revList list;
+	ownEntries(crl, ca, [&](X509_REVOKED *r) {
 		x509rev rev = x509rev(r).adopted();
 		if (withRemoved ||
 		    rev.getReasonCode() != CRL_REASON_REMOVE_FROM_CRL)
 			list << rev;
-	}
-	ERR_clear_error();
+	});
 	return list;
+}
+
+/* The serials of crlRevocations() withRemoved, without their dates */
+static QSet<QString> crlSerials(const pki_crl *crl, const pki_x509 *ca)
+{
+	QSet<QString> serials;
+	ownEntries(crl, ca, [&serials](const X509_REVOKED *r) {
+		serials << a1int(X509_REVOKED_get0_serialNumber(r)).toHex();
+	});
+	return serials;
 }
 
 QStringList IssuerState::sync(const ServiceContext &ctx, pki_x509 *ca,
@@ -1230,8 +1250,35 @@ static bool signedBy(const pki_x509 *cert, const QList<pki_x509 *> &gens)
 	return ok;
 }
 
+/* The item of the certificate last revoked under each serial of one of the
+ * CA items members, from the audit log. Only the parameters of its revocations
+ * are parsed: a long log would hold up the server (BTD-355). No WHERE: a
+ * collation of the database could decide otherwise than this comparison */
+static QHash<QString, qint64> revokedItems(const QSet<qint64> &members)
+{
+	QHash<QString, qint64> items;
+	XSqlQuery q;
+	SQL_PREPARE(q, "SELECT action, result, object_id, params FROM audit_log" +
+		noIndex() + " ORDER BY seq");
+	execOrThrow(q);
+	while (nextOrThrow(q)) {
+		if (q.value(0).toString() != AuditLog::actionRevoke ||
+		    q.value(1).toString() != "success")
+			continue;
+		QString item = q.value(2).toString();
+		QJsonObject params = QJsonDocument::fromJson(
+				q.value(3).toString().toUtf8()).object();
+		if (item.isEmpty() || !members.contains(
+				params["ca_id"].toVariant().toLongLong()))
+			continue;
+		items[IssuerState::normalized(params["serial"].toVariant()
+				.toString())] = item.toLongLong();
+	}
+	return items;
+}
+
 QList<x509rev> IssuerState::crlEntries(const pki_x509 *ca,
-		const a1time &issued)
+		const a1time &issued, const QSet<QString> *only)
 {
 	QList<pki_x509 *> gens = generations(ca);
 	QList<x509rev> all, list;
@@ -1241,7 +1288,7 @@ QList<x509rev> IssuerState::crlEntries(const pki_x509 *ca,
 	for (const QVariant &id : ids(ca)) {
 		for (const revocationRow &row : rows(id)) {
 			QString hex = normalized(row.serial);
-			if (have.contains(hex))
+			if (have.contains(hex) || (only && !only->contains(hex)))
 				continue;
 			have << hex;
 			all << row.rev();
@@ -1287,27 +1334,13 @@ QList<x509rev> IssuerState::crlEntries(const pki_x509 *ca,
 			foreach(pki_crl *crl, Store.getAll<pki_crl>()) {
 				if (!gens.contains(crl->getIssuer()))
 					continue;
-				QSet<QString> serials;
-				foreach(x509rev r, crlRevocations(crl, ca,
-								true))
-					serials << r.getSerial().toHex();
-				crls << qMakePair(crl->getLastUpdate(), serials);
+				crls << qMakePair(crl->getLastUpdate(),
+						crlSerials(crl, ca));
 			}
 			QSet<qint64> members;
 			for (const QVariant &id : IssuerState::ids(ca))
 				members << id.toLongLong();
-			for (const AuditEntry &e : AuditLog::entries()) {
-				if (e.action != AuditLog::actionRevoke ||
-				    e.result != "success" ||
-				    e.objectId.isEmpty() || !members.contains(
-					e.params.value("ca_id").toLongLong()))
-					continue;
-				a1int serial;
-				serial.setHex(e.params.value("serial")
-						.toString());
-				revokedItem[serial.toHex()] =
-						e.objectId.toLongLong();
-			}
+			revokedItem = revokedItems(members);
 			loaded = true;
 		}
 		/* the revoked certificate itself is gone: it may still be
@@ -1355,12 +1388,27 @@ QStringList IssuerState::casWithWrongCrl()
 
 bool IssuerState::lacksEntries(const pki_x509 *ca, pki_crl *crl)
 {
-	QSet<QString> listed;
-	foreach(x509rev r, crlRevocations(crl, ca, true))
-		listed << r.getSerial().toHex();
-	for (const x509rev &rev : crlEntries(ca)) {
-		if (!listed.contains(rev.getSerial().toHex()))
-			return true;
+	/* Most rows are in the CRL: comparing the serials is ten times
+	 * faster than crlEntries(), which then judges only the other rows,
+	 * each by its serial alone. The result is the same (BTD-355) */
+	const QSet<QString> listed = crlSerials(crl, ca);
+	QSet<QString> missing;
+	XSqlQuery q;
+	SQL_PREPARE(q, "SELECT caId, serial FROM revocations" + noIndex() +
+			" WHERE caId=?");
+	for (const QVariant &id : ids(ca)) {
+		q.bindValue(0, id);
+		execOrThrow(q);
+		while (nextOrThrow(q)) {
+			QString serial = q.value(1).toString();
+			if (listed.contains(serial) ||
+			    damagedRow(q.value(0), q.value(1)))
+				continue;
+			serial = normalized(serial);
+			if (!listed.contains(serial))
+				missing << serial;
+		}
 	}
-	return false;
+	return !missing.isEmpty() &&
+		!crlEntries(ca, a1time(), &missing).isEmpty();
 }
