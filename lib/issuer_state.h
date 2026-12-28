@@ -165,6 +165,10 @@ class IssuerState
 
 	/* Identifies an issuer beyond the items of the database */
 	static QString issuerId(const pki_x509 *ca);
+	/* Why xca-server cannot sign with the key of ca, where nobody types a
+	 * password or a PIN: no_private_key, key_on_token or
+	 * key_password_required; empty if it can (BTD-356) */
+	static QString signingObstacle(const pki_x509 *ca);
 	static QString issuerId(const x509name &name, const EVP_PKEY *key);
 	/* The revocation state and CRL number of the objects in memory */
 	static void refresh(const pki_x509 *ca);

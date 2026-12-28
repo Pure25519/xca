@@ -880,7 +880,8 @@ What a second run does with the stored rows:
 - **Skipped** with a reason: `approval` `manual`, `auth` `pbmac1` and `signature`, `eku_default`, and
   an entry with a CA that is skipped.
 - **Refused:** a CA whose key has a password of its own (`key_password_required`) or is on a token
-  (`key_on_token`): nobody types it in xca-server. A profile that is not assigned to a CA of the
+  (`key_on_token`): nobody types it in xca-server. A CA whose private key is missing
+  (`no_private_key`). A profile that is not assigned to a CA of the
   entry once the file is applied (`profile_not_assigned`) or makes the key itself
   (`profile_key_source`). A registration without a value its profile needs
   (`profile_registration_missing`, `profile_registration_uri`), with one that no request could

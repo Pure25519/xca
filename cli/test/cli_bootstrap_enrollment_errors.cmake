@@ -93,6 +93,17 @@ alias("unknown CA of a type" unknown_reference /ca/rsa ca "{\"rsa\": \"none\"}")
 alias("unknown client CA" unknown_reference /trusted_client_cas/0
     trusted_client_cas "[\"none\"]")
 alias("own key password" key_password_required /ca ca "\"own\"")
+# the same for a CA this run would make, and a profile it takes from its CA
+string(JSON c GET "${BASE}" cas 1)
+string(JSON c SET "${c}" id "\"fresh\"")
+string(JSON c SET "${c}" cn "\"CA Fresh\"")
+string(JSON j SET "${BASE}" cas 3 "${c}")
+string(JSON j SET "${j}" enrollment 0 ca "\"fresh\"")
+refused("own key password, new CA" key_password_required ${E}/ca "${j}")
+plan_says("own key password, new CA" key_password_required)
+string(JSON j SET "${BASE}" cas 0 profiles "[\"opcua-user\"]")
+refused("profile taken away" profile_not_assigned ${E}/profile "${j}")
+plan_says("profile taken away" profile_not_assigned)
 alias("unknown profile" unknown_reference /profile profile "\"none\"")
 alias("profile not assigned" profile_not_assigned /profile profile "\"opcua-client\"")
 alias("profile makes the key" profile_key_source /profile profile
@@ -174,6 +185,14 @@ refused("the same line with its profile" ${BAD} ${E}/registrations/1 "${j}")
 string(JSON j SET "${j}" enrollment 0 registrations 1 application_uri "\"urn:bxc:lab:plc2\"")
 string(JSON j SET "${j}" enrollment 0 registrations 1 secret "\"env:OTHER\"")
 refused("two secrets for a name" ${BAD} ${E}/registrations/1/secret "${j}")
+# one value for two names: the login tells them apart, no overlap
+string(JSON j SET "${j}" enrollment 0 registrations 1 name "\"dev2\"")
+string(JSON j SET "${j}" enrollment 0 registrations 1 application_uri "\"urn:bxc:lab:plc1\"")
+bs_write(names.json "${j}")
+bxc("two names" 0 bootstrap --file "${file}" --db "${DB}" --plan)
+if(NOT out MATCHES "dev2" OR out MATCHES "registration_overlap")
+  fail("two names: an overlap, or no second registration:\n${out}")
+endif()
 
 # --- secrets: read before the database, never shown -------------------------------
 # secret(<label> <code> <value>): the real run only, --plan reads none
@@ -235,3 +254,13 @@ string(STRIP "${out}" out)
 if(NOT out STREQUAL "0")
   fail("a skipped entry was stored")
 endif()
+
+# --- a CA key that got its own password after the bootstrap: --plan sees it too
+fixture("own password" ownpass "CA One" env:OTHER)
+refused("own password, later" key_password_required ${E}/ca "${BASE}")
+plan_says("own password, later" key_password_required)
+
+# --- a CA whose private key is gone
+sql("no private key" "DELETE FROM private_keys")
+refused("no private key" no_private_key ${E}/ca "${BASE}")
+plan_says("no private key" no_private_key)

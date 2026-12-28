@@ -1035,8 +1035,11 @@ void test_service_enrollment_issue::caWithPasswordOfItsOwn()
 	add(plcRow);
 	pki_evp *key = dynamic_cast<pki_evp *>(root->getRefKey());
 	QVERIFY(key);
+	QCOMPARE(IssuerState::signingObstacle(root), QString());
 	pwdialog->expect("own-356");
 	key->setOwnPass(pki_key::ptPrivate);
+	QCOMPARE(IssuerState::signingObstacle(root),
+		QString("key_password_required"));
 	QCOMPARE(attempt(basic(), csr("/CN=plc10", plcSan)),
 		QString("enrollment_unavailable"));
 }

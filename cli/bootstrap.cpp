@@ -1006,19 +1006,22 @@ void Run::enrollmentCa(const QString &id, const QString &ptr) const
 		throw refusal(d ? d->error["code"].toString() :
 			QString("unknown_reference"), ptr,
 			tr("the CA '%1' is not set up").arg(id));
-	bool own = f.cas[d->ca].keyPassword.isSet();
-	if (d->existing) {
-		pki_key *key = d->existing->getRefKey();
-		if (key && key->isToken())
-			throw refusal("key_on_token", ptr, tr("the key of the CA "
-				"'%1' is on a token, which asks for a PIN: no "
-				"client can enroll there").arg(id));
-		own = key && key->getOwnPass() != pki_key::ptCommon;
-	}
-	if (own)
-		throw refusal("key_password_required", ptr, tr("the key of the "
-			"CA '%1' has a password of its own, which nobody types "
-			"in xca-server: no client can enroll there").arg(id));
+	QString code;
+	if (d->existing)
+		code = IssuerState::signingObstacle(d->existing);
+	else if (f.cas[d->ca].keyPassword.isSet())
+		code = "key_password_required";
+	if (code == "no_private_key")
+		throw refusal(code, ptr, tr("the database has no private key of "
+			"the CA '%1': it cannot sign").arg(id));
+	if (code == "key_on_token")
+		throw refusal(code, ptr, tr("the key of the CA '%1' is on a "
+			"token, which asks for a PIN: no client can enroll "
+			"there").arg(id));
+	if (!code.isEmpty())
+		throw refusal(code, ptr, tr("the key of the CA '%1' has a "
+			"password of its own, which nobody types in "
+			"xca-server: no client can enroll there").arg(id));
 }
 
 /* The profile of an alias or a registration: it signs requests and every CA

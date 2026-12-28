@@ -309,17 +309,14 @@ pki_x509 *signerOf(const QString &issuer)
 		/* a revoked one only if there is no other */
 		pki_x509 *ca = RenewalSpec::currentGeneration(c);
 		pki_x509 *above = RenewalSpec::issuerOf(ca);
-		pki_key *key = ca->getRefKey();
-		/* nobody is there to type a password or a PIN */
-		bool usable = key && !key->isPubKey() && !key->isToken() &&
-			key->getOwnPass() != pki_key::ptPrivate;
 		/* Itself, also if another certificate of the CA replaced it;
 		 * and the CAs above: what it signed would not count for a
 		 * renewal either */
 		bool revoked = (above && IssuerState::isRevoked(above,
 						ca->getSerial())) ||
 				DeviceCertificate::issuerRevoked(ca);
-		if (ca->checkDate() && usable && !revoked)
+		if (ca->checkDate() && !revoked &&
+		    IssuerState::signingObstacle(ca).isEmpty())
 			return ca;
 		unavailable(QObject::tr("The CA '%1' is not valid now, it or "
 			"a CA above it is revoked, or its key cannot be used "

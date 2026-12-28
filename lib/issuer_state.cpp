@@ -14,6 +14,7 @@
 #include "index_check.h"
 #include "issuance.h"
 #include "pki_crl.h"
+#include "pki_key.h"
 #include "pki_x509.h"
 #include "sql.h"
 
@@ -586,6 +587,17 @@ void IssuerState::refresh(const pki_x509 *ca)
 		if (num > g->getCrlNumber())
 			memoryCrlNumber(g, n);
 	}
+}
+
+QString IssuerState::signingObstacle(const pki_x509 *ca)
+{
+	pki_key *key = ca->getRefKey();
+	if (!key || key->isPubKey())
+		return "no_private_key";
+	if (key->isToken())
+		return "key_on_token";
+	return key->getOwnPass() == pki_key::ptPrivate ?
+				"key_password_required" : "";
 }
 
 QString IssuerState::issuerId(const pki_x509 *ca)
