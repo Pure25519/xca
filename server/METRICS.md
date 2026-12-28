@@ -14,7 +14,7 @@ It answers from before the database is opened until `server.stop` is written and
 
 | Request | Answer |
 |---|---|
-| `GET /health` | `200 {"status":"ok"}`: the process answers. No database job. |
+| `GET /health` | `200 {"status":"ok"}`: the process answers. No database job. With `"crl":"attention"` while a CA has not the CRL it needs (see [README.md](README.md)). |
 | `GET /ready` | `200 {"status":"ok"}`, or `503 {"status":"not_ready"}` |
 | anything else | `404`, no body is read |
 
@@ -58,6 +58,10 @@ Labels hold ids, serials and fingerprints, never a subject or a name.
 | `xca_certificates_expiring` | gauge | `ca_id`, `within` (`7d`, `30d`) | certificates that expire within 7 or 30 days, without the revoked ones |
 | `xca_certificate_min_expiry_seconds` | gauge | `ca_id` | the shortest remaining lifetime per issuing CA, without expired and revoked certificates; absent if there is no other |
 | `xca_client_crl_expiry_seconds` | gauge | `fingerprint` (of the client CA; if `tls.client_ca` has several certificates of one CA, with the same name and key, only one of them) | seconds until the `nextUpdate` of the CRL in use for a client CA; negative: its clients are refused until a new CRL is loaded |
+| `xca_ca_crl_expiry_seconds` | gauge | `ca_id` | seconds until the `nextUpdate` of the latest CRL of a CA (negative: expired); absent without a CRL |
+| `xca_ca_crl_blocked` | gauge | `ca_id`, `reason` | `1` for a CA without the CRL it needs; `reason` is the error code, `crl_missing` for a CA that never had one. A renewed CA has the label of its oldest generation in the database; the line `crl_not_issued` on stderr names the one that signs |
+| `xca_ca_crl_issue_seconds` | gauge | `ca_id` | the time the last CRL took that this process issued for the CA |
+| `xca_ca_crl_check_age_seconds` | gauge | | seconds since the last check of all CAs; absent before the first one. More than twice `crl.check_interval_s`: the scheduler does not get through |
 | `xca_audit_checkpoint_age_seconds` | gauge | | seconds since the last `audit.checkpoint` entry; absent without one |
 | `xca_http_request_duration_seconds` | histogram | `operation_id` | from the check of the role, after the login entry and the body, to the answer; no value for a 401 |
 | `xca_db_queue_length` | gauge | | jobs waiting for the database worker |

@@ -12,7 +12,8 @@
  *   parsed, encoded or hashed of it is kept, so a scrape only goes over
  *   the list and asks for the issuer and the revocation;
  * - processText() runs on the request thread: request latency per
- *   operation, the time to the nextUpdate of the client CRLs, the DB queue
+ *   operation, the time to the nextUpdate of the client CRLs, what the last
+ *   check of the CRL scheduler found (BTD-355), the DB queue
  *   length and how the worker calls ended.
  * Labels hold ids, serials and fingerprints only, never a subject.
  */
@@ -35,11 +36,13 @@ class pki_x509;
 
 namespace xcaserver {
 
+class CrlScheduler;
 class DbWorker;
 
 class Metrics
 {
 	const MetricsLimits limits;
+	const CrlScheduler &crls;
 
 	/* request latency, one histogram per operation id; any thread */
 	class Histogram
@@ -85,7 +88,8 @@ class Metrics
   public:
 	static const std::vector<double> latencyBuckets;
 
-	explicit Metrics(const MetricsLimits &l) : limits(l)
+	Metrics(const MetricsLimits &l, const CrlScheduler &s) : limits(l),
+		crls(s)
 	{
 	}
 	/* One request of operationId took seconds; any thread */

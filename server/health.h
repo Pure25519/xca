@@ -3,7 +3,9 @@
  * The health listener of xca-server (BTD-163): plain HTTP, loopback unless
  * allow_remote, for container probes that have no client certificate.
  *
- *   GET /health  200 {"status":"ok"}: the process answers; no database job
+ *   GET /health  200 {"status":"ok"}: the process answers; no database job.
+ *                With "crl":"attention" while a CA has not the CRL it needs
+ *                (BTD-355, CrlScheduler::attention())
  *   GET /ready   200 {"status":"ok"} or 503 {"status":"not_ready"}
  *
  * Every other method or path is 404 without a body; all of it is answered
@@ -41,6 +43,7 @@ class Server;
 
 namespace xcaserver {
 
+class CrlScheduler;
 class DbWorker;
 class Limits;
 
@@ -80,7 +83,8 @@ class Readiness
 
 /* The listener with /health, /ready and 404 for the rest, not bound yet */
 std::unique_ptr<httplib::Server> healthServer(Readiness &readiness,
-		DbWorker &worker, const Limits &limits);
+		DbWorker &worker, const Limits &limits,
+		const CrlScheduler &crls);
 
 }
 

@@ -35,6 +35,7 @@
 
 class AuditParams;
 class CrlCheck;
+class crljob;
 class pki_crl;
 class pki_x509;
 class ServiceContext;
@@ -104,6 +105,10 @@ class CrlPolicy
 	int wholeDays() const;
 	/* nextUpdate of a CRL issued at thisUpdate */
 	QDateTime nextUpdate(const QDateTime &thisUpdate) const;
+	/* The job for the next CRL of ca, issued at thisUpdate because of
+	 * trigger, with the default digest or none for a key type without */
+	crljob job(pki_x509 *ca, const QDateTime &thisUpdate,
+			const QString &trigger) const;
 	/* thisUpdate + reissueFraction * (nextUpdate - thisUpdate) */
 	QDateTime reissueAt(const pki_crl *crl) const;
 	bool reissueDue(const pki_crl *crl, const QDateTime &now) const;
