@@ -1,13 +1,15 @@
 /* vi: set sw=4 ts=4:
  *
  * bxc-pki bootstrap (BTD-166, bxc-pki PLAN.md 8.2, Phase 2): CAs,
- * profiles and policies from one file, idempotent, in one transaction.
+ * profiles, policies and enrollment (BTD-356) from one file, idempotent,
+ * in one transaction.
  *
  * The file is read and checked first (bootstrap_reader.cpp), its secret
  * references resolved, then the database is opened (or created) and
  * every object is evaluated: create, keep, update, skip or (--plan
  * only) error. An existing object is found by its bootstrap id through
- * a settings row (rowKey()), never by its name. The run writes the
+ * a settings row (rowKey()), never by its name; aliases and registrations
+ * are found in their own tables. The run writes the
  * audit entry bootstrap.apply first, then every object through the
  * service layer (ProfileStore of BTD-167, createCa() of init,
  * CrlPolicy::store()); any error rolls the whole run back. --plan opens
@@ -27,6 +29,7 @@
 #include "lib/audit.h"
 #include "lib/issuer_state.h"
 #include "lib/database_model.h"
+#include "lib/enrollment.h"
 #include "lib/json_report.h"
 #include "lib/pki_crl.h"
 #include "lib/pki_key.h"
@@ -298,7 +301,8 @@ class Decision
 {
   public:
 	QString kind{}, id{}, pointer{};
-	QString action{};               // create, keep, update, skip, error
+	/* create, keep, update, remove, skip, error */
+	QString action{};
 	QStringList changed{};          // update: the members applied
 	QString reason{};               // skip
 	QJsonObject error{};            // --plan: code and detail
@@ -313,6 +317,13 @@ class Decision
 	CaUrls urls{};                  // after the run
 	bool newUrls{};                 // other than the stored ones
 	bool hasRow{};
+	/* enrollment and registration: index in FileDef::enrollment, -1 if
+	 * the file does not have it (remove), and in its registrations; what
+	 * is stored, for a registration as it will be */
+	int enr{ -1 }, reg{ -1 };
+	Enrollment::Alias alias{};
+	Enrollment::Registration row{};
+	bool newSecret{};               // the row gets that of the file
 };
 
 class Run
@@ -323,11 +334,15 @@ class Run
 	QJsonArray uncheckedList{};
 	QList<QPair<QString, QString> > warningList{};  // code, detail
 	QMap<QString, pki_x509 *> made{};
+	QMap<QString, Passwd> secretAt{};  // by JSON pointer, real run only
+	bool keyChecked{};
 
 	void record(Decision &d, const serviceError &err);
 	bool inFile(const QString &kind, const QString &id) const;
 	bool known(const QString &kind, const QString &id,
 		bool *retired = nullptr) const;
+	void document(const QString &kind, const QString &id,
+			const QString &ptr, bool assigned) const;
 	void references(const CaDef &c) const;
 	void issuedWithFits(const CaDef &c);
 	void evaluateDoc(Decision &d);
@@ -335,8 +350,22 @@ class Run
 	void evaluateUrls(Decision &d);
 	void evaluateNames();
 	QList<pki_x509 *> existingCas() const;
+	const Decision *caDecision(const QString &id) const;
+	void enrollmentCa(const QString &id, const QString &ptr) const;
+	Profile enrollmentProfile(const EnrollmentDef &e, const QString &id,
+			const QString &ptr) const;
+	QByteArray aliasDocument(const EnrollmentDef &e) const;
+	void evaluateAlias(Decision &d);
+	void matchRow(Decision &d, const QList<Enrollment::Registration> &rows,
+		const QMap<qint64, Enrollment::SecretState> &states) const;
+	void evaluateRegistration(Decision &d);
+	void evaluateRegistrations(int enr, const QMap<qint64,
+			Enrollment::SecretState> &states);
+	void evaluateEnrollment();
 	void applyDoc(Decision &d);
 	void applyCa(Decision &d);
+	void applyAlias(Decision &d);
+	void applyRegistration(Decision &d);
 	QJsonObject entry(const Decision &d) const;
 
   public:
@@ -347,6 +376,7 @@ class Run
 	{
 	}
 	QList<SecretField> secrets() const;
+	void resolveSecrets();
 	void evaluate();
 	int count(const QString &action) const;
 	AuditParams auditParams(bool counts) const;
@@ -354,8 +384,8 @@ class Run
 	QJsonObject report() const;
 };
 
-/* The secrets the run uses: the database password(s) and the own key
- * passwords of the CAs that are set up */
+/* The secrets the run uses: the database password(s), the own key passwords
+ * of the CAs and the secrets of the registrations that are set up */
 QList<SecretField> Run::secrets() const
 {
 	QList<SecretField> l;
@@ -365,6 +395,10 @@ QList<SecretField> Run::secrets() const
 	for (const CaDef &c : f.cas)
 		if (c.keyPassword.isSet() && c.skipReason.isEmpty())
 			l << c.keyPassword;
+	for (const EnrollmentDef &e : f.enrollment)
+		for (const RegistrationDef &r : e.registrations)
+			if (e.skipReason.isEmpty())
+				l << r.secret;
 	return l;
 }
 
@@ -379,16 +413,41 @@ serviceError unresolvedReference(const SecretField &s)
 }
 
 /* The real run reads every secret before it opens the database: an
- * unresolvable reference changes nothing */
-void resolveSecrets(const QList<SecretField> &secrets)
+ * unresolvable reference changes nothing, nor does a registration secret
+ * that is too short. The registrations of one name in an alias have one
+ * secret: the MAC of a CMP message is checked before its request tells
+ * which of them is meant */
+void Run::resolveSecrets()
 {
-	for (const SecretField &s : secrets) {
+	for (const SecretField &s : secrets()) {
 		if (s.value.startsWith("op://"))
 			throw unresolvedReference(s);
 		try {
-			PwDialogHeadless::readSource(s.value);
+			secretAt[s.pointer] = PwDialogHeadless::readSource(s.value);
 		} catch (errorEx &err) {
 			throw located(s.pointer, err);
+		}
+	}
+	for (const EnrollmentDef &e : f.enrollment) {
+		QMap<QString, QString> first;
+		for (const RegistrationDef &r : e.registrations) {
+			const QString ptr = r.secret.pointer;
+			if (!e.skipReason.isEmpty())
+				continue;
+			try {
+				Enrollment::checkSecret(secretAt[ptr],
+						e.minSecretLength);
+			} catch (serviceError &err) {
+				throw located(ptr, err);
+			}
+			if (!first.contains(r.name))
+				first[r.name] = ptr;
+			if (secretAt[first[r.name]] != secretAt[ptr])
+				throw atMember(serviceError("invalid_bootstrap_file",
+					QString("%1: %2").arg(ptr, tr("is another "
+					"secret than %1; the registrations of one "
+					"name in an alias share one")
+					.arg(first[r.name]))), ptr);
 		}
 	}
 }
@@ -461,6 +520,7 @@ void Run::evaluate()
 		decisions << d;
 	}
 	evaluateNames();
+	evaluateEnrollment();
 	for (const Decision &d : decisions) {
 		if (!ctx.plan || d.kind != "ca" || d.action == "skip" ||
 		    d.action == "error")
@@ -796,42 +856,44 @@ bool Run::known(const QString &kind, const QString &id, bool *retired) const
  * the code of ProfileStore::assign (document_retired, BTD-232);
  * issued_with only records how the CA was issued, a profile retired since
  * then stays a valid record */
+void Run::document(const QString &kind, const QString &id,
+		const QString &ptr, bool assigned) const
+{
+	bool retired;
+	if (!known(kind, id, &retired))
+		throw atMember(serviceError("unknown_reference",
+			QString("%1: %2").arg(ptr, tr("there is no %1 "
+			"'%2' in the file or the database")
+			.arg(kind, id))), ptr);
+	if (assigned && retired)
+		throw atMember(serviceError("document_retired",
+			QString("%1: %2").arg(ptr, tr("the %1 '%2' "
+			"of the database is retired").arg(kind, id))), ptr);
+	/* assign() and every issuance refuse a stored document with a
+	 * mistake (BTD-347, BTD-374): said by --plan and when nothing
+	 * changes. issued_with only records a name: issuedWithFits()
+	 * warns */
+	if (!assigned || inFile(kind, id))
+		return;
+	try {
+		if (kind == "policy")
+			ProfileStore::policy(id);
+		else
+			ProfileStore::profile(id);
+	} catch (serviceError &err) {
+		throw located(ptr, err);
+	}
+}
+
 void Run::references(const CaDef &c) const
 {
-	auto check = [this](const QString &kind, const QString &id,
-			const QString &ptr, bool assigned) {
-		bool retired;
-		if (!known(kind, id, &retired))
-			throw atMember(serviceError("unknown_reference",
-				QString("%1: %2").arg(ptr, tr("there is no %1 "
-				"'%2' in the file or the database")
-				.arg(kind, id))), ptr);
-		if (assigned && retired)
-			throw atMember(serviceError("document_retired",
-				QString("%1: %2").arg(ptr, tr("the %1 '%2' "
-				"of the database is retired").arg(kind, id))), ptr);
-		/* assign() and every issuance refuse a stored document with a
-		 * mistake (BTD-347, BTD-374): said by --plan and when nothing
-		 * changes. issued_with only records a name: issuedWithFits()
-		 * warns */
-		if (!assigned || inFile(kind, id))
-			return;
-		try {
-			if (kind == "policy")
-				ProfileStore::policy(id);
-			else
-				ProfileStore::profile(id);
-		} catch (serviceError &err) {
-			throw located(ptr, err);
-		}
-	};
 	if (!c.issuedWith.isEmpty())
-		check("profile", c.issuedWith,
+		document("profile", c.issuedWith,
 			jsonMember(c.pointer, "issued_with"), false);
 	for (const auto &k : assignmentKinds) {
 		const QStringList &ids = assignedIn(c, k.first);
 		for (int i = 0; i < ids.size(); i++)
-			check(k.second, ids[i], jsonItem(jsonMember(c.pointer,
+			document(k.second, ids[i], jsonItem(jsonMember(c.pointer,
 				k.first), i), true);
 	}
 }
@@ -880,6 +942,498 @@ void Run::issuedWithFits(const CaDef &c)
 			QString("%1: %2 (%3)").arg(ptr, m.second, m.first));
 }
 
+/* --- enrollment (BTD-356) ------------------------------------------------- */
+
+serviceError refusal(const QString &code, const QString &ptr,
+		const QString &why)
+{
+	return atMember(serviceError(code, QString("%1: %2").arg(ptr, why)), ptr);
+}
+
+QJsonObject jsonOf(const QByteArray &document)
+{
+	return QJsonDocument::fromJson(document).object();
+}
+
+QByteArray documentOf(const QJsonObject &o)
+{
+	return QJsonDocument(o).toJson(QJsonDocument::Compact);
+}
+
+/* The members in which two documents differ */
+QStringList differing(const QJsonObject &a, const QJsonObject &b)
+{
+	QStringList l;
+	QStringList keys = a.keys() + b.keys();
+	keys.removeDuplicates();
+	for (const QString &k : keys)
+		if (!same(a.value(k), b.value(k)))
+			l << k;
+	l.sort();
+	return l;
+}
+
+/* The end of a registration: validity counts from its creation, so that a
+ * second run does not move it */
+QString endOf(const RegistrationDef &r, const QString &created)
+{
+	if (!r.validity.isValid())
+		return QString();
+	QDateTime from = QDateTime::fromString(created, Qt::ISODate);
+	QDateTime end = r.validity.addTo(from);
+	if (!from.isValid() || !end.isValid())
+		throw refusal("bootstrap_conflict", jsonMember(r.pointer,
+			"validity"), tr("the stored creation time '%1' of the "
+			"registration is damaged, its end cannot be computed; "
+			"give it a new secret, which makes a new registration")
+			.arg(created));
+	return AuditLog::rfc3339(end);
+}
+
+const Decision *Run::caDecision(const QString &id) const
+{
+	for (const Decision &d : decisions)
+		if (d.kind == "ca" && d.id == id)
+			return &d;
+	return nullptr;
+}
+
+/* A CA that signs for clients: nobody is there to type a password or a PIN */
+void Run::enrollmentCa(const QString &id, const QString &ptr) const
+{
+	const Decision *d = caDecision(id);
+	if (!d || d->action == "error")
+		throw refusal(d ? d->error["code"].toString() :
+			QString("unknown_reference"), ptr,
+			tr("the CA '%1' is not set up").arg(id));
+	bool own = f.cas[d->ca].keyPassword.isSet();
+	if (d->existing) {
+		pki_key *key = d->existing->getRefKey();
+		if (key && key->isToken())
+			throw refusal("key_on_token", ptr, tr("the key of the CA "
+				"'%1' is on a token, which asks for a PIN: no "
+				"client can enroll there").arg(id));
+		own = key && key->getOwnPass() != pki_key::ptCommon;
+	}
+	if (own)
+		throw refusal("key_password_required", ptr, tr("the key of the "
+			"CA '%1' has a password of its own, which nobody types "
+			"in xca-server: no client can enroll there").arg(id));
+}
+
+/* The profile of an alias or a registration: it signs requests and every CA
+ * of the alias has it, as the file leaves the CAs */
+Profile Run::enrollmentProfile(const EnrollmentDef &e, const QString &id,
+		const QString &ptr) const
+{
+	Profile p;
+	document("profile", id, ptr, true);
+	try {
+		p = inFile("profile", id) ? Profile() : ProfileStore::profile(id);
+		for (const DocDef &doc : f.docs)
+			if (doc.kind == "profile" && doc.id == id)
+				p = Profile::fromJson(doc.doc);
+	} catch (serviceError &err) {
+		throw located(ptr, err);
+	}
+	if (p.keySource != "csr")
+		throw refusal("profile_key_source", ptr, tr("the profile '%1' "
+			"signs no certificate signing request").arg(id));
+	for (const auto &c : e.cas()) {
+		const Decision *d = caDecision(c.first);
+		QStringList has = f.cas[d->ca].profiles;
+		if (d->existing) {
+			for (const QString &a : ProfileStore::assigned(
+						d->existing, "profile"))
+				if (!d->unassign.value("profile").contains(a))
+					has << a;
+		}
+		if (!has.contains(id))
+			throw refusal("profile_not_assigned", ptr, tr("the "
+				"profile '%1' is not assigned to the CA '%2'")
+				.arg(id, c.first));
+	}
+	return p;
+}
+
+/* As it is stored: the CAs by their issuer id. A CA that this run makes has
+ * none before */
+QByteArray Run::aliasDocument(const EnrollmentDef &e) const
+{
+	auto issuer = [this](const QString &id) -> QJsonValue {
+		const Decision *d = caDecision(id);
+		return d && d->existing ? IssuerState::issuerId(d->existing) :
+				QString("new CA ") + id;
+	};
+	QJsonObject doc = e.doc;
+	if (e.ca.isObject()) {
+		QJsonObject map = e.ca.toObject();
+		for (const QString &type : map.keys())
+			map[type] = issuer(map[type].toString());
+		doc["ca"] = map;
+	} else {
+		doc["ca"] = issuer(e.ca.toString());
+	}
+	if (!e.trustedCas.isEmpty()) {
+		QJsonArray cas;
+		for (const QString &id : e.trustedCas)
+			cas << issuer(id);
+		doc["trusted_client_cas"] = cas;
+	}
+	return documentOf(doc);
+}
+
+void Run::evaluateAlias(Decision &d)
+{
+	const EnrollmentDef &e = f.enrollment[d.enr];
+	if (!e.skipReason.isEmpty()) {
+		/* it must not go on under rules the file no longer has */
+		d.reason = e.skipReason;
+		d.action = d.hasRow && d.alias.enabled ? "update" : "skip";
+		if (d.action == "update")
+			d.changed << "enabled";
+		return;
+	}
+	for (const auto &c : e.cas())
+		enrollmentCa(c.first, c.second);
+	enrollmentProfile(e, e.profile, jsonMember(e.pointer, "profile"));
+	if (!e.trustedCas.isEmpty())
+		warningList << qMakePair(QString("trusted_client_cas_unused"),
+			tr("%1: stored, but without effect yet: a certificate of "
+			"another CA does not log in").arg(jsonMember(e.pointer,
+				"trusted_client_cas")));
+	if (e.auth == "tls-client-cert")
+		warningList << qMakePair(QString("no_first_certificate"),
+			tr("%1: a client certificate only renews itself yet: "
+			"this alias issues no first certificate").arg(
+				jsonMember(e.pointer, "auth")));
+	if (!d.hasRow) {
+		d.action = "create";
+		return;
+	}
+	d.changed = differing(jsonOf(d.alias.document),
+				jsonOf(aliasDocument(e)));
+	if (d.alias.enabled != e.enabled)
+		d.changed << "enabled";
+	d.action = d.changed.isEmpty() ? "keep" : "update";
+}
+
+/* The stored row a line of the file means: one with its identity and its
+ * secret, in use or retired. One that is retired comes back with its use
+ * count, so that removing a line and adding it again is no way around
+ * reusable false. No row: a new registration */
+void Run::matchRow(Decision &d, const QList<Enrollment::Registration> &rows,
+		const QMap<qint64, Enrollment::SecretState> &states) const
+{
+	const RegistrationDef &r = f.enrollment[d.enr].registrations[d.reg];
+	const QString id = registrationIdentity(r.name, r.doc);
+	/* in use or retired, by what is known of the secret */
+	QMap<int, Enrollment::Registration> active, retired;
+	for (const Enrollment::Registration &row : rows) {
+		if (registrationIdentity(row.name, jsonOf(row.document)) != id)
+			continue;
+		if (ctx.plan && !row.retired)
+			active[Enrollment::sameSecret] = row;
+		else if (!ctx.plan)
+			(row.retired ? retired : active)[states.value(row.id,
+				Enrollment::unreadableSecret)] = row;
+	}
+	auto take = [&d](const Enrollment::Registration &row, bool repair) {
+		d.row = row;
+		d.hasRow = true;
+		if (row.retired)
+			d.changed << "retired";
+		if (repair)
+			d.changed << "secret_unreadable";
+		d.newSecret = repair;
+	};
+	if (active.contains(Enrollment::sameSecret))
+		take(active[Enrollment::sameSecret], false);
+	else if (retired.contains(Enrollment::sameSecret))
+		take(retired[Enrollment::sameSecret], false);
+	else if (active.contains(Enrollment::unreadableSecret))
+		take(active[Enrollment::unreadableSecret], true);
+	/* nobody can tell whether the secret is the same: taken as such, or
+	 * a used registration would be new again */
+	else if (retired.contains(Enrollment::unreadableSecret) &&
+		 !active.contains(Enrollment::otherSecret) &&
+		 !retired.contains(Enrollment::otherSecret))
+		take(retired[Enrollment::unreadableSecret], true);
+}
+
+void Run::evaluateRegistration(Decision &d)
+{
+	const EnrollmentDef &e = f.enrollment[d.enr];
+	const RegistrationDef &r = e.registrations[d.reg];
+	const RegistrationRules &rules = r.rules;
+	const QString own = rules.profile.isEmpty() ? e.profile : rules.profile;
+	Profile p = enrollmentProfile(e, own, rules.profile.isEmpty() ?
+			jsonMember(e.pointer, "profile") :
+			jsonMember(r.pointer, "profile"));
+
+	Registration values;
+	values.applicationUri = rules.applicationUri;
+	values.organization = rules.organization;
+	values.userName = rules.user;
+	values.httpsHost = rules.httpsHost;
+	try {
+		p.checkRegistration(values, rules.uriPattern.ok());
+	} catch (serviceError &err) {
+		QString field = err.details["field"].toString();
+		throw located(field.isEmpty() ? r.pointer :
+				jsonMember(r.pointer, field), err);
+	}
+	if (r.doc.contains("application_uri") && !p.uriFromRegistration())
+		throw refusal("profile_registration_invalid", jsonMember(
+			r.pointer, "application_uri"), tr("the profile '%1' "
+			"allows no URI: no request would ever fit")
+			.arg(own));
+	for (const QString &m : p.unusedValues(values))
+		warningList << qMakePair(QString("profile_option_unused"),
+			tr("%1: the profile '%2' puts it into no certificate; a "
+			"request must agree with it all the same").arg(
+				jsonMember(r.pointer, m), own));
+	for (const QString &name : rules.broad)
+		warningList << qMakePair(QString("registration_pattern_broad"),
+			tr("%1: the pattern '%2' of the registration '%3' of the "
+			"alias %4 matches every name of its kind: whoever has "
+			"this secret gets a certificate for every such name")
+			.arg(jsonMember(r.pointer, "allowed_names"), name,
+				r.name, e.id()));
+
+	if (!d.hasRow) {
+		d.action = "create";
+		d.row.document = documentOf(r.doc);
+		return;
+	}
+	QString end = endOf(r, d.row.created);
+	d.changed << differing(jsonOf(d.row.document), r.doc);
+	if (end != d.row.notAfter)
+		d.changed << "validity";
+	bool back = d.row.retired;
+	d.row.retired = false;
+	d.row.document = documentOf(r.doc);
+	d.row.notAfter = end;
+	d.action = d.changed.isEmpty() ? "keep" : "update";
+	if (!back && !d.newSecret)
+		return;
+	auto warn = [&](const char *code, const QString &why) {
+		warningList << qMakePair(QString(code), tr("%1: the registration "
+			"'%2' of the alias %3 (id %4) %5").arg(r.pointer, r.name,
+			e.id()).arg(d.row.id).arg(why));
+	};
+	if (back && d.newSecret)
+		warn("registration_secret_unknown", tr("was removed and is back "
+			"with its use count, although its old secret cannot be "
+			"read and may have been another one; a new secret makes "
+			"a new registration"));
+	if (!rules.reusable && d.row.uses > 0)
+		warn("registration_used", tr("was used already and is not "
+			"reusable; a new secret makes a new registration"));
+	if (!end.isEmpty() && QDateTime::fromString(end, Qt::ISODate) <
+			QDateTime::currentDateTimeUtc())
+		warn("registration_expired", tr("ended at %1").arg(end));
+}
+
+void Run::evaluateRegistrations(int enr, const QMap<qint64,
+		Enrollment::SecretState> &states)
+{
+	const EnrollmentDef &e = f.enrollment[enr];
+	QList<Enrollment::Registration> rows;
+	if (dbOpen)
+		rows = Enrollment::registrations(e.protocol, e.label);
+	QList<qint64> taken;
+	QList<Profile> profiles;
+	for (int i = 0; i < e.registrations.size(); i++) {
+		const RegistrationDef &r = e.registrations[i];
+		Decision d;
+		d.kind = "registration";
+		d.id = e.id() + "/" + r.name;
+		d.pointer = r.pointer;
+		d.enr = enr;
+		d.reg = i;
+		d.row.protocol = e.protocol;
+		d.row.label = e.label;
+		d.row.name = r.name;
+		matchRow(d, rows, states);
+		if (d.hasRow)
+			taken << d.row.id;
+		try {
+			evaluateRegistration(d);
+		} catch (serviceError &err) {
+			record(d, err);
+		}
+		decisions << d;
+		if (ctx.plan && dbOpen)
+			uncheckedList << unchecked("registration:" + d.id, tr(
+				"whether the secret changed, which makes a new "
+				"registration, and whether a removed one comes "
+				"back with its use count"));
+	}
+	for (int i = 1; i < e.registrations.size(); i++) {
+		for (int k = 0; k < i; k++) {
+			const RegistrationDef &a = e.registrations[i],
+					&b = e.registrations[k];
+			if (a.name != b.name)
+				continue;
+			try {
+				Profile p = enrollmentProfile(e, a.rules.profile
+					.isEmpty() ? e.profile : a.rules.profile,
+					a.pointer);
+				Profile q = enrollmentProfile(e, b.rules.profile
+					.isEmpty() ? e.profile : b.rules.profile,
+					b.pointer);
+				if (!a.rules.overlaps(p, b.rules, q))
+					continue;
+			} catch (serviceError &) {
+				continue;       // an error of the registration
+			}
+			warningList << qMakePair(QString("registration_overlap"),
+				tr("%1: one request can fit this registration "
+				"and %2; it is refused then "
+				"(registration_ambiguous)")
+				.arg(a.pointer, b.pointer));
+		}
+	}
+	for (const Enrollment::Registration &row : rows) {
+		if (row.retired || taken.contains(row.id))
+			continue;
+		Decision d;
+		d.kind = "registration";
+		d.id = e.id() + "/" + row.name;
+		d.pointer = e.pointer;
+		d.action = "remove";
+		d.row = row;
+		decisions << d;
+	}
+}
+
+/* The tables are the state. Access ends with its line in the file: what is
+ * stored and not in the file is disabled or retired. A file without the
+ * section leaves everything as it is */
+void Run::evaluateEnrollment()
+{
+	if (!f.hasEnrollment)
+		return;
+	QMap<QString, Enrollment::Alias> stored;
+	QMap<qint64, Enrollment::SecretState> states;
+	if (dbOpen)
+		for (const Enrollment::Alias &a : Enrollment::aliases())
+			stored[a.protocol + ":" + a.label] = a;
+	if (dbOpen && !ctx.plan) {
+		QList<Enrollment::Presented> given;
+		QStringList seen;
+		for (const EnrollmentDef &e : f.enrollment) {
+			for (const RegistrationDef &r : e.registrations) {
+				QString login = e.id() + "/" + r.name;
+				if (!e.skipReason.isEmpty() ||
+				    seen.contains(login))
+					continue;
+				seen << login;
+				given << Enrollment::Presented { e.protocol,
+					e.label, r.name,
+					secretAt[r.secret.pointer] };
+			}
+		}
+		states = Enrollment::compare(given);
+	}
+	for (int i = 0; i < f.enrollment.size(); i++) {
+		const EnrollmentDef &e = f.enrollment[i];
+		Decision d;
+		d.kind = "enrollment";
+		d.id = e.id();
+		d.pointer = e.pointer;
+		d.enr = i;
+		d.hasRow = stored.contains(d.id);
+		d.alias = stored.take(d.id);
+		d.alias.protocol = e.protocol;
+		d.alias.label = e.label;
+		try {
+			evaluateAlias(d);
+		} catch (serviceError &err) {
+			record(d, err);
+		}
+		decisions << d;
+		if (e.skipReason.isEmpty() && d.action != "error")
+			evaluateRegistrations(i, states);
+	}
+	for (const Enrollment::Alias &a : stored) {
+		QList<Decision> gone;
+		for (const Enrollment::Registration &row :
+				Enrollment::registrations(a.protocol, a.label)) {
+			Decision d;
+			d.kind = "registration";
+			d.id = a.protocol + ":" + a.label + "/" + row.name;
+			d.pointer = "/enrollment";
+			d.action = "remove";
+			d.row = row;
+			if (!row.retired)
+				gone << d;
+		}
+		if (!a.enabled && gone.isEmpty())
+			continue;
+		Decision d;
+		d.kind = "enrollment";
+		d.id = a.protocol + ":" + a.label;
+		d.pointer = "/enrollment";
+		d.action = "remove";
+		d.alias = a;
+		decisions << d;
+		decisions << gone;
+	}
+}
+
+void Run::applyAlias(Decision &d)
+{
+	if (d.action == "skip" || d.action == "keep")
+		return;
+	ctx.step = tr("enrollment alias '%1'").arg(d.id);
+	if (d.action == "remove") {
+		Enrollment::store(ctx.svc, d.alias, true);
+		d.alias.enabled = false;
+		return;
+	}
+	const EnrollmentDef &e = f.enrollment[d.enr];
+	if (e.skipReason.isEmpty()) {
+		/* now every CA of the file has its certificate */
+		d.alias.document = aliasDocument(e);
+		d.alias.enabled = e.enabled;
+	} else {
+		d.alias.enabled = false;
+	}
+	Enrollment::store(ctx.svc, d.alias);
+}
+
+void Run::applyRegistration(Decision &d)
+{
+	if (d.action == "keep")
+		return;
+	ctx.step = tr("registration '%1'").arg(d.id);
+	if (d.action == "remove") {
+		d.row.retired = true;
+		Enrollment::update(ctx.svc, d.row);
+		return;
+	}
+	const EnrollmentDef &e = f.enrollment[d.enr];
+	const RegistrationDef &r = e.registrations[d.reg];
+	const Passwd &secret = secretAt[r.secret.pointer];
+	if (!keyChecked && Enrollment::replaceLostKey(ctx.svc))
+		warningList << qMakePair(QString("enrollment_key_replaced"),
+			tr("the key of the registration secrets did not open with "
+			"the database password (another program changed the "
+			"password) and was replaced: the secrets of this file "
+			"are stored again, every other one is lost"));
+	keyChecked = true;
+	if (d.action == "update") {
+		Enrollment::update(ctx.svc, d.row,
+				d.newSecret ? &secret : nullptr);
+		return;
+	}
+	d.row.created = AuditLog::rfc3339(QDateTime::currentDateTimeUtc());
+	d.row.notAfter = endOf(r, d.row.created);
+	d.row.id = Enrollment::add(ctx.svc, d.row, secret, e.minSecretLength);
+}
+
 int Run::count(const QString &action) const
 {
 	int n = 0;
@@ -898,6 +1452,7 @@ AuditParams Run::auditParams(bool counts) const
 		p.set("created", count("create"));
 		p.set("kept", count("keep"));
 		p.set("updated", count("update"));
+		p.set("removed", count("remove"));
 		p.set("skipped", (int)f.skipped.size());
 	}
 	return p;
@@ -913,6 +1468,10 @@ void Run::apply(const AuditParams &params)
 			try {
 				if (d.kind == "ca")
 					applyCa(d);
+				else if (d.kind == "enrollment")
+					applyAlias(d);
+				else if (d.kind == "registration")
+					applyRegistration(d);
 				else
 					applyDoc(d);
 			} catch (errorEx &err) {
@@ -1096,6 +1655,32 @@ QJsonObject Run::entry(const Decision &d) const
 		e["error"] = d.error;
 	if (d.kind == "secret")
 		return e;
+	auto orNull = [](const QString &s) {
+		return s.isEmpty() ? QJsonValue() : QJsonValue(s);
+	};
+	if (d.kind == "enrollment") {
+		e["type"] = d.kind;
+		e["protocol"] = d.alias.protocol;
+		e["name"] = d.alias.label;
+		e["enabled"] = d.action == "remove" ||
+			d.action == "skip" || !d.reason.isEmpty() ? false :
+			f.enrollment[d.enr].enabled;
+		if (d.enr < 0)
+			return e;
+		e["ca"] = f.enrollment[d.enr].ca;
+		e["profile"] = f.enrollment[d.enr].profile;
+		return e;
+	}
+	if (d.kind == "registration") {
+		e["type"] = d.kind;
+		e["protocol"] = d.row.protocol;
+		e["alias"] = d.row.label;
+		e["name"] = d.row.name;
+		e["id"] = d.row.id ? QJsonValue(d.row.id) : QJsonValue();
+		e["uses"] = d.row.uses;
+		e["not_after"] = orNull(d.row.notAfter);
+		return e;
+	}
 	if (d.kind != "ca") {
 		const DocDef &doc = f.docs[d.doc];
 		e["type"] = doc.kind;
@@ -1160,6 +1745,7 @@ QJsonObject Run::report() const
 	counts["created"] = count("create");
 	counts["kept"] = count("keep");
 	counts["updated"] = count("update");
+	counts["removed"] = count("remove");
 	counts["skipped"] = (int)f.skipped.size();
 	int errors = 0;
 	for (const Decision &d : decisions)
@@ -1214,7 +1800,7 @@ void cmdBootstrap(CommandContext &ctx)
 		h->setSource(pass_info::DatabasePassword, QString());
 		h->setSource(pass_info::KeyPassword, QString());
 	} else {
-		resolveSecrets(run.secrets());
+		run.resolveSecrets();
 		if (!o.has("password") && dbPw.isSet()) {
 			h->setSource(pass_info::DatabasePassword, dbPw.value);
 			h->setSource(pass_info::KeyPassword, dbPw.value);
@@ -1264,24 +1850,26 @@ void registerBootstrapCommand(Registry &r)
 {
 	Command c;
 	c.name = "bootstrap";
-	c.summary = QObject::tr("set up CAs, profiles and policies from a "
-				"bootstrap file (idempotent)");
+	c.summary = QObject::tr("set up CAs, profiles, policies and enrollment "
+				"from a bootstrap file (idempotent)");
 	c.description = QObject::tr(
 		"  The file (urn:bxc-pki:schema:bootstrap:v1) is checked "
-		"first; an error names its\n  JSON pointer. Phase 2 sets up "
-		"database, cas, profiles and policies; server,\n  roles, "
-		"enrollment, ocsp, publishers, rollover and parent "
+		"first; an error names its\n  JSON pointer. It sets up "
+		"database, cas, profiles, policies and enrollment;\n  server, "
+		"roles, ocsp, publishers, rollover and parent "
 		"\"external\" are\n  reported as skipped. Objects are found "
 		"by their bootstrap id: a second run\n  keeps them; changed "
 		"CRL settings, URLs, profiles, policies and the profiles and "
 		"policies\n  assigned to a CA are updates, a change that "
 		"needs a new CA certificate\n  (issued_with included) is "
-		"bootstrap_conflict. One transaction: all or nothing.\n  "
+		"bootstrap_conflict. An enrollment alias\n  or registration "
+		"the file no longer has is removed; a file without the member\n"
+		"  enrollment leaves them. One transaction: all or nothing.\n  "
 		"Secrets only as env: or file: references (op:// is "
 		"resolved outside\n  with op run or op inject). --db "
 		"replaces the file's database, --password its\n  password. "
 		"--plan opens the database without its password, writes "
-		"nothing and\n  lists create/keep/update/skip/error per "
+		"nothing and\n  lists create/keep/update/remove/skip/error per "
 		"object and what it could not check.");
 	c.options = QList<OptionSpec> {
 		opt("file", OptionSpec::string, "<file>", QObject::tr(

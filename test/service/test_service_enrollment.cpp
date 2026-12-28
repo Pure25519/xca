@@ -133,6 +133,12 @@ class test_service_enrollment : public ServiceTestCase
 	void keyIsWiped();
 	void deletedCertificateKeepsItsRow();
 	void auditEntries();
+	void compareSecrets();
+	void repairWithItsSecret();
+	void replaceLostKey();
+	void givenCreation();
+	void removedAlias();
+	void broadPatternIsAudited();
 };
 
 /* Replaces service.xdb with a dump (data/README.md) */
@@ -921,6 +927,157 @@ void test_service_enrollment::auditEntries()
 		<< "retired" << "" << "retired");
 	AuditVerifyResult v = AuditLog::verify();
 	QVERIFY2(v.ok(), v.toJson().constData());
+}
+
+/* --- for bootstrap */
+
+void test_service_enrollment::compareSecrets()
+{
+	typedef QMap<qint64, Enrollment::SecretState> States;
+	auto states = [](const char *secret) {
+		return Enrollment::compare({ { "est", "opcua", "idial",
+			Passwd(secret) } });
+	};
+	QCOMPARE(states(secretA), States());
+	Enrollment::Registration r = reg("idial");
+	r.id = add(r, Passwd(secretA));
+	add(reg("idial"), Passwd(secretB));
+	add(reg("other"), Passwd(secretA));
+	r.retired = true;
+	Enrollment::update(ctx, r);
+	Enrollment::Registration old = reg("idial");
+	old.notAfter = "2001-01-01T00:00:00Z";
+	add(old, Passwd(secretA));
+	const States all {
+		{ 1, Enrollment::sameSecret }, { 2, Enrollment::otherSecret },
+		{ 4, Enrollment::sameSecret } };
+	QCOMPARE(states(secretA), all);
+	QCOMPARE(exec("UPDATE enroll_registrations SET document='{}' "
+		"WHERE id=2"), QString());
+	QCOMPARE(states(secretB)[2], Enrollment::unreadableSecret);
+	QCOMPARE(states(secretB)[1], Enrollment::otherSecret);
+	QCOMPARE(exec("DELETE FROM enroll_keys"), QString());
+	const States none {
+		{ 1, Enrollment::unreadableSecret },
+		{ 2, Enrollment::unreadableSecret },
+		{ 4, Enrollment::unreadableSecret } };
+	QCOMPARE(states(secretA), none);
+}
+
+/* A row that was changed by hand gets the secret of the file; one that can
+ * be read never changes its secret, or its use count would go with it */
+void test_service_enrollment::repairWithItsSecret()
+{
+	Enrollment::Registration r = reg("idial");
+	r.id = add(r, Passwd(secretA));
+	const Passwd a(secretA), b(secretB);
+	QCOMPARE(code([&]() { Enrollment::update(ctx, r, &b); }),
+		QString("invalid_enrollment"));
+	Enrollment::update(ctx, r, &a);
+	QCOMPARE(exec("UPDATE enroll_registrations SET uses=3, document="
+		"'{\"uri\":\"urn:evil\"}'"), QString());
+	QCOMPARE(login("idial", secretA), QList<qint64>());
+	Enrollment::update(ctx, r, &b);
+	QCOMPARE(login("idial", secretA), QList<qint64>());
+	QCOMPARE(login("idial", secretB), QList<qint64>() << r.id);
+	QCOMPARE(Enrollment::registrations("est", "opcua")[0].uses, 3LL);
+	QCOMPARE(Enrollment::registrations("est", "opcua")[0].document,
+		r.document);
+	QCOMPARE(AuditLog::entries().last().params.value("changed").toString(),
+		QString("document,secret"));
+	/* without the key it stays as it is */
+	QCOMPARE(exec("DELETE FROM enroll_keys"), QString());
+	QCOMPARE(code([&]() { Enrollment::update(ctx, r, &b); }),
+		QString("enrollment_unavailable"));
+}
+
+void test_service_enrollment::replaceLostKey()
+{
+	auto replaced = []() {
+		int n = 0;
+		for (const AuditEntry &e : AuditLog::entries())
+			n += e.action == "enrollment.key_replace";
+		return n;
+	};
+	/* the first key is no replacement */
+	QVERIFY(!Enrollment::replaceLostKey(ctx));
+	QCOMPARE(value("SELECT count(*) FROM enroll_keys"), QString("1"));
+	Enrollment::Registration r = reg("idial");
+	r.id = add(r, Passwd(secretA));
+	QString wrapped = value("SELECT wrapped FROM enroll_keys");
+	QVERIFY(!Enrollment::replaceLostKey(ctx));
+	QCOMPARE(value("SELECT wrapped FROM enroll_keys"), wrapped);
+	QCOMPARE(login("idial", secretA), QList<qint64>() << r.id);
+	QCOMPARE(replaced(), 0);
+	/* the password was changed by another program */
+	const char next[] = "Another-Password-356";
+	Database.model<db_key>()->changeDatabasePassword(Passwd(next));
+	QCOMPARE(exec("UPDATE enroll_keys SET wrapped='" + wrapped + "'"),
+		QString());
+	Database.close();
+	pwdialog->expect(next);
+	Database.open(dbFile);
+	QCOMPARE(code([&]() { login("idial", secretA); }),
+		QString("enrollment_unavailable"));
+	QVERIFY(Enrollment::replaceLostKey(ctx));
+	QCOMPARE(replaced(), 1);
+	QCOMPARE(value("SELECT count(*) FROM enroll_keys"), QString("1"));
+	QCOMPARE(login("idial", secretA), QList<qint64>());
+	const Passwd a(secretA);
+	Enrollment::update(ctx, r, &a);
+	QCOMPARE(login("idial", secretA), QList<qint64>() << r.id);
+	AuditVerifyResult v = AuditLog::verify();
+	QVERIFY2(v.ok(), v.toJson().constData());
+}
+
+/* The end is computed from the creation: both come from the caller */
+void test_service_enrollment::givenCreation()
+{
+	Enrollment::Registration r = reg("idial");
+	r.created = "2026-01-02T03:04:05Z";
+	r.id = add(r, Passwd(secretA));
+	QCOMPARE(Enrollment::registrations("est", "opcua")[0].created,
+		r.created);
+	r.created = "yesterday";
+	QCOMPARE(code([&]() { add(r, Passwd(secretA)); }),
+		QString("invalid_enrollment"));
+}
+
+void test_service_enrollment::removedAlias()
+{
+	Enrollment::Alias a;
+	a.protocol = "est";
+	a.label = "opcua";
+	a.document = "{}";
+	Enrollment::store(ctx, a);
+	Enrollment::store(ctx, a, true);
+	QCOMPARE(Enrollment::aliases().size(), 1);
+	QVERIFY(!Enrollment::aliases()[0].enabled);
+	AuditEntry e = AuditLog::entries().last();
+	QCOMPARE(e.action, QString("enrollment.alias_remove"));
+	QCOMPARE(e.params.value("changed").toString(), QString("enabled"));
+}
+
+/* Whoever has the secret gets every name: the log says so when the row is
+ * written, and no longer when it is retired */
+void test_service_enrollment::broadPatternIsAudited()
+{
+	auto last = [](const char *key) {
+		return AuditLog::entries().last().params.value(key).toString();
+	};
+	Enrollment::Registration r = reg("idial", "{\"allowed_names\":"
+		"[\"*\",\"plc\",\"0.0.0.0/0\",\"*\"]}");
+	r.id = add(r, Passwd(secretA));
+	QCOMPARE(last("warning"), QString("registration_pattern_broad"));
+	QCOMPARE(last("broad_patterns"), QString("* 0.0.0.0/0"));
+	r.document = "{\"allowed_names\":[\"::/0\"]}";
+	Enrollment::update(ctx, r);
+	QCOMPARE(last("broad_patterns"), QString("::/0"));
+	r.retired = true;
+	Enrollment::update(ctx, r);
+	QCOMPARE(last("warning"), QString());
+	add(reg("plain", "{\"allowed_names\":[\"plc\"]}"), Passwd(secretA));
+	QCOMPARE(last("warning"), QString());
 }
 
 XCA_SERVICE_TEST_MAIN(test_service_enrollment)

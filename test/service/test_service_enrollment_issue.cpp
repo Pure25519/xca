@@ -118,6 +118,8 @@ class test_service_enrollment_issue : public ServiceTestCase
 	void values_data();
 	void values();
 	void exactBytesOfThePattern();
+	void overlaps_data();
+	void overlaps();
 	void applicationAndWebWithOneLogin();
 	void secondRowOfTheName();
 	void rowOfTheHost();
@@ -468,6 +470,70 @@ void test_service_enrollment_issue::values()
 		QCOMPARE(EnrollmentNames::of(last.cert->getCert()).uris,
 			QStringList("urn:bxc:lab:plc10"));
 	QVERIFY(AuditLog::verify().ok());
+}
+
+/* Whether one request can fit two registrations: bootstrap warns of it */
+void test_service_enrollment_issue::overlaps_data()
+{
+	QTest::addColumn<QString>("profiles");
+	QTest::addColumn<QString>("a");
+	QTest::addColumn<QString>("b");
+	QTest::addColumn<bool>("both");
+	auto uri = [](const char *u) {
+		return QString("{\"application_uri\":\"%1\"}").arg(u);
+	};
+	auto pattern = [](const char *u) {
+		return QString("{\"application_uri\":{\"pattern\":\"%1\"}}")
+			.arg(u);
+	};
+	const QString server("opcua-server opcua-server");
+	QTest::newRow("two URIs") << server << uri("urn:a") << uri("urn:b")
+		<< false;
+	QTest::newRow("URI in its pattern") << server << uri("urn:lab:a")
+		<< pattern("urn:lab:*") << true;
+	QTest::newRow("URI beside the pattern") << server << uri("urn:a")
+		<< pattern("urn:lab:*") << false;
+	QTest::newRow("two patterns") << server << pattern("urn:lab:*")
+		<< pattern("urn:lab:plc*") << true;
+	QTest::newRow("two prefixes") << server << pattern("urn:lab:*")
+		<< pattern("urn:hall:*") << false;
+	/* a user has no URI, the server needs one */
+	QTest::newRow("server and user") << "opcua-server opcua-user"
+		<< pattern("urn:lab:*") << "{\"user\":\"op\"}" << false;
+	const QString user("opcua-user opcua-user");
+	QTest::newRow("two users") << user << "{\"user\":\"a\"}"
+		<< "{\"user\":\"b\"}" << false;
+	QTest::newRow("one user, two organizations") << user
+		<< "{\"user\":\"a\",\"organization\":\"X\"}"
+		<< "{\"user\":\"a\",\"organization\":\"Y\"}" << false;
+	QTest::newRow("one user, one without organization") << user
+		<< "{\"user\":\"a\",\"organization\":\"X\"}"
+		<< "{\"user\":\"a\"}" << true;
+	const QString https("opcua-https opcua-https");
+	QTest::newRow("two hosts") << https << "{\"https_host\":\"a.example\"}"
+		<< "{\"https_host\":\"b.example\"}" << false;
+	QTest::newRow("one host") << https << "{\"https_host\":\"a.example\"}"
+		<< "{\"https_host\":\"A.example\"}" << true;
+	/* the names are checked after the registration was found */
+	QTest::newRow("only other names") << "tls-server-web tls-server-web"
+		<< "{\"allowed_names\":[\"a.example\"]}"
+		<< "{\"allowed_names\":[\"b.example\"]}" << true;
+}
+
+void test_service_enrollment_issue::overlaps()
+{
+	QFETCH(QString, profiles);
+	QFETCH(QString, a);
+	QFETCH(QString, b);
+	QFETCH(bool, both);
+	auto profile = [&](int n) {
+		return Profile::fromFile(QString(SERVICE_TEST_DATA
+			"/profiles/%1.json").arg(profiles.section(' ', n, n)));
+	};
+	RegistrationRules first = RegistrationRules::fromJson(a.toUtf8()),
+			second = RegistrationRules::fromJson(b.toUtf8());
+	QCOMPARE(first.overlaps(profile(0), second, profile(1)), both);
+	QCOMPARE(second.overlaps(profile(1), first, profile(0)), both);
 }
 
 /* The pattern is compared in the normal form, the certificate gets what the

@@ -295,8 +295,8 @@ QString ResultCollector::text() const
 }
 
 /* bootstrap (BTD-166): the counts, one line per object (kind, bootstrap
- * id, action, database id: the item id of a CA, the version of a profile
- * or policy; "-" while there is none), the skipped elements and, with
+ * id, action, database id: the item id of a CA, the id of a registration,
+ * the version of a profile or policy; "-" while there is none), the skipped elements and, with
  * --plan, the unchecked steps */
 QString ResultCollector::bootstrapText(const QJsonObject &b)
 {
@@ -306,17 +306,19 @@ QString ResultCollector::bootstrapText(const QJsonObject &b)
 	};
 	QJsonObject c = b["counts"].toObject();
 	QString s = QObject::tr("bootstrap %1: created %2, kept %3, updated "
-		"%4, skipped %5, errors %6\n").arg(b["file"].toString())
+		"%4, removed %5, skipped %6, errors %7\n")
+		.arg(b["file"].toString())
 		.arg(text(c["created"]), text(c["kept"]), text(c["updated"]),
-			text(c["skipped"]), text(c["errors"]));
+			text(c["removed"]), text(c["skipped"]),
+			text(c["errors"]));
 	for (const QJsonValue &v : b["entries"].toArray()) {
 		QJsonObject e = v.toObject();
 		QString kind = e["kind"].toString();
 		s += QString("%1 %2: %3").arg(kind, e["bootstrap_id"].toString(),
 				e["action"].toString());
-		if (kind == "ca")
+		if (kind == "ca" || kind == "registration")
 			s += QObject::tr(", id %1").arg(text(e["id"]));
-		else if (kind != "secret")
+		else if (kind != "secret" && kind != "enrollment")
 			s += QObject::tr(", version %1").arg(text(e["version"]));
 		QStringList changed;
 		for (const QJsonValue &m : e["changed"].toArray())

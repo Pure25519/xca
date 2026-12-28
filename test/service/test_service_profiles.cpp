@@ -70,6 +70,7 @@ class test_service_profiles : public ServiceTestCase
 	void requestedValidity_data();
 	void requestedValidity();
 	void unusedValues();
+	void checkRegistration();
 	void corpus_data();
 	void corpus();
 	void keygen_data();
@@ -703,6 +704,42 @@ void test_service_profiles::unusedValues()
 		QCOMPARE(p.unusedValues(all).join(","), i.value());
 		QVERIFY(p.unusedValues(Registration()).isEmpty());
 	}
+}
+
+/* What bootstrap refuses before a device asks (BTD-356) */
+void test_service_profiles::checkRegistration()
+{
+	auto check = [](const char *profile, const QStringList &values,
+			bool pattern = false) {
+		Profile p = Profile::fromFile(QString(SERVICE_TEST_DATA
+				"/profiles/%1.json").arg(profile));
+		try {
+			p.checkRegistration(regOf(values), pattern);
+		} catch (serviceError &err) {
+			return err.code + " " + err.details["field"].toString();
+		}
+		return QString();
+	};
+	QCOMPARE(check("tls-server-web", {}), QString());
+	QCOMPARE(check("opcua-server", {}),
+		QString("profile_registration_uri application_uri"));
+	QCOMPARE(check("opcua-server", {}, true), QString());
+	QCOMPARE(check("opcua-server", { "uri=urn:a" }), QString());
+	QCOMPARE(check("opcua-server", { "uri=plc" }),
+		QString("invalid_uri application_uri"));
+	QCOMPARE(check("opcua-user", {}),
+		QString("profile_registration_missing user"));
+	QCOMPARE(check("opcua-user", { "user=u" }),
+		QString("profile_registration_missing organization"));
+	QCOMPARE(check("opcua-user", { "user=a  b", "o=BxC" }),
+		QString("profile_registration_invalid user"));
+	QCOMPARE(check("opcua-user", { "user=u", "o=BxC" }), QString());
+	QCOMPARE(check("opcua-https", { "o=BxC" }),
+		QString("profile_registration_missing https_host"));
+	QCOMPARE(check("opcua-https", { "o=BxC", "host=a b" }),
+		QString("invalid_dns https_host"));
+	QCOMPARE(check("opcua-https", { "o=BxC", "host=h.example" }),
+		QString());
 }
 
 void test_service_profiles::keygen_data()

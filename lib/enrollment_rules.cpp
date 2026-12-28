@@ -237,6 +237,8 @@ RegistrationRules RegistrationRules::fromJson(const QByteArray &document)
 		}
 		if (!p.ok())
 			throw r.invalid(where, p.why);
+		if (p.any() && !reg.broad.contains(name))
+			reg.broad << name;
 		*list << p;
 	}
 	return reg;
@@ -292,4 +294,35 @@ QString RegistrationRules::mismatch(const EnrollmentNames &names,
 	if (!organization.isEmpty() && !allAre(names.organizations, organization))
 		return "csr_o_mismatch";
 	return QString();
+}
+
+/* Whether two URI rules of registrations can name the same URI */
+static bool sameUri(const RegistrationRules &a, const RegistrationRules &b)
+{
+	if (a.uriPattern.ok() && b.uriPattern.ok())
+		return a.uriPattern.meets(b.uriPattern);
+	if (a.uriPattern.ok())
+		return b.applicationUri.isEmpty() ||
+			a.uriPattern.matches(b.applicationUri);
+	if (b.uriPattern.ok())
+		return sameUri(b, a);
+	return a.applicationUri.isEmpty() || b.applicationUri.isEmpty() ||
+		a.applicationUri == b.applicationUri;
+}
+
+bool RegistrationRules::overlaps(const Profile &p,
+		const RegistrationRules &other, const Profile &q) const
+{
+	bool needsUri = p.uriFromRegistration();
+	if (needsUri != q.uriFromRegistration() ||
+	    (needsUri && !sameUri(*this, other)))
+		return false;
+	/* a value only one of them has is no difference */
+	auto agree = [](const QString &a, const QString &b) {
+		return a.isEmpty() || b.isEmpty() || allAre({ a }, b);
+	};
+	return agree(user, other.user) &&
+		agree(organization, other.organization) &&
+		(httpsHost.isEmpty() || other.httpsHost.isEmpty() ||
+		 hasHost({ httpsHost }, other.httpsHost));
 }

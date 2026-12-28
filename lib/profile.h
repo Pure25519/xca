@@ -142,6 +142,14 @@ class Profile
 	 * profile_registration_missing uses the same words; the caller puts
 	 * its own there (an option, a JSON pointer). */
 	QStringList unusedValues(const Registration &reg) const;
+	/* The values a certificate under this profile needs from its
+	 * registration are there and can be used. uriPattern: the
+	 * registration has a pattern in place of the one application_uri.
+	 * Throws serviceError profile_registration_missing,
+	 * profile_registration_uri, profile_registration_invalid,
+	 * invalid_dns or invalid_uri; "field" as in unusedValues() */
+	void checkRegistration(const Registration &reg,
+			bool uriPattern = false) const;
 
 	/* Where the values of the certificate come from: the one URI of the
 	 * SAN from the registration (otherwise the profile allows none), the

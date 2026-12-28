@@ -34,6 +34,11 @@
  * cli_fixture <database> <password source> password <new password source>
  *     changes the database password, as another session does it (BTD-349)
  *
+ * cli_fixture <database> <password source> enroll <est label> <name>
+ *         <secret source> <PEM request>
+ *     the certificate Enrollment::issue() gives an EST client, as PEM; a
+ *     refusal starts with its code (BTD-356)
+ *
  * Exit code 1 and the message on stderr on any error.
  */
 
@@ -46,11 +51,13 @@
 #include "lib/db_key.h"
 #include "lib/db_temp.h"
 #include "lib/db_x509.h"
+#include "lib/enrollment.h"
 #include "lib/entropy.h"
 #include "lib/oid.h"
 #include "lib/pki_crl.h"
 #include "lib/pki_evp.h"
 #include "lib/pki_x509.h"
+#include "lib/pki_x509req.h"
 #include "lib/profile_store.h"
 #include "lib/PwDialogCore.h"
 #include "lib/settings.h"
@@ -63,7 +70,8 @@ static int usage(QTextStream &err)
 	err << "usage: cli_fixture <db> <password source> template <name> "
 		"<eku,...> [<ku,...>] | transform <name> <PEM file> | ownpass <key> [<key password source>] "
 		"| revocations <ca> <count> | guicrl <ca> "
-		"| retire <profile|policy> <id> | password <new password source>\n";
+		"| retire <profile|policy> <id> | password <new password source> "
+		"| enroll <est label> <name> <secret source> <PEM request>\n";
 	return 1;
 }
 
@@ -83,8 +91,9 @@ int main(int argc, char *argv[])
 	    (cmd == "guicrl" && args.size() != 4) ||
 	    (cmd == "password" && args.size() != 4) ||
 	    (cmd == "retire" && args.size() != 5) ||
+	    (cmd == "enroll" && args.size() != 7) ||
 	    !QStringList({ "template", "transform", "ownpass", "revocations", "guicrl",
-			"retire", "password" })
+			"retire", "password", "enroll" })
 			.contains(cmd))
 		return usage(err);
 	xcaWarning::setGui(new xcaWarningCore());
@@ -137,6 +146,17 @@ int main(int argc, char *argv[])
 		} else if (cmd == "password") {
 			Database.model<db_key>()->changeDatabasePassword(
 				PwDialogHeadless::readSource(args[3]));
+		} else if (cmd == "enroll") {
+			pki_x509req request;
+			request.fload(args[6]);
+			Enrollment::Login login;
+			login.protocol = "est";
+			login.label = args[3];
+			login.name = args[4];
+			login.secret = PwDialogHeadless::readSource(args[5]);
+			QTextStream(stdout) << Enrollment::issue(ServiceContext(
+				ServiceContext::est, "device"), login, &request)
+				.cert->i2d().toBase64() << "\n";
 		} else if (cmd == "retire") {
 			ProfileStore::retire(ctx, args[3], args[4]);
 		} else if (cmd == "revocations") {
@@ -171,6 +191,8 @@ int main(int argc, char *argv[])
 		}
 		Database.close();
 	} catch (errorEx &e) {
+		if (serviceError *s = dynamic_cast<serviceError *>(&e))
+			err << s->code << ": ";
 		err << e.getString() << "\n";
 		/* before QCoreApplication goes away */
 		Database.close();

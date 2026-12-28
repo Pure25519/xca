@@ -29,6 +29,8 @@ class test_service_name_pattern : public QObject
 	void parsing();
 	void matching_data();
 	void matching();
+	void everyName();
+	void urisInCommon();
 	void refusedMatchesNothing();
 	void hostileValue();
 };
@@ -281,6 +283,44 @@ void test_service_name_pattern::matching()
 	NamePattern p = parse(kind, pattern);
 	QVERIFY2(p.ok(), qPrintable(p.why));
 	QCOMPARE(p.matches(value), match);
+}
+
+/* any(): what bootstrap warns of (BTD-356) */
+void test_service_name_pattern::everyName()
+{
+	auto any = [](const char *kind, const char *pattern) {
+		NamePattern p = parse(kind, pattern);
+		return p.ok() ? int(p.any()) : -1;
+	};
+	for (const char *all : { "*", "*.*" })
+		QCOMPARE(any("host", all), 1);
+	for (const char *all : { "0.0.0.0/0", "*.*.*.*", "::/0", "10.1.2.3/0" })
+		QCOMPARE(any("ip", all), 1);
+	for (const char *some : { "*.org", "plc" })
+		QCOMPARE(any("host", some), 0);
+	for (const char *some : { "0.0.0.0", "::", "0.0.0.0/1", "*.*.*.1" })
+		QCOMPARE(any("ip", some), 0);
+	QCOMPARE(any("uri", "urn:bxc:*"), 0);
+	QCOMPARE(any("email", "a@example.org"), 0);
+	QVERIFY(!NamePattern().any());
+}
+
+void test_service_name_pattern::urisInCommon()
+{
+	auto meet = [](const char *a, const char *b) {
+		NamePattern p = NamePattern::ofUri(a), q = NamePattern::ofUri(b);
+		bool both = p.meets(q);
+		return p.ok() && q.ok() && both == q.meets(p) ? int(both) : -1;
+	};
+	QCOMPARE(meet("urn:bxc:lab:*", "urn:bxc:lab:*"), 1);
+	QCOMPARE(meet("urn:bxc:lab:*", "urn:bxc:lab:plc*"), 1);
+	QCOMPARE(meet("urn:bxc:lab:*", "urn:bxc:lab:plc1"), 1);
+	QCOMPARE(meet("urn:bxc:*:a", "urn:bxc:lab:*"), 1);
+	QCOMPARE(meet("urn:bxc:lab:*", "urn:bxc:hall:*"), 0);
+	QCOMPARE(meet("urn:bxc:*:a", "urn:bxc:*:b"), 0);
+	QCOMPARE(meet("urn:bxc:lab:*", "urn:bxc:hall:plc1"), 0);
+	QVERIFY(!NamePattern().meets(NamePattern::ofUri("urn:bxc:*")));
+	QVERIFY(!NamePattern::ofHost("*").meets(NamePattern::ofHost("*")));
 }
 
 void test_service_name_pattern::refusedMatchesNothing()

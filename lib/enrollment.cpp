@@ -5,6 +5,7 @@
 
 #include "enrollment.h"
 #include "audit.h"
+#include "enrollment_rules.h"
 #include "exception.h"
 #include "func_base.h"
 #include "index_check.h"
@@ -192,6 +193,22 @@ void refuseSecrets()
 		unavailable();
 }
 
+Passwd newKey(const Passwd &pass)
+{
+	Passwd key;
+	key.resize(keySize);
+	if (RAND_priv_bytes(reinterpret_cast<unsigned char *>(key.data()),
+			keySize) != 1)
+		failed();
+	XSqlQuery q;
+	SQL_PREPARE(q, "INSERT INTO enroll_keys (id, created, wrapped) "
+			"VALUES (1, ?, ?)");
+	q.bindValue(0, AuditLog::rfc3339(QDateTime::currentDateTimeUtc()));
+	q.bindValue(1, QString::fromLatin1(wrap(key, pass)));
+	execOrThrow(q);
+	return key;
+}
+
 /* For a writer, in its transaction; the first one makes the key. pass is
  * the database password, hash the stored one it was checked against */
 Passwd writeKey(const Passwd &pass, const QString &hash)
@@ -202,19 +219,7 @@ Passwd writeKey(const Passwd &pass, const QString &hash)
 	if (!wrapped.isEmpty())
 		return openKey(wrapped, pass);
 	refuseSecrets();
-	Passwd key;
-	key.resize(keySize);
-	if (RAND_priv_bytes(reinterpret_cast<unsigned char *>(key.data()),
-			keySize) != 1)
-		failed();
-	wrapped = wrap(key, pass);
-	XSqlQuery q;
-	SQL_PREPARE(q, "INSERT INTO enroll_keys (id, created, wrapped) "
-			"VALUES (1, ?, ?)");
-	q.bindValue(0, AuditLog::rfc3339(QDateTime::currentDateTimeUtc()));
-	q.bindValue(1, QString::fromLatin1(wrapped));
-	execOrThrow(q);
-	return key;
+	return newKey(pass);
 }
 
 /* --- rows ----------------------------------------------------------------- */
@@ -410,6 +415,24 @@ AuditParams params(const Enrollment::Registration &r)
 			.set("registration_id", r.id).set("name", r.name);
 }
 
+/* Of a row that is in use now: whoever has the secret of a registration
+ * for every name gets a certificate for every name */
+AuditParams written(const Enrollment::Registration &r)
+{
+	AuditParams p = params(r);
+	QStringList broad;
+	try {
+		if (!r.retired)
+			broad = RegistrationRules::fromJson(r.document).broad;
+	} catch (serviceError &) {
+		/* a document nothing can be issued with */
+	}
+	if (!broad.isEmpty())
+		p.warn("registration_pattern_broad")
+			.set("broad_patterns", broad.join(' '));
+	return p;
+}
+
 } // namespace
 
 void Enrollment::checkSecret(const Passwd &secret, int minimum)
@@ -451,13 +474,18 @@ QList<Enrollment::Alias> Enrollment::aliases()
 	return list;
 }
 
-void Enrollment::store(const ServiceContext &ctx, const Alias &alias)
+void Enrollment::store(const ServiceContext &ctx, const Alias &given,
+		bool removed)
 {
+	Alias alias = given;
+	alias.enabled = alias.enabled && !removed;
 	checkAlias(alias.protocol, alias.label);
 	checkDocument(alias.document);
 	AuditParams p = AuditParams().set("protocol", alias.protocol)
 			.set("alias", alias.label).set("enabled", alias.enabled);
-	auditedTransaction(ctx, AuditLog::actionAliasUpdate, "enrollment",
+	const QString change = removed ? AuditLog::actionAliasRemove :
+			AuditLog::actionAliasUpdate;
+	auditedTransaction(ctx, change, "enrollment",
 			aliasId(alias.protocol, alias.label), p, [&]() {
 		std::optional<Alias> known = storedAlias(alias.protocol,
 				alias.label);
@@ -487,7 +515,7 @@ void Enrollment::store(const ServiceContext &ctx, const Alias &alias)
 			changed << "enabled";
 		if (known)
 			p.set("changed", changed.join(','));
-		AuditLog::append(ctx, known ? AuditLog::actionAliasUpdate :
+		AuditLog::append(ctx, known ? change :
 				AuditLog::actionAliasCreate, "enrollment",
 				aliasId(alias.protocol, alias.label), p);
 	});
@@ -514,7 +542,10 @@ qint64 Enrollment::add(const ServiceContext &ctx, const Registration &reg,
 		"The name of a registration is not valid Unicode"));
 	checkDocument(r.document);
 	checkEnd(r.notAfter);
+	checkEnd(r.created);
 	checkSecret(secret, minimum);
+	if (r.created.isEmpty())
+		r.created = AuditLog::rfc3339(QDateTime::currentDateTimeUtc());
 	r.id = r.uses = 0;
 	r.retired = false;
 
@@ -546,16 +577,17 @@ qint64 Enrollment::add(const ServiceContext &ctx, const Registration &reg,
 		q.bindValue(5, QString::fromLatin1(
 				seal(key, secret, rowAad(r)).toBase64()));
 		q.bindValue(6, r.notAfter);
-		q.bindValue(7, AuditLog::rfc3339(QDateTime::currentDateTimeUtc()));
+		q.bindValue(7, r.created);
 		execOrThrow(q);
 		checkStored(r);
 		AuditLog::append(ctx, AuditLog::actionRegistrationCreate,
-			"registration", QString::number(r.id), params(r));
+			"registration", QString::number(r.id), written(r));
 	});
 	return r.id;
 }
 
-void Enrollment::update(const ServiceContext &ctx, const Registration &reg)
+void Enrollment::update(const ServiceContext &ctx, const Registration &reg,
+		const Passwd *given)
 {
 	QString action = reg.retired ? AuditLog::actionRegistrationRemove :
 			AuditLog::actionRegistrationUpdate;
@@ -591,6 +623,15 @@ void Enrollment::update(const ServiceContext &ctx, const Registration &reg)
 			if (err.code != "enrollment_unavailable")
 				throw;
 		}
+		if (given && !key)
+			unavailable();
+		const bool lost = !secret;
+		if (given) {
+			require(lost || same(*secret, *given), QObject::tr(
+				"The secret of the registration %1 can be read "
+				"and is another one").arg(reg.id));
+			secret = *given;
+		}
 		if (!secret && !reg.retired)
 			throw serviceError("registration_unreadable",
 				QObject::tr("The secret of the registration %1 "
@@ -617,14 +658,73 @@ void Enrollment::update(const ServiceContext &ctx, const Registration &reg)
 			changed << "not_after";
 		if (next.retired != old->reg.retired)
 			changed << "retired";
-		if (!secret)
+		if (lost)
 			changed << "secret";
 		AuditLog::append(ctx, next.retired && !old->reg.retired ?
 				AuditLog::actionRegistrationRemove :
 				AuditLog::actionRegistrationUpdate,
 				"registration", QString::number(next.id),
-				params(next).set("changed", changed.join(',')));
+				written(next).set("changed", changed.join(',')));
 	});
+}
+
+QMap<qint64, Enrollment::SecretState> Enrollment::compare(
+		const QList<Presented> &secrets)
+{
+	QMap<qint64, SecretState> states;
+	std::optional<Passwd> key;
+	QByteArray wrapped = storedKey();
+	if (!wrapped.isEmpty()) {
+		Passwd pass = pki_evp::databasePassword(QObject::tr("Please "
+			"enter the database password to read the registration "
+			"secrets"));
+		try {
+			key = openKey(wrapped, pass);
+		} catch (serviceError &err) {
+			if (err.code != "enrollment_unavailable")
+				throw;
+		}
+	}
+	for (const Presented &p : secrets) {
+		for (const Row &r : rows(p.protocol, p.label, p.name)) {
+			std::optional<Passwd> secret;
+			if (key)
+				secret = unseal(*key, r.secret, rowAad(r.reg));
+			states[r.reg.id] = !secret ? unreadableSecret :
+				same(*secret, p.secret) ? sameSecret :
+						otherSecret;
+		}
+	}
+	return states;
+}
+
+bool Enrollment::replaceLostKey(const ServiceContext &ctx)
+{
+	Passwd pass;
+	QString hash;
+	bool replaced = false;
+	auditedTransaction(ctx, AuditLog::actionEnrollKeyReplace, "enrollment",
+			QString(), AuditParams(), [&]() {
+		pass = pki_evp::databasePassword(QObject::tr("Please enter the "
+			"database password to store a registration secret"),
+			&hash);
+	}, [&]() {
+		try {
+			writeKey(pass, hash);
+			return;
+		} catch (serviceError &err) {
+			if (err.code != "enrollment_unavailable")
+				throw;
+		}
+		XSqlQuery q;
+		SQL_PREPARE(q, "DELETE FROM enroll_keys" + noIndex());
+		execOrThrow(q);
+		newKey(pass);
+		replaced = true;
+		AuditLog::append(ctx, AuditLog::actionEnrollKeyReplace,
+				"enrollment", QString(), AuditParams());
+	});
+	return replaced;
 }
 
 QList<Enrollment::Registration> Enrollment::candidates(const QString &protocol,

@@ -455,9 +455,12 @@ class AuditLog
 	/* enrollment aliases and registrations (BTD-356) */
 	static const char actionAliasCreate[];
 	static const char actionAliasUpdate[];
+	static const char actionAliasRemove[];
 	static const char actionRegistrationCreate[];
 	static const char actionRegistrationUpdate[];
 	static const char actionRegistrationRemove[];
+	/* the key of the registration secrets was lost and made again */
+	static const char actionEnrollKeyReplace[];
 	static const int defaultCheckpointInterval;
 	static const int maxCheckpointInterval;   // bound of the setting
 

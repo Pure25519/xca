@@ -46,8 +46,14 @@ class NamePattern
 	static NamePattern ofIp(const QString &pattern);
 	static NamePattern ofEmail(const QString &pattern);
 
+	/* It matches every name of its kind: '*' for a host (a name of so
+	 * many labels), a network of all addresses */
+	bool any() const;
 	/* value: as the request has it, an IP address as text */
 	bool matches(const QString &value) const;
+	/* false: no value matches both URI patterns, told by the text before
+	 * the first and after the last '*' */
+	bool meets(const NamePattern &other) const;
 };
 
 #endif

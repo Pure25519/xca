@@ -1,8 +1,8 @@
 /* vi: set sw=4 ts=4:
  *
  * The strict reader of the bootstrap file (BTD-166, cli/bootstrap.h):
- * the members of this phase (database, cas, profiles, policies) are
- * checked as bxc-pki schemas/bootstrap.schema.json checks them (types,
+ * the members of this phase (database, cas, profiles, policies,
+ * enrollment) are checked as bxc-pki schemas/bootstrap.schema.json checks them (types,
  * enums, patterns, required and unknown members); the elements of later
  * phases only for their type and for literal secrets. Every error is
  * invalid_bootstrap_file with the JSON pointer of the member in front of
@@ -22,6 +22,7 @@
 #include <cmath>
 
 #include "lib/crl_policy.h"
+#include "lib/enrollment.h"
 #include "bootstrap.h"
 
 namespace bxcpki {
@@ -57,6 +58,16 @@ serviceError located(const QString &ptr, const errorEx &err,
 	if (s)
 		e.details = s->details;
 	return atMember(e, ptr);
+}
+
+QString registrationIdentity(const QString &name, const QJsonObject &doc)
+{
+	QJsonArray id { name };
+	for (const char *m : { "application_uri", "https_host", "user",
+			"profile" })
+		id << doc.value(m);
+	return QString::fromUtf8(QJsonDocument(id).toJson(
+				QJsonDocument::Compact));
 }
 
 serviceError atMember(serviceError err, const QString &ptr)
@@ -668,14 +679,6 @@ void secretsOfLater(const QJsonObject &top)
 	QJsonObject ext = top.value("server").toObject()
 		.value("tls_external").toObject();
 	check(ext.value("private_key"), "/server/tls_external/private_key");
-	QJsonArray enr = top["enrollment"].toArray();
-	for (int i = 0; i < enr.size(); i++) {
-		QJsonArray regs = enr[i].toObject().value("registrations").toArray();
-		for (int k = 0; k < regs.size(); k++)
-			check(regs[k].toObject().value("secret"), jsonMember(jsonItem(
-				jsonMember(jsonItem("/enrollment", i),
-				"registrations"), k), "secret"));
-	}
 	QJsonArray roles = top["roles"].toArray();
 	for (int i = 0; i < roles.size(); i++) {
 		QJsonValue keys = roles[i].toObject().value("api_keys");
@@ -685,6 +688,300 @@ void secretsOfLater(const QJsonObject &top)
 		for (int k = 0; k < a.size(); k++)
 			check(a[k], jsonItem(jsonMember(jsonItem("/roles", i),
 				"api_keys"), k));
+	}
+}
+
+/* --- enrollment (BTD-356) ------------------------------------------------- */
+
+/* The rules of lib/enrollment_rules.h for one member of a registration, so
+ * that an error has the pointer of its value */
+RegistrationRules ruleOf(const QString &member, const QJsonValue &v,
+		const QString &ptr, const QString &code)
+{
+	QJsonObject o;
+	o[member] = v;
+	try {
+		return RegistrationRules::fromJson(QJsonDocument(o).toJson(
+					QJsonDocument::Compact));
+	} catch (serviceError &err) {
+		throw atMember(serviceError(code, QString("%1: %2")
+				.arg(ptr, err.getString())), ptr);
+	}
+}
+
+RegistrationDef readRegistration(const QJsonValue &v, const QString &ptr)
+{
+	const char *badFile = "invalid_bootstrap_file";
+	auto mp = [&ptr](const char *m) { return jsonMember(ptr, m); };
+	RegistrationDef r;
+	r.pointer = ptr;
+	const QJsonObject o = asObject(v, ptr);
+	onlyMembers(o, ptr, { "name", "secret", "allowed_names",
+		"application_uri", "organization", "user", "https_host",
+		"profile", "reusable", "validity" });
+	requireMembers(o, ptr, { "name", "secret" });
+	r.name = asString(o["name"], mp("name"), 1);
+	if (r.name.toUtf8().size() > 255)
+		bad(mp("name"), tr("has more than 255 bytes in UTF-8"));
+	r.secret.pointer = mp("secret");
+	r.secret.value = secretRef(o["secret"], r.secret.pointer);
+	if (o.contains("validity")) {
+		r.validity = IsoDuration::parse(duration(o["validity"],
+						mp("validity")));
+		QDateTime end = r.validity.addTo(QDateTime::currentDateTimeUtc());
+		if (r.validity.isZero() || !end.isValid() ||
+		    end > IsoDuration::lastEnd())
+			bad(mp("validity"), tr("the registration would never be "
+				"usable or end after the year 9999"));
+	}
+
+	if (o.contains("allowed_names")) {
+		QString np = mp("allowed_names");
+		QJsonArray a = asArray(o["allowed_names"], np, 0);
+		for (int i = 0; i < a.size(); i++) {
+			asString(a[i], jsonItem(np, i), 1);
+			ruleOf("allowed_names", QJsonArray { a[i] },
+					jsonItem(np, i), badFile);
+		}
+	}
+	/* a name without a normal form would never fit a request */
+	if (o["application_uri"].isObject()) {
+		QString up = mp("application_uri");
+		const QJsonObject u = o["application_uri"].toObject();
+		onlyMembers(u, up, { "pattern" });
+		requireMembers(u, up, { "pattern" });
+		asString(u["pattern"], jsonMember(up, "pattern"), 1);
+		ruleOf("application_uri", u, jsonMember(up, "pattern"), badFile);
+	} else if (o.contains("application_uri")) {
+		if (!o["application_uri"].isString())
+			bad(mp("application_uri"), tr("must be a URI or an object "
+				"with a pattern"));
+	}
+	for (const char *m : { "application_uri", "organization", "user",
+			"https_host" }) {
+		if (!o.contains(m) || o[m].isObject())
+			continue;
+		asString(o[m], mp(m), 1);
+		ruleOf(m, o[m], mp(m), "profile_registration_invalid");
+	}
+	if (o.contains("profile"))
+		matching(o["profile"], mp("profile"), idRe(), tr("profile id"));
+	if (o.contains("reusable"))
+		asBool(o["reusable"], mp("reusable"));
+
+	r.doc = o;
+	for (const char *m : { "name", "secret", "validity" })
+		r.doc.remove(m);
+	r.rules = RegistrationRules::fromJson(QJsonDocument(r.doc).toJson(
+				QJsonDocument::Compact));
+	return r;
+}
+
+/* What the CMP listener takes of a PasswordBasedMac (BTD-18): no setting
+ * goes beyond these limits */
+void readPbm(const QJsonValue &v, const QString &ptr)
+{
+	const QJsonObject o = asObject(v, ptr);
+	onlyMembers(o, ptr, { "owf", "mac", "iterations_min",
+			"iterations_max", "salt_min" });
+	const QMap<QString, QStringList> known {
+		{ "owf", { "sha1", "sha256" } },
+		{ "mac", { "hmac-sha1", "hmac-sha256" } },
+	};
+	for (auto k = known.begin(); k != known.end(); ++k) {
+		if (!o.contains(k.key()))
+			continue;
+		QString lp = jsonMember(ptr, k.key());
+		QJsonArray a = asArray(o[k.key()], lp, 1);
+		QStringList seen;
+		for (int i = 0; i < a.size(); i++) {
+			QString w = oneOf(a[i], jsonItem(lp, i), k.value());
+			if (seen.contains(w))
+				bad(lp, tr("names '%1' twice").arg(w));
+			seen << w;
+		}
+	}
+	qint64 limit[2] = { 500, 100000 };
+	const char *names[2] = { "iterations_min", "iterations_max" };
+	for (int i = 0; i < 2; i++)
+		if (o.contains(names[i]))
+			limit[i] = asInteger(o[names[i]], jsonMember(ptr,
+					names[i]), 500, 100000);
+	if (limit[0] > limit[1])
+		bad(ptr, tr("iterations_min is above iterations_max"));
+	if (o.contains("salt_min"))
+		asInteger(o["salt_min"], jsonMember(ptr, "salt_min"), 16, 1024);
+}
+
+QString readPathAlias(const QJsonValue &v, const QString &ptr)
+{
+	static const QRegularExpression path = pattern("^/[A-Za-z0-9._/-]*\\z");
+	QString s = matching(v, ptr, path, tr("path of an HTTP request"));
+	QString p = s.endsWith('/') ? s.chopped(1) : s;
+	QStringList parts = p.split('/').mid(1);
+	if (parts.isEmpty() || parts.contains(QString()) ||
+	    parts.contains(".") || parts.contains(".."))
+		bad(ptr, tr("'%1' has an empty segment, '.' or '..'").arg(s));
+	if (QStringList({ "v1", "crl", "ca", "ocsp", ".well-known" })
+			.contains(parts.first(), Qt::CaseInsensitive))
+		bad(ptr, tr("'%1' is a path of xca-server").arg(s));
+	return p;
+}
+
+/* The CA of the file that a member names */
+const CaDef &caOf(const FileDef &f, const QString &id, const QString &ptr)
+{
+	const CaDef *c = f.ca(id);
+	if (!c)
+		throw atMember(serviceError("unknown_reference", QString("%1: %2")
+			.arg(ptr, tr("there is no CA '%1' in this file")
+				.arg(id))), ptr);
+	return *c;
+}
+
+EnrollmentDef readEnrollment(const FileDef &f, const QJsonValue &v,
+		const QString &ptr)
+{
+	static const QRegularExpression label =
+		pattern("^[a-z0-9][a-z0-9._-]{0,62}\\z");
+	static const QString caId = QObject::tr("CA id");
+	auto mp = [&ptr](const char *m) { return jsonMember(ptr, m); };
+	EnrollmentDef e;
+	e.pointer = ptr;
+	const QJsonObject o = asObject(v, ptr);
+	requireMembers(o, ptr, { "protocol", "label", "ca", "profile", "auth" });
+	e.protocol = oneOf(o["protocol"], mp("protocol"), { "est", "cmp" });
+	const bool est = e.protocol == "est";
+	QStringList members { "protocol", "label", "enabled", "ca", "profile",
+		"auth", "registrations", "trusted_client_cas", "approval",
+		"repeat_window", "min_secret_length" };
+	members << (est ? QStringList { "eku_default" } :
+			QStringList { "path_alias", "pbm" });
+	onlyMembers(o, ptr, members);
+	e.label = matching(o["label"], mp("label"), label, tr("label (lower "
+		"case letters, digits, '.', '_' and '-', at most 63 "
+		"characters)"));
+	if (o.contains("enabled"))
+		e.enabled = asBool(o["enabled"], mp("enabled"));
+	e.profile = matching(o["profile"], mp("profile"), idRe(),
+				tr("profile id"));
+	e.auth = oneOf(o["auth"], mp("auth"), est ?
+		QStringList { "basic", "tls-client-cert" } :
+		QStringList { "pbm", "pbmac1", "signature" });
+	e.doc["profile"] = e.profile;
+	e.doc["auth"] = e.auth;
+	if (e.auth == "signature")
+		requireMembers(o, ptr, { "trusted_client_cas" });
+	else if (e.auth != "tls-client-cert")
+		requireMembers(o, ptr, { "registrations" });
+
+	/* the CA, or one per key type */
+	e.ca = o["ca"];
+	if (e.ca.isObject()) {
+		const QJsonObject map = e.ca.toObject();
+		if (map.isEmpty())
+			bad(mp("ca"), tr("needs at least one key type"));
+		QJsonObject read;
+		for (auto it = map.begin(); it != map.end(); ++it) {
+			QString cp = jsonMember(mp("ca"), it.key());
+			read[it.key()] = matching(it.value(), cp, idRe(), caId);
+			/* a key type that is unknown or has two CAs */
+			try {
+				AliasRules::fromJson("est", QJsonDocument(QJsonObject {
+					{ "ca", read }, { "profile", "x" },
+					{ "auth", "basic" } }).toJson());
+			} catch (serviceError &err) {
+				bad(cp, err.getString());
+			}
+		}
+	} else {
+		matching(e.ca, mp("ca"), idRe(), caId);
+	}
+	for (const auto &c : e.cas())
+		if (!caOf(f, c.first, c.second).skipReason.isEmpty())
+			e.skipReason = tr("its CA '%1' is skipped").arg(c.first);
+	if (o.contains("trusted_client_cas")) {
+		const QString tp = mp("trusted_client_cas");
+		e.trustedCas = idList(o["trusted_client_cas"], tp, caId);
+		for (int i = 0; i < e.trustedCas.size(); i++)
+			if (!caOf(f, e.trustedCas[i], jsonItem(tp, i))
+					.skipReason.isEmpty())
+				e.skipReason = tr("its CA '%1' is skipped")
+						.arg(e.trustedCas[i]);
+	}
+
+	if (o.contains("repeat_window"))
+		e.doc["repeat_window"] = duration(o["repeat_window"],
+						mp("repeat_window"));
+	e.minSecretLength = Enrollment::secretLength;
+	if (o.contains("min_secret_length")) {
+		e.minSecretLength = (int)asInteger(o["min_secret_length"],
+			mp("min_secret_length"),
+			Enrollment::secretLengthLowest, 1024);
+		e.doc["min_secret_length"] = e.minSecretLength;
+	}
+	if (o.contains("path_alias"))
+		e.doc["path_alias"] = readPathAlias(o["path_alias"],
+						mp("path_alias"));
+	if (o.contains("pbm")) {
+		if (e.auth != "pbm")
+			bad(mp("pbm"), tr("belongs to auth pbm"));
+		readPbm(o["pbm"], mp("pbm"));
+		e.doc["pbm"] = o["pbm"];
+	}
+
+	/* not in this phase: the alias would issue although the file asks
+	 * for more */
+	if (o.contains("eku_default")) {
+		asArray(o["eku_default"], mp("eku_default"), 0);
+		e.skipReason = tr("eku_default is not supported yet");
+	}
+	if (o.contains("approval") && oneOf(o["approval"], mp("approval"),
+			{ "auto", "manual" }) == "manual")
+		e.skipReason = tr("approval by a person is not supported yet");
+	if (e.auth == "pbmac1" || e.auth == "signature")
+		e.skipReason = tr("auth %1 is not supported yet").arg(e.auth);
+
+	if (o.contains("registrations")) {
+		const QString rp = mp("registrations");
+		QJsonArray a = asArray(o["registrations"], rp, 0);
+		for (int i = 0; i < a.size(); i++)
+			e.registrations << readRegistration(a[i],
+						jsonItem(rp, i));
+	}
+	return e;
+}
+
+/* What two entries, or two registrations of an entry, must not share */
+void checkEnrollment(FileDef &f)
+{
+	QMap<QString, QString> ids, paths;
+	for (const EnrollmentDef &e : f.enrollment) {
+		if (ids.contains(e.id()))
+			bad(jsonMember(e.pointer, "label"), tr("the %1 label '%2' "
+				"is used by %3 already").arg(e.protocol, e.label,
+				ids[e.id()]));
+		ids[e.id()] = e.pointer;
+		QString path = e.doc["path_alias"].toString();
+		if (!path.isEmpty() && paths.contains(path))
+			bad(jsonMember(e.pointer, "path_alias"), tr("'%1' is the "
+				"path of %2 already").arg(path, paths[path]));
+		paths[path] = e.pointer;
+
+		QMap<QString, QString> rows;
+		for (const RegistrationDef &r : e.registrations) {
+			QJsonObject doc = r.doc;
+			if (!doc.contains("profile"))
+				doc["profile"] = e.profile;
+			QString key = registrationIdentity(r.name, doc);
+			if (rows.contains(key))
+				bad(r.pointer, tr("is the same registration as %1: "
+					"name, application_uri, https_host, user "
+					"and profile are equal").arg(rows[key]));
+			rows[key] = r.pointer;
+		}
+		if (!e.skipReason.isEmpty())
+			f.skipped << qMakePair(e.pointer, e.skipReason);
 	}
 }
 
@@ -758,6 +1055,19 @@ void orderCas(FileDef &f)
 
 } // namespace
 
+QList<QPair<QString, QString> > EnrollmentDef::cas() const
+{
+	const QString ptr = jsonMember(pointer, "ca");
+	QList<QPair<QString, QString> > l;
+	if (ca.isString())
+		l << qMakePair(ca.toString(), ptr);
+	const QJsonObject map = ca.toObject();
+	for (auto it = map.begin(); it != map.end(); ++it)
+		l << qMakePair(it.value().toString(),
+				jsonMember(ptr, it.key()));
+	return l;
+}
+
 const CaDef *FileDef::ca(const QString &id) const
 {
 	for (const CaDef &c : cas)
@@ -817,8 +1127,6 @@ FileDef readBootstrapFile(const QString &path)
 			"in Phase 4" },
 		{ "server", false, "the server TLS of xca-server comes in "
 			"Phase 3 (BTD-160)" },
-		{ "enrollment", true, "EST and CMP access points come in "
-			"Phase 4" },
 		{ "roles", true, "roles and API keys of the REST API come in "
 			"Phase 3 (BTD-160)" },
 	};
@@ -835,6 +1143,14 @@ FileDef readBootstrapFile(const QString &path)
 	secretsOfLater(o);
 
 	orderCas(f);
+	if (o.contains("enrollment")) {
+		f.hasEnrollment = true;
+		QJsonArray a = asArray(o["enrollment"], "/enrollment", 0);
+		for (int i = 0; i < a.size(); i++)
+			f.enrollment << readEnrollment(f, a[i],
+						jsonItem("/enrollment", i));
+		checkEnrollment(f);
+	}
 	/* one definition per id and kind */
 	for (int i = 0; i < f.docs.size(); i++)
 		for (int k = 0; k < i; k++)

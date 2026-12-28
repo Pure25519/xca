@@ -207,6 +207,13 @@ NamePattern NamePattern::ofEmail(const QString &pattern)
 	return p;
 }
 
+bool NamePattern::any() const
+{
+	if (kind == host)
+		return text.count('*') == text.count('.') + 1;
+	return kind == ip && mask.count('\0') == mask.size();
+}
+
 bool NamePattern::matches(const QString &value) const
 {
 	switch (kind) {
@@ -247,4 +254,18 @@ bool NamePattern::matches(const QString &value) const
 		break;
 	}
 	return false;
+}
+
+bool NamePattern::meets(const NamePattern &other) const
+{
+	if (kind != uri || other.kind != uri)
+		return false;
+	if (!text.contains('*'))
+		return other.matches(text);
+	if (!other.text.contains('*'))
+		return matches(other.text);
+	QString a = text.section('*', 0, 0), b = other.text.section('*', 0, 0);
+	QString c = text.section('*', -1), d = other.text.section('*', -1);
+	return (a.startsWith(b) || b.startsWith(a)) &&
+		(c.endsWith(d) || d.endsWith(c));
 }
