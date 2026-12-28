@@ -303,6 +303,8 @@ is a mismatch of the field `row`. While it exists (BTD-372):
 
 A command that has to create a CRL (`init`, `bootstrap`, `revoke`, `crl`, or `sign` and `renew` when
 the CRL is due or lacks an entry) fails as a whole; otherwise certificates are still issued.
+`crl --if-due` reports the error for every CA that has a CRL and a key, due or not, also with a trigger or a
+damaged index of the tables that refuse a CRL (below).
 
 Repair: close the database and stop `xca-server` first, and open it again afterwards: an index made
 before that shows the state of the last opening. Restore a backup. Without one, revoke the certificate again in XCA (this writes a new row)
@@ -339,7 +341,8 @@ While it stays:
   refused only for `private_keys`, `tokens` and a finding of the whole file (a trigger). Damage in
   another table only warns and refuses deletions
 - nothing can be deleted (objects, saved queries, profiles and policies), no filter column, issuer
-  state or key re-encryption is written, and the file is not vacuumed
+  state or key re-encryption is written, and the file is not vacuumed. The CRL settings of an older
+  build are used, but not taken over (BTD-355)
 - `xca-server` does not start
 
 What another program commits while the database is open is checked before the next signature or

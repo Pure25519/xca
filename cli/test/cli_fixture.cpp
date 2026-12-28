@@ -21,11 +21,12 @@
  *     adds count revocations of serials without a certificate
  *     (db_x509::setRevocations), e.g. for a CRL above a size budget
  *
- * cli_fixture <database> <password source> guicrl <ca>
+ * cli_fixture <database> <password source> guicrl <ca> [<seconds>]
  *     issues a CRL the way the GUI does (NewCrl::newCrl(), xca --crlgen:
  *     crljob(ca) with the CA's crlDays, db_crl::newCrl() on the gui
  *     channel) and prints "<thisUpdate> <nextUpdate> <seconds between>"
- *     (BTD-211)
+ *     (BTD-211); with seconds, thisUpdate is that much ahead of the clock
+ *     (BTD-355)
  *
  * cli_fixture <database> <password source> retire <profile|policy> <id>
  *     retires the profile or policy (ProfileStore::retire); bootstrap
@@ -69,7 +70,7 @@ static int usage(QTextStream &err)
 {
 	err << "usage: cli_fixture <db> <password source> template <name> "
 		"<eku,...> [<ku,...>] | transform <name> <PEM file> | ownpass <key> [<key password source>] "
-		"| revocations <ca> <count> | guicrl <ca> "
+		"| revocations <ca> <count> | guicrl <ca> [<seconds>] "
 		"| retire <profile|policy> <id> | password <new password source> "
 		"| enroll <est label> <name> <secret source> <PEM request>\n";
 	return 1;
@@ -88,7 +89,7 @@ int main(int argc, char *argv[])
 	    (cmd == "transform" && args.size() != 5) ||
 	    (cmd == "ownpass" && (args.size() < 4 || args.size() > 5)) ||
 	    (cmd == "revocations" && args.size() != 5) ||
-	    (cmd == "guicrl" && args.size() != 4) ||
+	    (cmd == "guicrl" && (args.size() < 4 || args.size() > 5)) ||
 	    (cmd == "password" && args.size() != 4) ||
 	    (cmd == "retire" && args.size() != 5) ||
 	    (cmd == "enroll" && args.size() != 7) ||
@@ -135,9 +136,15 @@ int main(int argc, char *argv[])
 					ca = c;
 			if (!ca)
 				throw errorEx("no CA " + args[3]);
+			crljob job(ca);
+			if (args.size() > 4) {
+				int ahead = args[4].toInt();
+				job.lastUpdate = job.lastUpdate.addSecs(ahead);
+				job.nextUpdate = job.nextUpdate.addSecs(ahead);
+			}
 			pki_crl *crl = Database.model<db_crl>()->newCrl(
 				ServiceContext::localUser(ServiceContext::gui),
-				crljob(ca));
+				job);
 			QDateTime t = crl->getLastUpdate(),
 				n = crl->getNextUpdate();
 			QTextStream(stdout) << t.toString(Qt::ISODate) << " "

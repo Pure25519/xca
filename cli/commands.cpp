@@ -382,17 +382,21 @@ CaCreated createCa(CommandContext &ctx, const CaExtras &x)
 
 	pki_multi fileItems;
 	spec.key = obtainKey(ctx, spec.name, "ec-p384", &fileItems);
-	if (givenKey && hasCaUrlOptions(o)) {
+	if (givenKey) {
 		/* another certificate of an issuer the database has shares
-		 * its URLs: a kind that is not given stays */
+		 * its CRL settings and URLs: what is not given stays */
 		const pki_x509 *same = nullptr;
 		QString id = IssuerState::issuerId(spec.subject,
 						spec.key->getPubKey());
 		for (const pki_x509 *c : Store.getAll<pki_x509>())
 			if (c->countsAsCA() && IssuerState::issuerId(c) == id)
 				same = c;
-		urls = caUrls(o, CaUrls::of(same));
-		urls.checkNames(same);
+		if (!x.hasCrlPolicy)
+			policy = crlPolicy(o, same);
+		if (hasCaUrlOptions(o)) {
+			urls = caUrls(o, CaUrls::of(same));
+			urls.checkNames(same);
+		}
 	}
 	spec.hashAlgo = hashFrom(o, parent ? parent->getRefKey() : spec.key);
 	ctx.step = QObject::tr("certificate '%1'").arg(spec.name);
@@ -413,10 +417,12 @@ CaCreated createCa(CommandContext &ctx, const CaExtras &x)
 							&made.notes);
 	made.cert = cert;
 	ctx.result->writtenCertificate(cert, spec);
-	if (x.hasCrlPolicy || hasCrlOptions(o)) {
-		ctx.step = QObject::tr("CRL settings of '%1'").arg(spec.name);
+	ctx.step = QObject::tr("CRL settings of '%1'").arg(spec.name);
+	/* again: another process may have added the issuer */
+	if (!x.hasCrlPolicy)
+		policy = crlPolicy(o, cert);
+	if (x.hasCrlPolicy || hasCrlOptions(o))
 		policy.store(ctx.svc, cert);
-	}
 	if (x.hasUrls || hasCaUrlOptions(o)) {
 		ctx.step = QObject::tr("URLs of '%1'").arg(spec.name);
 		/* again: another process may have added the issuer */

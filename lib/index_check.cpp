@@ -480,7 +480,8 @@ QStringList IndexCheck::inspect()
 
 static QStringList crlTables()
 {
-	/* settings: the CRL policy is read by an index until BTD-355 */
+	/* settings: of two rows for one key nobody knows which holds, and
+	 * the CRL settings say how long a CRL is valid (BTD-355) */
 	return { "certs", "x509super", "authority", "revocations",
 		"private_keys", "tokens", "settings" };
 }

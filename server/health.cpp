@@ -17,6 +17,7 @@
 #include <sys/socket.h>
 
 #include "config.h"
+#include "crl_scheduler.h"
 #include "health.h"
 #include "session.h"
 #include "worker.h"
@@ -283,7 +284,8 @@ bool Readiness::ready()
 }
 
 std::unique_ptr<httplib::Server> healthServer(Readiness &readiness,
-		DbWorker &worker, const Limits &limits)
+		DbWorker &worker, const Limits &limits,
+		const CrlScheduler &crls)
 {
 	std::chrono::seconds readTimeout(std::min<qint64>(
 						limits.readTimeoutS, 2));
@@ -295,13 +297,15 @@ std::unique_ptr<httplib::Server> healthServer(Readiness &readiness,
 	srv.set_socket_options(exclusivePort);
 	/* no request has a body here */
 	srv.set_payload_max_length(1);
-	srv.set_pre_routing_handler([&readiness, &worker](
+	srv.set_pre_routing_handler([&readiness, &worker, &crls](
 			const httplib::Request &req, httplib::Response &res) {
 		(void)worker;
 		bool get = req.method == "GET";
 		if (get && req.path == "/health") {
 			res.status = 200;
-			res.set_content("{\"status\":\"ok\"}", "application/json");
+			res.set_content(crls.attention() ?
+				"{\"status\":\"ok\",\"crl\":\"attention\"}" :
+				"{\"status\":\"ok\"}", "application/json");
 		} else if (get && req.path == "/ready") {
 			bool ok = readiness.ready();
 			res.status = ok ? 200 : 503;

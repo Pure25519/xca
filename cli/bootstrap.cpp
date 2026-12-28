@@ -708,9 +708,14 @@ void Run::evaluateCa(Decision &d)
 	try {
 		if (!samePolicy(CrlPolicy::of(d.existing), c.crl))
 			d.changed << "crl";
-	} catch (serviceError &) {
-		/* an invalid stored setting is replaced (BTD-211) */
+	} catch (serviceError &err) {
+		/* as with crl, only all three values together replace an
+		 * invalid setting: no default takes its place unsaid */
+		if (err.code != "crl_settings_invalid" || !c.crlComplete)
+			throw located(c.pointer, err);
 		d.changed << "crl";
+		warningList << qMakePair(err.code, QString("%1: %2").arg(
+				c.pointer, err.getString()));
 	}
 	evaluateUrls(d);
 	/* Assigned is what the file lists and the CA lacks; taken back is

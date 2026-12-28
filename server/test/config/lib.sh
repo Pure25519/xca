@@ -11,8 +11,9 @@
 # parallel cannot coincide (the second server would not start), below the ports the kernel gives to
 # clients: 21000 auth, 22000 lifecycle, 23000 limits, 24000 lock, 25000 tls,
 # 26000 slow, 27000 http, 28000 crl, 29000 token_library, 30000 health,
-# 31000 metrics, 32000 read (only up to 32749). That range is full: a
-# new test takes a free thousand below 21000.
+# 31000 metrics, 32000 read (only up to 32749). That range is full,
+# below it are 20000 filter and 19000 crl_scheduler: a new test takes a free
+# thousand below 19000.
 
 : "${CMAKE:?CMAKE is not set}" "${SERVER_TEST_DIR:?SERVER_TEST_DIR is not set}"
 

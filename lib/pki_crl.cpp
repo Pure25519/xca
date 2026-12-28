@@ -8,6 +8,7 @@
 
 #include "pki_crl.h"
 #include "issuer_state.h"
+#include "crl_policy.h"
 #include "func.h"
 #include "exception.h"
 #include "database_model.h"
@@ -291,6 +292,12 @@ void pki_crl::sign(pki_key *key, const digest &digest)
 			tr("The revocation list could not be signed with %1: %2")
 			.arg(digest.name(), take_openssl_errors()));
 	pki_openssl_error();
+	/* OpenSSL keeps the bytes of a CRL it has decoded. One it has built
+	 * it encodes again for each hash, verification and storing, half of
+	 * the time to issue one with 100,000 entries (BTD-355) */
+	QByteArray der = i2d();
+	d2i(der);
+	pki_openssl_error();
 }
 
 void pki_crl::writeDefault(const QString &dirname) const
@@ -518,4 +525,9 @@ void pki_crl::print(BioByteArray &bba, enum print_opt opt) const
 a1int crljob::lastNumber(pki_x509 *issuer)
 {
 	return IssuerState::crlNumber(issuer);
+}
+
+int crljob::daysOf(const pki_x509 *issuer)
+{
+	return CrlPolicy::days(issuer);
 }

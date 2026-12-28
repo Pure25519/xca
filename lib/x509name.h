@@ -39,6 +39,10 @@ class x509name
 		 * and text instead of the DER in hex, the parts of a
 		 * multi-valued RDN are sorted. */
 		QString searchText() const;
+		/* What identifies an issuer (IssuerState::issuerId()): what
+		 * rfc4514() gives without oids.txt. Stored ids depend on
+		 * every character of it. */
+		QString idText() const;
 		int nid(int i) const;
 		QString getOid(int i) const;
 		QByteArray i2d() const;

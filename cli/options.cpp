@@ -203,7 +203,8 @@ Options parseOptions(const Command &cmd, const QStringList &argv)
 		return opts;
 
 	for (const OptionSpec &o : specs)
-		if (o.required && !opts.has(o.name))
+		if (o.required && !opts.has(o.name) &&
+		    (o.unless.isEmpty() || !opts.has(o.unless)))
 			throw usageError("missing_option", QObject::tr(
 				"'%1' needs --%2 %3").arg(cmd.name).arg(o.name)
 				.arg(o.valueName)).with("field", "--" + o.name);
@@ -236,7 +237,9 @@ static QString optionLines(const QList<OptionSpec> &specs)
 			head += " " + o.valueName;
 		QStringList notes;
 		if (o.required)
-			notes << QObject::tr("required");
+			notes << (o.unless.isEmpty() ? QObject::tr("required") :
+				QObject::tr("required without --%1")
+					.arg(o.unless));
 		if (o.repeatable)
 			notes << QObject::tr("repeatable");
 		if (!o.reserved.isEmpty())

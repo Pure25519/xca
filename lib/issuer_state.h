@@ -65,6 +65,9 @@ class IssuerState
 		~Deferred() { deferred--; }
 	};
 
+	/* One CA per issuer of the database, with the number of its
+	 * generations in memory */
+	static QList<QPair<pki_x509 *, int> > issuers();
 	/* The item ids of the generations of ca, as the database has them;
 	 * generations(): those that are in memory. A CA certificate with a
 	 * damaged extension is one, too (pki_x509::countsAsCA()) */
@@ -153,9 +156,11 @@ class IssuerState
 
 	/* The entries of the next CRL of ca: every revocation of the
 	 * issuer but those of expired certificates that may leave (RFC
-	 * 5280 3.3); in doubt an entry stays */
+	 * 5280 3.3); in doubt an entry stays. Each is judged by its serial
+	 * alone, so only (serials as normalized()) gives that part of them */
 	static QList<x509rev> crlEntries(const pki_x509 *ca,
-			const a1time &issued = a1time());
+			const a1time &issued = a1time(),
+			const QSet<QString> *only = nullptr);
 	/* A stored CRL that lacks one of crlEntries() */
 	static bool lacksEntries(const pki_x509 *ca, pki_crl *crl);
 	/* The CAs whose latest CRL may lack a revocation (BTD-372): after a

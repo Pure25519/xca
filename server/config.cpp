@@ -283,7 +283,8 @@ Config Config::load(const QString &file)
 	const QStringList top { "schema", "listen", "database", "tls",
 				"limits", "auth", "metrics", "roles" };
 	for (const QString &key : root.keys())
-		if (!top.contains(key) && key != "health")
+		if (!top.contains(key) && key != "health" &&
+		    key != "crl")
 			throw ConfigError("/" + key, tr("unknown member"));
 	for (const QString &key : top)
 		if (!root.contains(key))
@@ -384,6 +385,12 @@ Config Config::load(const QString &file)
 					0, 3600);
 	if (root.contains("health"))
 		c.health = healthListener(root, c.listenPort);
+	if (root.contains("crl")) {
+		QJsonObject crl = object(root, "crl", "",
+				{ "check_interval_s" });
+		c.crlCheckIntervalS = integer(crl, "check_interval_s", "/crl",
+					10, 3600);
+	}
 	return c;
 }
 

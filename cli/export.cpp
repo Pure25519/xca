@@ -393,21 +393,19 @@ static pki_crl *trustListCrl(CommandContext &ctx, pki_x509 *ca,
 	QString trigger;
 
 	/* a damaged revocation row: see doc/audit-checkpoints.md. Checked
-	 * here, not in lacksEntries(), which sign and renew ask too */
-	bool lacks = false;
-	if (crl) {
-		try {
+	 * here, not in reissueReason(), which sign and renew ask too */
+	QString reason;
+	try {
+		if (crl)
 			IssuerState::refuseDamagedRows();
-			lacks = IssuerState::lacksEntries(ca, crl);
-		} catch (serviceError &err) {
-			if (err.code != "database_damaged")
-				throw;
-			lacks = true;
-		}
+		reason = policy.reissueReason(ca, crl, now);
+	} catch (serviceError &err) {
+		if (err.code != "database_damaged")
+			throw;
+		reason = "incomplete";
 	}
-	if (canIssue && (!crl || lacks || policy.reissueDue(crl, now))) {
-		trigger = !crl ? "missing" : lacks ? "incomplete" :
-							"reissue_due";
+	if (canIssue && !reason.isEmpty()) {
+		trigger = reason;
 		crl = issueCrl(ctx, ca, policy, trigger, QDateTime(), false);
 		if (!crl) {
 			/* --plan */
@@ -439,7 +437,7 @@ static pki_crl *trustListCrl(CommandContext &ctx, pki_x509 *ca,
 	if (!trigger.isEmpty())
 		(*report)["trigger"] = trigger;
 	QString code, why;
-	if (trigger.isEmpty() && lacks) {
+	if (trigger.isEmpty() && reason == "incomplete") {
 		code = "crl_incomplete";
 		why = QObject::tr("The CRL %1 of '%2' lacks revocations of "
 			"its issuer").arg(crl->getSqlItemId().toString(),
