@@ -44,6 +44,10 @@ class DeviceCertificate
 	 * read from the tables at each call, the CAs and their keys are those
 	 * in memory. For an issuance call it inside the write transaction. */
 	static DeviceCertificate check(const QByteArray &der);
+	/* ca or a CA above it is revoked, as for issuer_revoked. Rows of the
+	 * revocations that cannot be read are not seen: the caller refuses
+	 * them */
+	static bool issuerRevoked(pki_x509 *ca);
 };
 
 #endif

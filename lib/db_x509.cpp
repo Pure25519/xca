@@ -539,6 +539,12 @@ static AuditParams issuanceParams(const IssuanceSpec &spec)
 		p.set("alias", spec.alias);
 		if (spec.registration)
 			p.set("registration_id", spec.registration);
+		if (spec.replaces) {
+			p.set("predecessor_id",
+				spec.replaces->getSqlItemId().toLongLong());
+			p.set("predecessor_serial",
+				spec.replaces->getSerial().toHex());
+		}
 	}
 	if (!spec.templateName.isEmpty())
 		p.set("template", spec.templateName);

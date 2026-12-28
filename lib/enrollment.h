@@ -153,7 +153,8 @@ class Enrollment
 	 * again under the write lock. Every error is one audit entry
 	 * certificate.issue with alias and registration, which has the cause
 	 * where the client only gets enrollment_unavailable. messageHash: of
-	 * a CMP message, the SHA-256 of its protected part; a message seen
+	 * a CMP message, which must have one, the SHA-256 of its protected
+	 * part; a message seen
 	 * before never leads to another certificate. serviceError, besides
 	 * those above and those of ProfileStore::issue():
 	 *   registration_no_match, registration_ambiguous, no_matching_ca,

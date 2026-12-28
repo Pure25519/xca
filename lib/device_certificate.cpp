@@ -188,6 +188,11 @@ static bool chainRevoked(pki_x509 *ca)
 	return !good.contains(number.value(ca));
 }
 
+bool DeviceCertificate::issuerRevoked(pki_x509 *ca)
+{
+	return chainRevoked(ca);
+}
+
 DeviceCertificate DeviceCertificate::check(const QByteArray &der)
 {
 	DeviceCertificate result;

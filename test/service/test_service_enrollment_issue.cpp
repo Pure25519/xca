@@ -19,6 +19,9 @@
 
 #include <memory>
 
+#include <openssl/evp.h>
+#include <openssl/pem.h>
+
 #include "lib/audit.h"
 #include "lib/database_model.h"
 #include "lib/db_key.h"
@@ -117,12 +120,15 @@ class test_service_enrollment_issue : public ServiceTestCase
 	void applicationAndWebWithOneLogin();
 	void secondRowOfTheName();
 	void ambiguous();
+	void faultyRowOfTheName();
 	void secretOfTheOtherRow();
 	void names_data();
 	void names();
 	void namesFromAPolicy_data();
 	void namesFromAPolicy();
 	void checkedForEveryAliasOnly();
+	void commonNameAndPolicy_data();
+	void commonNameAndPolicy();
 	void denyBeatsRegistration();
 	void loginRefused();
 	void configurationFaults_data();
@@ -133,6 +139,7 @@ class test_service_enrollment_issue : public ServiceTestCase
 	void renewal();
 	void renewalRefused_data();
 	void renewalRefused();
+	void renewalKeepsThePlaceOfAName();
 	void renewalIsNotForeign();
 	void renewalNeedsItsProfile();
 	void renewalAndUniqueness();
@@ -140,6 +147,8 @@ class test_service_enrollment_issue : public ServiceTestCase
 	void repeatedRequest();
 	void repeatedRequestSignedAgain();
 	void repeatedRequestIsRevoked();
+	void repeatedRequestOfAChangedAlias();
+	void requestsWithoutALength();
 	void repeatedRequestOfAnotherItem();
 	void repeatedRenewal();
 	void oneTime();
@@ -525,6 +534,30 @@ void test_service_enrollment_issue::ambiguous()
 		QString("0"));
 }
 
+/* One name for many devices: a registration that cannot be used is not in
+ * the way of the others */
+void test_service_enrollment_issue::faultyRowOfTheName()
+{
+	prepare();
+	qint64 good = add(plcRow);
+	qint64 bad = add("{\"application_uri\":\"urn:bxc:lab:plc11\","
+		"\"profile\":\"nothing\"}");
+	QCOMPARE(attempt(basic(), csr("/CN=plc10", plcSan)), QString());
+	QCOMPARE(entry.params["registration_id"].toLongLong(), good);
+	pki_x509 *cert = last.cert;
+	QCOMPARE(attempt(basic(), csr("/CN=plc11", "URI:urn:bxc:lab:plc11")),
+		QString("enrollment_unavailable"));
+	QCOMPARE(entry.errorCode, QString("document_not_found"));
+	QCOMPARE(entry.params["registration_id"].toLongLong(), bad);
+	/* a renewal looks for its profile in every row */
+	storeAlias("est", "opcua", { { "profile", "tls-server-web" } });
+	QCOMPARE(attempt(by(cert), csr("/CN=plc10", plcSan)),
+		QString("enrollment_unavailable"));
+	add("{\"unknown\":1}");
+	add("{\"profile\":\"opcua-server\"}");
+	QCOMPARE(attempt(by(cert), csr("/CN=plc10", plcSan)), QString());
+}
+
 /* What the row of the other secret allows is no help */
 void test_service_enrollment_issue::secretOfTheOtherRow()
 {
@@ -583,6 +616,11 @@ void test_service_enrollment_issue::names_data()
 	QTest::newRow("CN with a space at the end") << ip +
 		",\"www.lab.example.org\"" << "/CN=www.lab.example.org " << san
 		<< false;
+	QTest::newRow("CN with an invisible character") << ip
+		<< QString("/CN=www.victim.example.org") + QChar(0x200b)
+		<< san << false;
+	QTest::newRow("CN with an accent and two spaces") << ip
+		<< QString("/CN=Pumpe  S") + QChar(0xfc) + "d" << san << true;
 	QTest::newRow("CN is the address") << ip << "/CN=192.0.2.10" << san
 		<< true;
 	QTest::newRow("CN is a foreign address") << ip << "/CN=192.0.2.11"
@@ -629,6 +667,48 @@ void test_service_enrollment_issue::namesFromAPolicy_data()
 		<< uri + "IP:192.0.2.10" << "";
 	QTest::newRow("denied") << "ot-lab-names"
 		<< uri + "DNS:ca.lab.example.org" << "policy_name_denied";
+}
+
+/* A CN that looks like a host name or an address obeys the rules for these:
+ * no list and no registered value overrides them */
+void test_service_enrollment_issue::commonNameAndPolicy_data()
+{
+	QTest::addColumn<QString>("members");
+	QTest::addColumn<QString>("cn");
+	QTest::addColumn<QString>("code");
+
+	const QString denied("policy_name_denied"), no("policy_name_not_allowed");
+	QTest::newRow("allowed") << "" << "www.lab.example.org" << "";
+	QTest::newRow("no host") << "" << "PLC 10" << "";
+	QTest::newRow("denied") << "" << "ca.lab.example.org" << denied;
+	QTest::newRow("denied, listed")
+		<< ",\"allowed_names\":[\"*.lab.example.org\",\"plc10\"]"
+		<< "ca.lab.example.org" << denied;
+	QTest::newRow("listed, not allowed")
+		<< ",\"allowed_names\":[\"www.example.org\",\"plc10\"]"
+		<< "www.example.org" << no;
+	QTest::newRow("listed address, not allowed")
+		<< ",\"allowed_names\":[\"203.0.113.1\",\"plc10\"]"
+		<< "203.0.113.1" << no;
+	QTest::newRow("user") << ",\"user\":\"alice.smith\""
+		<< "alice.smith" << "";
+	QTest::newRow("user, no host name") << ",\"user\":\"alice_b.smith\""
+		<< "alice_b.smith" << "";
+	QTest::newRow("user, denied") << ",\"user\":\"ca.lab.example.org\""
+		<< "ca.lab.example.org" << denied;
+}
+
+void test_service_enrollment_issue::commonNameAndPolicy()
+{
+	QFETCH(QString, members);
+	QFETCH(QString, cn);
+	QFETCH(QString, code);
+	prepare();
+	assignPolicy("ot-lab-names");
+	add("{\"application_uri\":\"urn:bxc:lab:plc10\"" + members.toUtf8() +
+		"}");
+	QCOMPARE(attempt(basic(), csr("/O=BxC Security/CN=" + cn, plcSan)),
+		code);
 }
 
 void test_service_enrollment_issue::namesFromAPolicy()
@@ -730,7 +810,8 @@ void test_service_enrollment_issue::loginRefused()
 		if (AuditLog::entries().size() != before)
 			got += " and an entry";
 		return got == code && (code.isEmpty() ||
-				attempt(l, req) == code);
+				attempt(l, req, l.protocol == "cmp" ?
+				message("a") : QByteArray()) == code);
 	};
 	QVERIFY(check(basic(), ""));
 	QVERIFY(check(by(cert), ""));
@@ -768,6 +849,8 @@ void test_service_enrollment_issue::configurationFaults_data()
 	QTest::newRow("no such profile") << "profile" << "document_not_found";
 	QTest::newRow("no such CA") << "ca" << "enrollment_unavailable";
 	QTest::newRow("CA revoked") << "revoked" << "enrollment_unavailable";
+	QTest::newRow("CA above revoked") << "above"
+		<< "enrollment_unavailable";
 	QTest::newRow("alias unreadable") << "alias" << "invalid_enrollment";
 	QTest::newRow("registration unreadable") << "registration"
 		<< "invalid_enrollment";
@@ -789,7 +872,30 @@ void test_service_enrollment_issue::configurationFaults()
 		storeAlias("est", "opcua", { { "ca", "0123" } });
 	else if (fault == "alias")
 		storeAlias("est", "opcua", { { "unknown", 1 } });
-	else if (fault == "revoked")
+	else if (fault == "above") {
+		IssuanceSpec s;
+		s.name = "Enroll Sub CA";
+		s.subject.addEntryByNid(NID_commonName, s.name);
+		s.key = Database.model<db_key>()->newKey(
+				keyjob("EC:prime256v1"), s.name);
+		s.signer = root;
+		s.notBefore = a1time(QDateTime::currentDateTimeUtc());
+		s.notAfter = a1time(QDateTime::currentDateTimeUtc().addDays(99));
+		s.hashAlgo = digest(NID_sha256);
+		s.extensions.basicCA = ExtensionSpec::bc_ca;
+		s.extensions.basicCritical = true;
+		s.extensions.subjectKeyId = true;
+		s.extensions.authorityKeyId = true;
+		s.extensions.keyUsage << "keyCertSign" << "cRLSign";
+		s.extensions.keyUsageCritical = true;
+		pki_x509 *sub = certs()->newCert(ctx, s);
+		ProfileStore::assign(ctx, sub, "profile", "opcua-server");
+		storeAlias("est", "opcua", { { "ca",
+			IssuerState::issuerId(sub) } });
+		QCOMPARE(attempt(basic(), csr("/CN=plc10", plcSan)),
+			QString());
+	}
+	if (fault == "revoked" || fault == "above")
 		QCOMPARE(exec(QString("INSERT INTO revocations (caId, serial, "
 			"date, reasonBit) SELECT %1, '%2', '20260101000000Z', "
 			"1").arg(root->getSqlItemId().toString(),
@@ -933,6 +1039,29 @@ void test_service_enrollment_issue::renewalRefused()
 	QCOMPARE(value("SELECT count(*) FROM enroll_issued"), QString("1"));
 }
 
+/* What only the CN had does not become a name of the SAN */
+void test_service_enrollment_issue::renewalKeepsThePlaceOfAName()
+{
+	prepare();
+	add("{\"application_uri\":\"urn:bxc:lab:plc10\","
+		"\"user\":\"hmi.example.org\",\"allowed_names\":[\"plc10\"]}");
+	const QString subject("/CN=hmi.example.org");
+	const QString more(QString(plcSan) + ",DNS:hmi.example.org");
+	const QString bad("san_not_registered");
+	QCOMPARE(attempt(basic(), csr(subject, more)), bad);
+	QCOMPARE(attempt(basic(), csr(subject, plcSan)), QString());
+	pki_x509 *cert = last.cert;
+	QCOMPARE(attempt(by(cert), csr(subject, more)), bad);
+	QCOMPARE(entry.params["predecessor_id"].toLongLong(),
+		cert->getSqlItemId().toLongLong());
+	QCOMPARE(attempt(by(cert), csr(subject, plcSan)), QString());
+	/* a stolen key: what was renewed with it can be found */
+	QCOMPARE(entry.params["predecessor_id"].toLongLong(),
+		cert->getSqlItemId().toLongLong());
+	QCOMPARE(entry.params["predecessor_serial"].toString(),
+		cert->getSerial().toHex());
+}
+
 /* A certificate a person issued is in no alias */
 void test_service_enrollment_issue::renewalIsNotForeign()
 {
@@ -1074,6 +1203,93 @@ void test_service_enrollment_issue::repeatedRequestIsRevoked()
 	QVERIFY(!last.repeated);
 }
 
+/* The alias would issue something else now */
+void test_service_enrollment_issue::repeatedRequestOfAChangedAlias()
+{
+	prepare();
+	pki_x509 *second = ca("Enroll CA 2");
+	add("{\"allowed_names\":[\"plc10\"]}");
+	storeAlias("est", "opcua", { { "profile", "tls-server-web" } });
+	Request req = csr("/CN=plc10", "DNS:plc10");
+	QCOMPARE(attempt(basic(), req), QString());
+	QCOMPARE(attempt(basic(), req), QString());
+	QVERIFY(last.repeated);
+	storeAlias("est", "opcua", { { "profile", "tls-server-web" },
+		{ "ca", IssuerState::issuerId(second) } });
+	QCOMPARE(attempt(basic(), req), QString());
+	QVERIFY(!last.repeated);
+	QCOMPARE(last.cert->getSigner(), second);
+	/* another profile */
+	QCOMPARE(exec("UPDATE issued_profiles SET profile='opcua-server'"),
+		QString());
+	QCOMPARE(attempt(basic(), req), QString());
+	QVERIFY(!last.repeated);
+}
+
+/* A BER request whose signed part has no length: OpenSSL accepts it, and
+ * every such part begins with the same two bytes */
+void test_service_enrollment_issue::requestsWithoutALength()
+{
+	prepare();
+	add("{\"application_uri\":{\"pattern\":\"urn:bxc:lab:*\"},"
+		"\"allowed_names\":[\"plc10\"]}");
+	auto ber = [this]() {
+		Request req = csr("/CN=plc10", plcSan);
+		if (!req)
+			return req;
+		QByteArray der = req->i2d();
+		const unsigned char *p = (const unsigned char *)der.constData();
+		const unsigned char *end = p + der.size();
+		long len;
+		int tag, xclass;
+		ASN1_get_object(&p, &len, &tag, &xclass, end - p);
+		ASN1_get_object(&p, &len, &tag, &xclass, end - p);
+		QByteArray info = QByteArray("\x30\x80", 2) +
+			QByteArray((const char *)p, len) + QByteArray(2, 0);
+		p += len;
+		ASN1_get_object(&p, &len, &tag, &xclass, end - p);
+		QByteArray algorithm = QByteArray::fromHex("300a06082a8648ce3d040302");
+		QFile file(keyFile);
+		if (!file.open(QIODevice::ReadOnly))
+			return Request();
+		QByteArray pem = file.readAll();
+		BIO *bio = BIO_new_mem_buf(pem.constData(), pem.size());
+		EVP_PKEY *key = PEM_read_bio_PrivateKey(bio, nullptr, nullptr,
+							nullptr);
+		BIO_free(bio);
+		EVP_MD_CTX *md = EVP_MD_CTX_new();
+		size_t size = 256;
+		QByteArray sig(size, 0);
+		bool ok = EVP_DigestSignInit(md, nullptr, EVP_sha256(), nullptr,
+				key) == 1 && EVP_DigestSign(md,
+				(unsigned char *)sig.data(), &size,
+				(const unsigned char *)info.constData(),
+				info.size()) == 1;
+		EVP_MD_CTX_free(md);
+		EVP_PKEY_free(key);
+		sig.truncate(size);
+		QByteArray bits = QByteArray("\x03") + char(size + 1) +
+				QByteArray(1, 0) + sig;
+		QByteArray all = QByteArray("\x30\x80", 2) + info + algorithm +
+				bits + QByteArray(2, 0);
+		req.reset(new pki_x509req("BER request"));
+		if (ok)
+			req->d2i(all);
+		return ok ? std::move(req) : Request();
+	};
+	Request a = ber(), b = ber();
+	QVERIFY(a && b);
+	QVERIFY(a->verify() && b->verify());
+	QCOMPARE(attempt(basic(), a), QString());
+	pki_x509 *first = last.cert;
+	QCOMPARE(attempt(basic(), b), QString());
+	QVERIFY(!last.repeated);
+	QVERIFY(last.cert != first);
+	QCOMPARE(attempt(basic(), a), QString());
+	QVERIFY(last.repeated);
+	QCOMPARE(last.cert, first);
+}
+
 /* The id of a deleted certificate may be given again */
 void test_service_enrollment_issue::repeatedRequestOfAnotherItem()
 {
@@ -1174,6 +1390,21 @@ void test_service_enrollment_issue::failedCommitUsesNothing()
 	QString code = attempt(basic(), req);
 	QCOMPARE(exec("DROP TRIGGER temp.btd356"), QString());
 	QCOMPARE(code, QString("database_error"));
+
+	/* an error inside newCert(), after which the database takes no audit
+	 * entry until the rollback, as PostgreSQL does */
+	QCOMPARE(exec("CREATE TEMP TABLE broken (x)"), QString());
+	QCOMPARE(exec("CREATE TEMP TRIGGER btd356 BEFORE INSERT ON certs BEGIN "
+		"INSERT INTO broken VALUES (1); SELECT RAISE(FAIL, 'full'); END"),
+		QString());
+	QCOMPARE(exec("CREATE TEMP TRIGGER btd356log BEFORE INSERT ON audit_log "
+		"WHEN (SELECT count(*) FROM broken) > 0 BEGIN "
+		"SELECT RAISE(ABORT, 'aborted'); END"), QString());
+	code = attempt(basic(), req);
+	QCOMPARE(value("SELECT count(*) FROM broken"), QString("0"));
+	QCOMPARE(exec("DROP TRIGGER temp.btd356"), QString());
+	QCOMPARE(exec("DROP TRIGGER temp.btd356log"), QString());
+	QCOMPARE(code, QString("database_error"));
 	QCOMPARE(entry.params["registration_id"].toLongLong(), id);
 	QCOMPARE(value("SELECT count(*) FROM enroll_issued"), QString("0"));
 	QCOMPARE(attempt(basic(), req), QString());
@@ -1206,6 +1437,19 @@ void test_service_enrollment_issue::compromisedKey()
 	QCOMPARE(attempt(basic("opcua", "cmp"), csr("/CN=PLC 4", plcSan, key),
 		message("a")), bad);
 	QCOMPARE(attempt(by(renewed), csr("/CN=PLC 1", plcSan, key)), bad);
+	/* the same key with a compressed point */
+#ifdef OPENSSL_PROGRAM
+	const QString compressed = key + ".compressed";
+	QCOMPARE(QProcess::execute(OPENSSL_PROGRAM, { "ec", "-in", key,
+		"-conv_form", "compressed", "-out", compressed }), 0);
+	Request c = csr("/CN=PLC 5", plcSan, compressed);
+	QVERIFY(c);
+	QVERIFY(c->pubHash() != cert->pubHash());
+	QCOMPARE(attempt(basic(), c), bad);
+#endif
+	/* a reason that cannot be read is the worse one */
+	QCOMPARE(exec("UPDATE revocations SET reasonBit='x'"), QString());
+	QCOMPARE(attempt(basic(), csr("/CN=PLC 6", plcSan, key)), bad);
 	QCOMPARE(attempt(by(renewed), csr("/CN=PLC 1", plcSan)), QString());
 }
 
@@ -1254,6 +1498,7 @@ void test_service_enrollment_issue::repeatedMessage()
 	QCOMPARE(attempt(login, req, message("d")), replayed);
 	/* no hash of a message */
 	QCOMPARE(attempt(login, req, "short"), QString("internal_error"));
+	QCOMPARE(attempt(login, req), QString("internal_error"));
 }
 
 /* No revocation can be denied while a row of the table is damaged: nothing

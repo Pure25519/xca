@@ -9,7 +9,9 @@
 
 #include <QCryptographicHash>
 #include <QDateTime>
+#include <QMap>
 #include <QObject>
+#include <QSet>
 
 #include <openssl/asn1.h>
 
@@ -127,26 +129,6 @@ void storeIssued(const Enrollment::Login &l, qint64 registration,
 	execOrThrow(q);
 }
 
-/* The certificate of the row, if it is the answer to the request once more:
- * within the window, still there, not revoked. The id of a deleted item may belong to
- * another certificate now. In the write transaction, after
- * IssuerState::refuseDamagedRows() */
-pki_x509 *answerAgain(const IssuedRow &r, const IsoDuration &window)
-{
-	QDateTime created = QDateTime::fromString(r.created, Qt::ISODate);
-	QDateTime now = QDateTime::currentDateTimeUtc();
-	if (!created.isValid() || created > now ||
-	    window.addTo(created) <= now || !r.item.isValid())
-		return nullptr;
-	pki_x509 *cert = dynamic_cast<pki_x509 *>(
-				Store.find(r.item.toULongLong()));
-	if (!cert || sha256(cert->i2d()) != r.fingerprint)
-		return nullptr;
-	pki_x509 *ca = RenewalSpec::issuerOf(cert);
-	return ca && !IssuerState::isRevoked(ca, cert->getSerial()) ?
-			cert : nullptr;
-}
-
 /* The SHA-256 of what the request signs, as its client encoded it: an ECDSA
  * client that signs the same request again gets another signature */
 QString signedPartHash(const pki_x509req *request)
@@ -160,26 +142,52 @@ QString signedPartHash(const pki_x509req *request)
 	if (ASN1_get_object(&p, &len, &tag, &xclass, end - p) & 0x80)
 		openssl_error();
 	const unsigned char *part = p;
-	if (ASN1_get_object(&p, &len, &tag, &xclass, end - p) & 0x80)
+	int form = ASN1_get_object(&p, &len, &tag, &xclass, end - p);
+	if (form & 0x80)
 		openssl_error();
+	/* BER without a length: its end is not known here, and OpenSSL keeps
+	 * it as it came. The whole request then */
+	if (form & 1)
+		return sha256(der);
 	return sha256(QByteArray(reinterpret_cast<const char *>(part),
 				p - part + len));
 }
 
 /* The public key is in a certificate of this database, of any CA, that is
- * revoked because its private key is no longer safe */
+ * revoked because its private key is no longer safe. Not looked up by
+ * x509super.key_hash: that one is of an encoding, and an EC point has two */
 bool keyIsCompromised(const pki_x509req *request)
 {
+	XSqlQuery q;
+	QSet<QString> serials;
+	SQL_PREPARE(q, "SELECT serial, reasonBit FROM revocations" + noIndex());
+	execOrThrow(q);
+	while (nextOrThrow(q)) {
+		if (IssuerState::compromisesKey(q.value(1)))
+			serials << IssuerState::normalized(
+						q.value(0).toString());
+	}
+	if (serials.isEmpty())
+		return false;
+
 	const EVP_PKEY *key = X509_REQ_get0_pubkey(
 			const_cast<pki_x509req *>(request)->getReq());
 	QString raw = IndexCheck::avoidIndex();
-	XSqlQuery q;
-	SQL_PREPARE(q, "SELECT x509super.item, certs.issuer, certs.cert "
-		"FROM x509super" + raw + " JOIN certs" + raw +
-		" ON certs.item = x509super.item WHERE x509super.key_hash=?");
-	q.bindValue(0, QVariant(request->pubHash()));
+	QStringList items;
+	SQL_PREPARE(q, "SELECT item, serial FROM certs" + raw);
 	execOrThrow(q);
 	while (nextOrThrow(q)) {
+		if (serials.contains(IssuerState::normalized(
+						q.value(1).toString())))
+			items << q.value(0).toString();
+	}
+	SQL_PREPARE(q, "SELECT item, issuer, cert FROM certs" + raw +
+			" WHERE item=?");
+	for (const QString &item : items) {
+		q.bindValue(0, item.toULongLong());
+		execOrThrow(q);
+		if (!nextOrThrow(q))
+			continue;
 		pki_x509 cert;
 		QByteArray der = QByteArray::fromBase64(q.value(2).toByteArray());
 		cert.d2i(der);
@@ -258,6 +266,40 @@ struct Grant
 	bool reusable{ true };
 };
 
+/* The profile a certificate was issued under, empty: none */
+QString profileOf(const pki_x509 *cert)
+{
+	XSqlQuery q;
+	SQL_PREPARE(q, "SELECT profile FROM issued_profiles" +
+			IndexCheck::avoidIndex() + " WHERE item=?");
+	q.bindValue(0, cert->getSqlItemId());
+	execOrThrow(q);
+	return nextOrThrow(q) ? q.value(0).toString() : QString();
+}
+
+/* The certificate of the row, if it is the answer to the request once more:
+ * within the window, still there, valid, not revoked, and what the alias
+ * would issue now: its CA and its profile may have changed since. The id of
+ * a deleted item may belong to another certificate now. In the write
+ * transaction, after IssuerState::refuseDamagedRows() */
+pki_x509 *answerAgain(const IssuedRow &r, const Grant &g)
+{
+	QDateTime created = QDateTime::fromString(r.created, Qt::ISODate);
+	QDateTime now = QDateTime::currentDateTimeUtc();
+	if (!created.isValid() || created > now ||
+	    g.alias.repeatWindow.addTo(created) <= now || !r.item.isValid())
+		return nullptr;
+	pki_x509 *cert = dynamic_cast<pki_x509 *>(
+				Store.find(r.item.toULongLong()));
+	if (!cert || sha256(cert->i2d()) != r.fingerprint ||
+	    !cert->checkDate() || profileOf(cert) != g.profile)
+		return nullptr;
+	pki_x509 *ca = RenewalSpec::issuerOf(cert);
+	return ca && IssuerState::issuerId(ca) == IssuerState::issuerId(g.ca) &&
+		!IssuerState::isRevoked(ca, cert->getSerial()) ?
+			cert : nullptr;
+}
+
 /* The CA certificate that signs for the issuer now */
 pki_x509 *signerOf(const QString &issuer)
 {
@@ -266,17 +308,17 @@ pki_x509 *signerOf(const QString &issuer)
 			continue;
 		/* a revoked one only if there is no other */
 		pki_x509 *ca = RenewalSpec::currentGeneration(c);
-		pki_x509 *above = RenewalSpec::issuerOf(ca);
 		pki_key *key = ca->getRefKey();
-		bool revoked = above &&
-			IssuerState::isRevoked(above, ca->getSerial());
 		/* nobody is there to type a password or a PIN */
 		bool usable = key && !key->isPubKey() && !key->isToken() &&
 			key->getOwnPass() != pki_key::ptPrivate;
-		if (ca->checkDate() && !revoked && usable)
+		/* what it signed would not count for a renewal either */
+		if (ca->checkDate() && usable &&
+		    !DeviceCertificate::issuerRevoked(ca))
 			return ca;
-		unavailable(QObject::tr("The CA '%1' is not valid now, "
-			"revoked or its key cannot be used without a question")
+		unavailable(QObject::tr("The CA '%1' is not valid now, it or "
+			"a CA above it is revoked, or its key cannot be used "
+			"without a question")
 			.arg(ca->getIntName()));
 	}
 	unavailable(QObject::tr("The CA of the enrollment alias is missing"));
@@ -293,13 +335,29 @@ void byRegistration(Grant &g, const Enrollment::Login &l,
 
 	int fitting = 0;
 	QString why;
+	/* A row that cannot be used says nothing about the other devices
+	 * with this name */
+	std::optional<serviceError> fault;
+	qint64 faulty = 0;
+	QMap<QString, Profile> profiles;
 	for (const Enrollment::Registration &row : rows) {
-		RegistrationRules rules = RegistrationRules::fromJson(
-							row.document);
-		QString profile = rules.profile.isEmpty() ? g.alias.profile :
+		RegistrationRules rules;
+		QString profile;
+		try {
+			rules = RegistrationRules::fromJson(row.document);
+			profile = rules.profile.isEmpty() ? g.alias.profile :
 							rules.profile;
-		why = rules.mismatch(names, ProfileStore::profile(profile),
-				inUse == 1);
+			if (!profiles.contains(profile))
+				profiles[profile] =
+					ProfileStore::profile(profile);
+		} catch (serviceError &err) {
+			if (!configurationFault(err.code))
+				throw;
+			fault = err;
+			faulty = row.id;
+			continue;
+		}
+		why = rules.mismatch(names, profiles[profile], inUse == 1);
 		if (!why.isEmpty())
 			continue;
 		fitting++;
@@ -321,22 +379,15 @@ void byRegistration(Grant &g, const Enrollment::Login &l,
 			"%1 registrations of '%2' fit the request")
 			.arg(fitting).arg(l.name));
 	}
+	if (!fitting && fault) {
+		g.values.id = faulty;
+		throw *fault;
+	}
 	if (!fitting)
 		throw serviceError(rows.size() == 1 ? why :
 				QString("registration_no_match"), QObject::tr(
 			"The request fits no registration of '%1'")
 			.arg(l.name));
-}
-
-/* The profile a certificate was issued under, empty: none */
-QString profileOf(const pki_x509 *cert)
-{
-	XSqlQuery q;
-	SQL_PREPARE(q, "SELECT profile FROM issued_profiles" +
-			IndexCheck::avoidIndex() + " WHERE item=?");
-	q.bindValue(0, cert->getSqlItemId());
-	execOrThrow(q);
-	return nextOrThrow(q) ? q.value(0).toString() : QString();
 }
 
 /* Attribute and value, comparable: the request of a client that rebuilt its
@@ -384,8 +435,12 @@ void byCertificate(Grant &g, const Enrollment::Login &l, pki_x509 *cert,
 			Enrollment::registrations(l.protocol, l.label)) {
 		if (here)
 			break;
-		here = !r.retired && RegistrationRules::fromJson(r.document)
-					.profile == g.profile;
+		try {
+			here = !r.retired && RegistrationRules::fromJson(
+					r.document).profile == g.profile;
+		} catch (serviceError &) {
+			/* the row of another device */
+		}
 	}
 	if (g.profile.isEmpty() || !here)
 		unavailable(QObject::tr("The profile '%1' of the certificate "
@@ -494,14 +549,24 @@ Enrollment::Answer Enrollment::issue(const ServiceContext &ctx,
 		capture.emplace();
 	bool hasEntry = false;
 	auto failed = [&](const QString &code) {
-		if (capture)
+		/* PostgreSQL takes no statement after an error, also not the
+		 * entry: then there is none to write again */
+		if (capture) {
+			hasEntry = capture->size() > 0;
 			capture->replayFailures();
+		}
 		if (hasEntry)
 			return;
 		AuditParams p;
 		p.set("protocol", login.protocol).set("alias", login.label);
 		if (g.values.id)
 			p.set("registration_id", g.values.id);
+		if (g.values.replaces) {
+			p.set("predecessor_id", g.values.replaces
+					->getSqlItemId().toLongLong());
+			p.set("predecessor_serial",
+				g.values.replaces->getSerial().toHex());
+		}
 		if (!g.profile.isEmpty())
 			p.set("profile", g.profile);
 		if (g.ca)
@@ -514,8 +579,9 @@ Enrollment::Answer Enrollment::issue(const ServiceContext &ctx,
 				"certificate", QString(), p, code);
 	};
 	try {
-		if (!request || (!messageHash.isEmpty() &&
-				 messageHash.size() != 32))
+		/* a CMP message without its hash could be sent again */
+		if (!request || (messageHash.size() != 32 &&
+		    (!messageHash.isEmpty() || login.protocol == "cmp")))
 			throw serviceError("internal_error", QObject::tr(
 				"An enrollment without a request or with a "
 				"wrong hash of its message"));
@@ -535,6 +601,8 @@ Enrollment::Answer Enrollment::issue(const ServiceContext &ctx,
 				"just changed").arg(login.label));
 		/* what follows asks what is revoked */
 		IssuerState::refuseDamagedRows();
+		/* a repeated answer comes without newCert() and its checks */
+		IndexCheck::gateCertificate();
 
 		Answer answer;
 		IssuedRow row;
@@ -544,8 +612,7 @@ Enrollment::Answer Enrollment::issue(const ServiceContext &ctx,
 					QString::fromLatin1(messageHash.toHex()))) {
 				if (r.at(login) &&
 				    r.requestHash == row.requestHash)
-					answer.cert = answerAgain(r,
-							g.alias.repeatWindow);
+					answer.cert = answerAgain(r, g);
 				if (!answer.cert ||
 				    answer.cert == g.values.replaces)
 					throw serviceError("request_replayed",
@@ -562,7 +629,7 @@ Enrollment::Answer Enrollment::issue(const ServiceContext &ctx,
 			if (!r.at(login))
 				continue;
 			/* only the newest: an older one was renewed since */
-			answer.cert = answerAgain(r, g.alias.repeatWindow);
+			answer.cert = answerAgain(r, g);
 			if (!answer.cert || answer.cert == g.values.replaces)
 				break;
 			stillCovered(g, answer.cert);

@@ -653,6 +653,12 @@ pki_x509 *ProfileStore::issue(const ServiceContext &ctx, pki_x509 *ca,
 		params.set("alias", reg.alias);
 		if (reg.id)
 			params.set("registration_id", reg.id);
+		if (reg.replaces) {
+			params.set("predecessor_id",
+				reg.replaces->getSqlItemId().toLongLong());
+			params.set("predecessor_serial",
+				reg.replaces->getSerial().toHex());
+		}
 	}
 
 	/* newCert() writes its failure entry inside this transaction: kept

@@ -94,6 +94,9 @@ class IssuerState
 	/* keyCompromise, cACompromise or aACompromise: the private key is no
 	 * longer safe (RFC 5280 5.3.1) */
 	static bool compromisesKey(int reason);
+	/* The same for revocations.reasonBit: a value that is no number is
+	 * taken for the worse */
+	static bool compromisesKey(const QVariant &stored);
 	/* A row of any generation of ca revokes serial for one of these;
 	 * damaged rows are not seen */
 	static bool keyCompromised(const pki_x509 *ca, const a1int &serial);

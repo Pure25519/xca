@@ -242,6 +242,7 @@ struct Name {
 	QString value;
 	QByteArray ip{};
 	NameForm normal{};
+	bool isUser{};              // the registered user of an enrollment
 };
 
 QString ia5(const ASN1_IA5STRING *s)
@@ -592,7 +593,9 @@ void Policy::checkCovered(const NameCover &cover, const pki_x509 *cert,
 	if (!cover.active)
 		return;
 	QList<Name> registered;
-	/* for a CN only: compared as text, it need not be a host name */
+	/* for a name of the subject only; a CN is compared as text, it need
+	 * not be a host name */
+	QList<Name> inSubject;
 	QStringList commonNames;
 	if (cover.renewed) {
 		X509 *old = cover.renewed->getCert();
@@ -600,10 +603,10 @@ void Policy::checkCovered(const NameCover &cover, const pki_x509 *cert,
 		const X509_NAME *s = X509_get_subject_name(old);
 		for (int i = 0; i < X509_NAME_entry_count(s); i++) {
 			const X509_NAME_ENTRY *e = X509_NAME_get_entry(s, i);
-			registered << subjectName(e);
+			inSubject << subjectName(e);
 			if (OBJ_obj2nid(X509_NAME_ENTRY_get_object(e)) ==
 							NID_commonName)
-				commonNames << registered.last().value;
+				commonNames << inSubject.last().value;
 		}
 	} else {
 		if (!cover.host.isEmpty())
@@ -612,14 +615,17 @@ void Policy::checkCovered(const NameCover &cover, const pki_x509 *cert,
 			commonNames << cover.user;
 	}
 
-	auto covered = [&](const Name &n, bool cn) {
-		for (const Name &r : registered)
+	enum { san, email, cn };
+	auto covered = [&](const Name &n, int place) {
+		for (const Name &r : place == san ? registered :
+						registered + inSubject)
 			if (sameName(r, n))
 				return true;
 		NameForm value = NameForm::ofDn(n.value);
 		for (const QString &c : commonNames) {
 			NameForm f = NameForm::ofDn(c);
-			if (cn && f.ok() && value.ok() && f.text == value.text)
+			if (place == cn && f.ok() && value.ok() &&
+			    f.text == value.text)
 				return true;
 		}
 		if (cover.renewed)
@@ -628,6 +634,8 @@ void Policy::checkCovered(const NameCover &cover, const pki_x509 *cert,
 		if (n.form == "uri" && !cover.uri.isEmpty() &&
 		    n.value == cover.uri)
 			return true;
+		if (n.form == "ip" && n.ip.size() != 4 && n.ip.size() != 16)
+			return false;
 		if (cover.listed)
 			return anyMatches(n.form == "dns" ? cover.hosts :
 				n.form == "ip" ? cover.addresses :
@@ -648,19 +656,26 @@ void Policy::checkCovered(const NameCover &cover, const pki_x509 *cert,
 
 	X509 *x = cert->getCert();
 	for (const Name &n : sanNames(x))
-		if (!covered(n, false))
+		if (!covered(n, san))
 			refuse(n.value);
 	const X509_NAME *subject = X509_get_subject_name(x);
 	for (int i = 0; i < X509_NAME_entry_count(subject); i++) {
 		const X509_NAME_ENTRY *e = X509_NAME_get_entry(subject, i);
 		Name n = subjectName(e);
+		bool isCn = OBJ_obj2nid(X509_NAME_ENTRY_get_object(e)) ==
+							NID_commonName;
+		/* a NUL or an invisible character: people and old programs
+		 * read another name. Unusual spaces and accents are visible */
+		if (isCn && !NameForm::ofDn(n.value.simplified().normalized(
+				QString::NormalizationForm_C)).ok())
+			refuse(n.value);
 		if (n.form.isEmpty())
 			continue;
-		bool cn = n.form != "email";
 		/* a wildcard in the CN is nobody's name, whatever a rule says;
 		 * nor is one with spaces around it */
-		if ((cn && (n.value.contains('*') ||
-			    n.value != n.value.trimmed())) || !covered(n, cn))
+		if ((isCn && (n.value.contains('*') ||
+			      n.value != n.value.trimmed())) ||
+		    !covered(n, isCn ? cn : email))
 			refuse(n.value);
 	}
 }
@@ -694,6 +709,16 @@ void Policy::check(const IssuanceSpec &spec, const pki_x509 *cert,
 		int nid = OBJ_obj2nid(X509_NAME_ENTRY_get_object(e));
 		QString attr = dnAttributes().key(nid);
 		QString value = NameForm::dnText(X509_NAME_ENTRY_get_data(e));
+		/* a CN a client may take for a host name or an address obeys
+		 * the rules for these, too: in an enrollment nobody looks at
+		 * it before it is signed */
+		if (nid == NID_commonName && spec.cover.active) {
+			Name n = subjectName(e);
+			n.isUser = !spec.cover.user.isEmpty() &&
+				value == spec.cover.user;
+			if (n.form == "dns" || n.form == "ip")
+				names << n;
+		}
 		/* the e-mail address of the subject is an e-mail address */
 		if (nid == NID_pkcs9_emailAddress)
 			names << Name{ "email", value };
@@ -732,6 +757,10 @@ void Policy::check(const IssuanceSpec &spec, const pki_x509 *cert,
 		if (rules.isEmpty())
 			continue;
 		n.normal = normalForm(form, n, rules);
+		/* the registered user is a person: alice.smith only looks like
+		 * a host name. A deny rule holds all the same */
+		if (!n.normal.ok() && n.isUser)
+			continue;
 		if (!n.normal.ok())
 			throw serviceError("policy_name_not_allowed",
 				tr("Policy '%1' cannot compare the %2 '%3': %4")
@@ -744,7 +773,7 @@ void Policy::check(const IssuanceSpec &spec, const pki_x509 *cert,
 					.arg(id, what, n.value, ruleText(r)))
 					.with("rule", rulePath + ".deny");
 		}
-		if (!rules.contains("allow"))
+		if (!rules.contains("allow") || n.isUser)
 			continue;
 		bool allowed = false;
 		for (const QJsonValue &r : rules["allow"].toArray())
