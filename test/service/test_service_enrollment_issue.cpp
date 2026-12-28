@@ -89,7 +89,8 @@ class test_service_enrollment_issue : public ServiceTestCase
 	{
 		return Database.model<db_x509>();
 	}
-	pki_x509 *ca(const QString &name, const QString &job = "EC:prime256v1");
+	pki_x509 *ca(const QString &name, const QString &job = "EC:prime256v1",
+			int days = 1000);
 	void assignPolicy(const QString &name);
 	void storeAlias(const QString &protocol, const QString &label,
 			QJsonObject change = QJsonObject(), bool enabled = true);
@@ -119,6 +120,7 @@ class test_service_enrollment_issue : public ServiceTestCase
 	void exactBytesOfThePattern();
 	void applicationAndWebWithOneLogin();
 	void secondRowOfTheName();
+	void rowOfTheHost();
 	void ambiguous();
 	void faultyRowOfTheName();
 	void secretOfTheOtherRow();
@@ -168,15 +170,15 @@ class test_service_enrollment_issue : public ServiceTestCase
 };
 
 pki_x509 *test_service_enrollment_issue::ca(const QString &name,
-		const QString &job)
+		const QString &job, int days)
 {
 	IssuanceSpec s;
 	s.name = name;
 	s.subject.addEntryByNid(NID_organizationName, "BxC Security");
 	s.subject.addEntryByNid(NID_commonName, name);
 	s.key = Database.model<db_key>()->newKey(keyjob(job), name);
-	s.notBefore = a1time(QDateTime::currentDateTimeUtc().addDays(-1));
-	s.notAfter = a1time(QDateTime::currentDateTimeUtc().addDays(1000));
+	s.notBefore = a1time(QDateTime::currentDateTimeUtc().addDays(-10));
+	s.notAfter = a1time(QDateTime::currentDateTimeUtc().addDays(days));
 	s.hashAlgo = digest(NID_sha256);
 	s.extensions.basicCA = ExtensionSpec::bc_ca;
 	s.extensions.basicCritical = true;
@@ -525,6 +527,19 @@ void test_service_enrollment_issue::secondRowOfTheName()
 	QCOMPARE(attempt(basic(), csr("/CN=plc10", "DNS:plc10")), QString());
 }
 
+/* Two web servers with one login: the host name decides */
+void test_service_enrollment_issue::rowOfTheHost()
+{
+	prepare();
+	const QByteArray row("{\"profile\":\"opcua-https\",\"organization\":"
+		"\"BxC Security\",\"https_host\":\"plc1%.lab.example.org\"}");
+	add(QByteArray(row).replace("%", "0"));
+	qint64 second = add(QByteArray(row).replace("%", "1"));
+	QCOMPARE(attempt(basic(), csr("/CN=plc11.lab.example.org",
+		"DNS:plc11.lab.example.org")), QString());
+	QCOMPARE(entry.params["registration_id"].toLongLong(), second);
+}
+
 void test_service_enrollment_issue::ambiguous()
 {
 	prepare();
@@ -626,6 +641,8 @@ void test_service_enrollment_issue::names_data()
 		<< QString("/CN=Pumpe  S") + QChar(0xfc) + "d" << san << true;
 	QTest::newRow("CN is the address") << ip << "/CN=192.0.2.10" << san
 		<< true;
+	QTest::newRow("CN is the address and a space") << ip
+		<< "/CN=192.0.2.10 " << san << false;
 	QTest::newRow("CN is a foreign address") << ip << "/CN=192.0.2.11"
 		<< san << false;
 	QTest::newRow("CN is an address with a leading zero")
@@ -697,6 +714,10 @@ void test_service_enrollment_issue::commonNameAndPolicy_data()
 		<< "alice.smith" << "";
 	QTest::newRow("user, no host name") << ",\"user\":\"alice_b.smith\""
 		<< "alice_b.smith" << "";
+	/* the registered value fits, but it is not the name of one host */
+	QTest::newRow("user is a wildcard")
+		<< ",\"user\":\"*.lab.example.org\"" << "*.lab.example.org"
+		<< "san_not_registered";
 	QTest::newRow("user, denied") << ",\"user\":\"ca.lab.example.org\""
 		<< "ca.lab.example.org" << denied;
 }
@@ -853,6 +874,10 @@ void test_service_enrollment_issue::loginRefused()
 	QVERIFY(check(by(cert, "other"), "renewal_denied"));
 	QVERIFY(check(by(root), "renewal_denied"));
 	QVERIFY(check(overCmp, "renewal_denied"));
+	/* not with a certificate of this alias either */
+	QCOMPARE(attempt(basic("opcua", "cmp"), req, message("b")), QString());
+	overCmp.certificate = last.cert->i2d();
+	QVERIFY(check(overCmp, "renewal_denied"));
 	revoke(cert, superseded);
 	QVERIFY(check(by(cert), "renewal_denied"));
 
@@ -876,6 +901,7 @@ void test_service_enrollment_issue::configurationFaults_data()
 	QTest::newRow("profile retired") << "retire" << "profile_not_assigned";
 	QTest::newRow("no such profile") << "profile" << "document_not_found";
 	QTest::newRow("no such CA") << "ca" << "enrollment_unavailable";
+	QTest::newRow("CA expired") << "expired" << "enrollment_unavailable";
 	QTest::newRow("CA revoked") << "revoked" << "enrollment_unavailable";
 	QTest::newRow("CA above revoked") << "above"
 		<< "enrollment_unavailable";
@@ -898,6 +924,9 @@ void test_service_enrollment_issue::configurationFaults()
 		storeAlias("est", "opcua", { { "profile", "nothing" } });
 	else if (fault == "ca")
 		storeAlias("est", "opcua", { { "ca", "0123" } });
+	else if (fault == "expired")
+		storeAlias("est", "opcua", { { "ca", IssuerState::issuerId(
+			ca("Expired CA", "EC:prime256v1", -1)) } });
 	else if (fault == "alias")
 		storeAlias("est", "opcua", { { "unknown", 1 } });
 	else if (fault == "above") {
@@ -1098,8 +1127,10 @@ void test_service_enrollment_issue::wrongSignature()
 	add(plcRow);
 	QCOMPARE(attempt(basic(), csr("/CN=plc10", plcSan)), QString());
 	pki_x509 *cert = last.cert;
-	Request good = csr("/CN=plc10", plcSan);
+	/* the URI is wrong too: the signature is looked at first */
+	Request good = csr("/CN=plc10", "URI:urn:evil,DNS:plc10");
 	QVERIFY(good);
+	QCOMPARE(attempt(basic(), good), QString("csr_uri_mismatch"));
 	QByteArray der = good->i2d();
 	der[der.size() - 1] = char(der[der.size() - 1] ^ 1);
 	Request bad(new pki_x509req("wrong signature"));
@@ -1110,6 +1141,27 @@ void test_service_enrollment_issue::wrongSignature()
 	QCOMPARE(attempt(by(cert), bad), code);
 	QCOMPARE(entry.params["predecessor_id"].toLongLong(),
 		cert->getSqlItemId().toLongLong());
+
+	/* the entry ProfileStore::issue() writes itself */
+	::Registration device;
+	device.protocol = "est";
+	device.alias = "opcua";
+	device.applicationUri = "urn:evil";
+	device.replaces = cert;
+	QString got;
+	try {
+		ProfileStore::issue(ctx, root, "opcua-server", bad.get(),
+				nullptr, device);
+	} catch (serviceError &err) {
+		got = err.code;
+	}
+	QCOMPARE(got, code);
+	AuditEntry e = AuditLog::entries().last();
+	QCOMPARE(e.errorCode, code);
+	QCOMPARE(e.params["predecessor_id"].toLongLong(),
+		cert->getSqlItemId().toLongLong());
+	QCOMPARE(e.params["predecessor_serial"].toString(),
+		cert->getSerial().toHex());
 }
 
 /* What only the CN had does not become a name of the SAN */
@@ -1369,9 +1421,12 @@ void test_service_enrollment_issue::repeatedRequestOfAnotherItem()
 	prepare();
 	add(plcRow);
 	Request req = csr("/CN=plc10", plcSan);
+	/* of the same CA and profile: only the fingerprint tells them apart */
+	QCOMPARE(attempt(basic(), csr("/CN=plc10", plcSan)), QString());
+	pki_x509 *another = last.cert;
 	QCOMPARE(attempt(basic(), req), QString());
 	QCOMPARE(exec("UPDATE enroll_issued SET item=" +
-		root->getSqlItemId().toString()), QString());
+		another->getSqlItemId().toString()), QString());
 	QCOMPARE(attempt(basic(), req), QString());
 	QVERIFY(!last.repeated);
 }
