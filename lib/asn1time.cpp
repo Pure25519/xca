@@ -59,12 +59,23 @@ int a1time::from_asn1(const ASN1_TIME *a)
 
 int a1time::fromPlain(const QString &plain)
 {
-	setTimeZone(QTimeZone::systemTimeZone());
-	if (plain == UNDEFINED_DATE)
+	if (plain == UNDEFINED_DATE) {
 		setUndefined();
+		return 0;
+	}
+	/* The value is UTC and never passes through the local time: that
+	 * moved a time in the hour that daylight saving skips (BTD-355) */
+	QDate date;
+	QTime time;
+	if (plain.size() == 15 && plain.endsWith('Z')) {
+		date = QDate::fromString(plain.left(8), "yyyyMMdd");
+		time = QTime::fromString(plain.mid(8, 6), "HHmmss");
+	}
+	/* QDateTime takes midnight for a time that is not valid */
+	if (!date.isValid() || !time.isValid())
+		*this = QDateTime(QDate(), QTime(), QTimeZone::utc());
 	else
-		*this = fromString(plain, GEN_FORMAT);
-	setTimeZone(QTimeZone::utc());
+		*this = QDateTime(date, time, QTimeZone::utc());
 	return isValid() ? 0 : -1;
 }
 
@@ -226,7 +237,7 @@ QString a1time::toPlainUTC() const
 
 QDateTime a1time::now(int delta)
 {
-	return QDateTime::currentDateTime().toUTC().addSecs(delta);
+	return QDateTime::currentDateTimeUtc().addSecs(delta);
 }
 
 void a1time::d2i(QByteArray &ba)
