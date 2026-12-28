@@ -8,6 +8,7 @@
  * as if its OpenSSL call had failed.
  */
 
+#include <QScopeGuard>
 #include <QSet>
 #include <QSqlQuery>
 
@@ -41,10 +42,11 @@ class test_service_crl_build : public ServiceTestCase
 			return -1;
 		return q.value(0).toInt();
 	}
+	QString keyType{ "EC:prime256v1" };
 	pki_key *key(const QString &name)
 	{
 		return Database.model<db_key>()->newKey(ctx,
-			keyjob("EC:prime256v1"), name);
+			keyjob(keyType), name);
 	}
 	pki_x509 *issue(const QString &cn, pki_x509 *signer);
 	pki_x509 *ca{};
@@ -60,12 +62,15 @@ class test_service_crl_build : public ServiceTestCase
 	void stepFails_data();
 	void stepFails();
 	void tenRevocations();
+	void encodedOnce_data();
+	void encodedOnce();
 };
 
 void test_service_crl_build::cleanup()
 {
 	crlBuild::injected.clear();
 	revoked.clear();
+	keyType = "EC:prime256v1";
 	ServiceTestCase::cleanup();
 }
 
@@ -206,6 +211,65 @@ void test_service_crl_build::tenRevocations()
 	QVERIFY(X509_CRL_get_ext_by_NID(c, NID_authority_key_identifier,
 					-1) >= 0);
 	QVERIFY(X509_CRL_get_ext_by_NID(c, NID_issuer_alt_name, -1) >= 0);
+}
+
+void test_service_crl_build::encodedOnce_data()
+{
+	QTest::addColumn<QString>("type");
+	QTest::addColumn<bool>("deterministic");
+	QTest::newRow("RSA") << "RSA:2048" << true;
+	QTest::newRow("Ed25519") << "ED25519" << true;
+	QTest::newRow("EC") << "EC:prime256v1" << false;
+}
+
+/* newCrl() keeps the bytes of the signed CRL (BTD-355). They are the ones
+ * that OpenSSL encodes from the content, and signs again */
+void test_service_crl_build::encodedOnce()
+{
+	QFETCH(QString, type);
+	QFETCH(bool, deterministic);
+	keyType = type;
+	setupCa(10);
+	QVERIFY(ca);
+	pki_crl *crl = Database.model<db_crl>()->newCrl(ctx, crljob(ca));
+	QVERIFY(crl);
+	const QByteArray der = crl->i2d();
+	/* decoded from its own bytes: OpenSSL has a fingerprint only then */
+	X509_CRL *decoded = X509_CRL_dup(crl->getCrl());
+	QVERIFY(decoded);
+	int differs = X509_CRL_match(crl->getCrl(), decoded);
+	X509_CRL_free(decoded);
+	QCOMPARE(differs, 0);
+
+	/* a changed CRL has no kept bytes */
+	X509_CRL *built = X509_CRL_dup(crl->getCrl());
+	QVERIFY(built);
+	auto release = qScopeGuard([&built]() { X509_CRL_free(built); });
+	auto encode = [&built]() {
+		QByteArray ba(i2d_X509_CRL(built, nullptr), 0);
+		unsigned char *p = reinterpret_cast<unsigned char *>(ba.data());
+		i2d_X509_CRL(built, &p);
+		return ba;
+	};
+	QCOMPARE(X509_CRL_sort(built), 1);
+	QCOMPARE(encode(), der);
+
+	EVP_PKEY *pkey = KeyUnlock::decrypt(ca->getRefKey());
+	QVERIFY(pkey);
+	int size = X509_CRL_sign(built, pkey, ca->getRefKey()->signatureDigest(
+						crljob(ca).hashAlgo));
+	EVP_PKEY_free(pkey);
+	QVERIFY(size > 0);
+	QCOMPARE(encode() == der, deterministic);
+	QCOMPARE(X509_CRL_verify(const_cast<X509_CRL *>(crl->getCrl()),
+				X509_get0_pubkey(ca->getCert())), 1);
+
+	/* the stored one */
+	QSqlQuery q;
+	QVERIFY(q.exec("SELECT crl, hash FROM crls") && q.next());
+	QCOMPARE(QByteArray::fromBase64(q.value(0).toByteArray()), der);
+	QCOMPARE(q.value(1).toUInt(), pki_base::hash(der));
+	QVERIFY(!q.next());
 }
 
 XCA_SERVICE_TEST_MAIN(test_service_crl_build)
