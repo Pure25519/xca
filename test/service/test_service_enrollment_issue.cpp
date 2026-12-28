@@ -729,7 +729,7 @@ void test_service_enrollment_issue::renewalUnderANewPolicy()
 {
 	prepare();
 	add("{\"application_uri\":\"urn:bxc:lab:plc10\","
-		"\"allowed_names\":[\"www.example.org\"]}");
+		"\"allowed_names\":[\"www.example.org\",\"plc10\"]}");
 	const QString subject("/O=BxC Security/CN=www.example.org");
 	QCOMPARE(attempt(basic(), csr(subject, plcSan)), QString());
 	pki_x509 *cert = last.cert;

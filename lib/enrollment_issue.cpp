@@ -446,7 +446,8 @@ void byCertificate(Grant &g, const Enrollment::Login &l, pki_x509 *cert,
 			if (!rules.user.isEmpty())
 				g.values.cover.users << rules.user;
 		} catch (serviceError &) {
-			/* the row of another device */
+			/* most likely the row of another device; if not, its
+			 * user is taken for a host name and may be refused */
 		}
 	}
 	if (g.profile.isEmpty() || !here)
