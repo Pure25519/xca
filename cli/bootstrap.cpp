@@ -1396,8 +1396,8 @@ void Run::evaluateEnrollment()
 		}
 		decisions << d;
 		if (d.action == "error")
-			uncheckedList << unchecked(d.id, tr("its registrations, "
-				"until its error is corrected"));
+			uncheckedList << unchecked("enrollment:" + d.id, tr(
+				"its registrations, until its error is corrected"));
 		else if (e.skipReason.isEmpty())
 			evaluateRegistrations(i, states);
 	}
