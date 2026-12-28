@@ -308,13 +308,18 @@ pki_x509 *signerOf(const QString &issuer)
 			continue;
 		/* a revoked one only if there is no other */
 		pki_x509 *ca = RenewalSpec::currentGeneration(c);
+		pki_x509 *above = RenewalSpec::issuerOf(ca);
 		pki_key *key = ca->getRefKey();
 		/* nobody is there to type a password or a PIN */
 		bool usable = key && !key->isPubKey() && !key->isToken() &&
 			key->getOwnPass() != pki_key::ptPrivate;
-		/* what it signed would not count for a renewal either */
-		if (ca->checkDate() && usable &&
-		    !DeviceCertificate::issuerRevoked(ca))
+		/* Itself, also if another certificate of the CA replaced it;
+		 * and the CAs above: what it signed would not count for a
+		 * renewal either */
+		bool revoked = (above && IssuerState::isRevoked(above,
+						ca->getSerial())) ||
+				DeviceCertificate::issuerRevoked(ca);
+		if (ca->checkDate() && usable && !revoked)
 			return ca;
 		unavailable(QObject::tr("The CA '%1' is not valid now, it or "
 			"a CA above it is revoked, or its key cannot be used "
@@ -429,6 +434,7 @@ void sameSubject(X509_REQ *request, const X509 *cert, const Profile &p)
 void byCertificate(Grant &g, const Enrollment::Login &l, pki_x509 *cert,
 		pki_x509req *request)
 {
+	g.values.replaces = cert;
 	g.profile = profileOf(cert);
 	bool here = g.profile == g.alias.profile;
 	for (const Enrollment::Registration &r :
@@ -459,7 +465,6 @@ void byCertificate(Grant &g, const Enrollment::Login &l, pki_x509 *cert,
 	if (p.cnSource() == "https-host")
 		g.values.httpsHost = old.commonNames.value(0);
 	g.values.cover.renewed = cert;
-	g.values.replaces = cert;
 }
 
 /* Everything the answer depends on, read from the tables. g is filled as

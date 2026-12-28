@@ -136,6 +136,7 @@ class test_service_enrollment_issue : public ServiceTestCase
 	void caWithPasswordOfItsOwn();
 	void caByKeyType();
 	void newestGenerationSigns();
+	void supersededGenerationSignsNothing();
 	void renewal();
 	void renewalRefused_data();
 	void renewalRefused();
@@ -707,8 +708,11 @@ void test_service_enrollment_issue::commonNameAndPolicy()
 	assignPolicy("ot-lab-names");
 	add("{\"application_uri\":\"urn:bxc:lab:plc10\"" + members.toUtf8() +
 		"}");
-	QCOMPARE(attempt(basic(), csr("/O=BxC Security/CN=" + cn, plcSan)),
-		code);
+	const QString subject("/O=BxC Security/CN=" + cn);
+	QCOMPARE(attempt(basic(), csr(subject, plcSan)), code);
+	/* who got the certificate can renew it */
+	if (code.isEmpty())
+		QCOMPARE(attempt(by(last.cert), csr(subject, plcSan)), code);
 }
 
 void test_service_enrollment_issue::namesFromAPolicy()
@@ -966,6 +970,27 @@ void test_service_enrollment_issue::newestGenerationSigns()
 		next->getSqlItemId().toLongLong());
 }
 
+/* Revoked, and the certificate that replaces it is not valid yet: nobody
+ * signs */
+void test_service_enrollment_issue::supersededGenerationSignsNothing()
+{
+	prepare();
+	add(plcRow);
+	RenewalSpec r;
+	r.predecessor = root;
+	r.notBefore = a1time(QDateTime::currentDateTimeUtc().addDays(1));
+	r.notAfter = a1time(QDateTime::currentDateTimeUtc().addDays(2000));
+	r.hashAlgo = digest(NID_sha256);
+	QVERIFY(certs()->renew(ctx, { r }).value(0));
+	QCOMPARE(attempt(basic(), csr("/CN=plc10", plcSan)), QString());
+	QCOMPARE(exec(QString("INSERT INTO revocations (caId, serial, date, "
+		"reasonBit) VALUES (%1, '%2', '20260101000000Z', 4)")
+		.arg(root->getSqlItemId().toString(),
+		root->getSerial().toHex())), QString());
+	QCOMPARE(attempt(basic(), csr("/CN=plc10", plcSan)),
+		QString("enrollment_unavailable"));
+}
+
 /* Unchanged, under a CA without any allow rule, without a registration; and
  * with fewer names */
 void test_service_enrollment_issue::renewal()
@@ -1036,6 +1061,8 @@ void test_service_enrollment_issue::renewalRefused()
 	pki_x509 *cert = last.cert;
 	QCOMPARE(attempt(by(cert), csr(subject, san)), code);
 	QCOMPARE(entry.params["profile"].toString(), QString("opcua-server"));
+	QCOMPARE(entry.params["predecessor_id"].toLongLong(),
+		cert->getSqlItemId().toLongLong());
 	QCOMPARE(value("SELECT count(*) FROM enroll_issued"), QString("1"));
 }
 

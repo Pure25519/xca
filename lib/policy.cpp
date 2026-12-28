@@ -560,6 +560,31 @@ bool sameName(const Name &a, const Name &b)
 	return x.ok() && y.ok() && x.text == y.text;
 }
 
+/* The same text in the normal form of the subject */
+bool sameText(const QString &a, const QString &b)
+{
+	NameForm x = NameForm::ofDn(a), y = NameForm::ofDn(b);
+	return x.ok() && y.ok() && x.text == y.text;
+}
+
+/* A CN that is not taken for a host name although it may look like one: the
+ * registered user, and in a renewal what the old certificate has as its CN,
+ * which may be a user, too */
+bool isUserName(const NameCover &cover, const QString &cn)
+{
+	if (!cover.renewed)
+		return sameText(cover.user, cn) && !cn.isEmpty();
+	const X509_NAME *s = X509_get_subject_name(cover.renewed->getCert());
+	for (int i = 0; i < X509_NAME_entry_count(s); i++) {
+		const X509_NAME_ENTRY *e = X509_NAME_get_entry(s, i);
+		if (OBJ_obj2nid(X509_NAME_ENTRY_get_object(e)) ==
+							NID_commonName &&
+		    sameText(NameForm::dnText(X509_NAME_ENTRY_get_data(e)), cn))
+			return true;
+	}
+	return false;
+}
+
 bool anyMatches(const QList<NamePattern> &patterns, const QString &value)
 {
 	for (const NamePattern &p : patterns)
@@ -596,7 +621,6 @@ void Policy::checkCovered(const NameCover &cover, const pki_x509 *cert,
 	/* for a name of the subject only; a CN is compared as text, it need
 	 * not be a host name */
 	QList<Name> inSubject;
-	QStringList commonNames;
 	if (cover.renewed) {
 		X509 *old = cover.renewed->getCert();
 		registered = sanNames(old);
@@ -604,15 +628,10 @@ void Policy::checkCovered(const NameCover &cover, const pki_x509 *cert,
 		for (int i = 0; i < X509_NAME_entry_count(s); i++) {
 			const X509_NAME_ENTRY *e = X509_NAME_get_entry(s, i);
 			inSubject << subjectName(e);
-			if (OBJ_obj2nid(X509_NAME_ENTRY_get_object(e)) ==
-							NID_commonName)
-				commonNames << inSubject.last().value;
 		}
 	} else {
 		if (!cover.host.isEmpty())
 			registered << Name{ "dns", cover.host };
-		if (!cover.user.isEmpty())
-			commonNames << cover.user;
 	}
 
 	enum { san, email, cn };
@@ -621,13 +640,8 @@ void Policy::checkCovered(const NameCover &cover, const pki_x509 *cert,
 						registered + inSubject)
 			if (sameName(r, n))
 				return true;
-		NameForm value = NameForm::ofDn(n.value);
-		for (const QString &c : commonNames) {
-			NameForm f = NameForm::ofDn(c);
-			if (place == cn && f.ok() && value.ok() &&
-			    f.text == value.text)
-				return true;
-		}
+		if (place == cn && isUserName(cover, n.value))
+			return true;
 		if (cover.renewed)
 			return false;
 		/* the bytes that were compared with the registration */
@@ -714,8 +728,7 @@ void Policy::check(const IssuanceSpec &spec, const pki_x509 *cert,
 		 * it before it is signed */
 		if (nid == NID_commonName && spec.cover.active) {
 			Name n = subjectName(e);
-			n.isUser = !spec.cover.user.isEmpty() &&
-				value == spec.cover.user;
+			n.isUser = isUserName(spec.cover, value);
 			if (n.form == "dns" || n.form == "ip")
 				names << n;
 		}
@@ -757,8 +770,8 @@ void Policy::check(const IssuanceSpec &spec, const pki_x509 *cert,
 		if (rules.isEmpty())
 			continue;
 		n.normal = normalForm(form, n, rules);
-		/* the registered user is a person: alice.smith only looks like
-		 * a host name. A deny rule holds all the same */
+		/* a person: alice.smith only looks like a host name. A deny
+		 * rule holds all the same */
 		if (!n.normal.ok() && n.isUser)
 			continue;
 		if (!n.normal.ok())
