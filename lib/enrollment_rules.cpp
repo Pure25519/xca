@@ -110,6 +110,11 @@ AliasRules AliasRules::fromJson(const QString &protocol,
 	return a;
 }
 
+QStringList AliasRules::issuers() const
+{
+	return cas.values();
+}
+
 QString AliasRules::issuerFor(const QString &keyType) const
 {
 	return cas.value(QString(), cas.value(

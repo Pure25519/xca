@@ -1,6 +1,30 @@
 # xca-server: operation
 
-The probes and the metrics are in [METRICS.md](METRICS.md). This page is about the CRLs of the CAs.
+The probes and the metrics are in [METRICS.md](METRICS.md). This page is about the checks for the enrollment and the CRLs of the CAs.
+
+## Enrollment: checks at the start (BTD-356)
+
+**A role must name a client certificate with `sha256` if its issuer is a CA where devices enroll**, that is a CA of an enabled alias of the bootstrap file. By subject and issuer alone, a device could get a certificate with the subject of an administrator from that CA and log in with it. Otherwise the server does not start: exit code 2 and the code `role_needs_sha256`, with the JSON pointer of the entry, for example `/roles/0/client_certs/1`. `POST /v1/reload` answers 422 with the same code, and SIGHUP writes it to stderr; the roles in use stay. `--check-config` opens no database and cannot tell.
+
+```json
+{ "subject": "CN=admin,O=BxC", "issuer": "CN=Device CA", "sha256": "<fingerprint of the certificate>" }
+```
+
+Only enabled aliases count. Certificates issued while an alias was enabled are valid until they expire or are revoked: keep `sha256` in the role after the alias has been disabled. Better still, issue the certificates of administrators from a CA of their own.
+
+**A CA whose key the server cannot use** is named once at the start, on stderr and with its id in `cannot_sign` of the audit entry `server.start`. The server starts anyway, and an alias of this CA answers `enrollment_unavailable`.
+
+```json
+{ "event": "ca_cannot_sign", "ca_id": 7, "ca_name": "Own CA", "code": "key_password_required" }
+```
+
+| Code | Meaning |
+|---|---|
+| `key_password_required` | The key has a password of its own, and nobody types it here. Give it the password of the database |
+| `key_on_token` | The key is on a token, which asks for a PIN |
+| `no_private_key` | The database has only the certificate; named only for a CA of an enabled alias |
+
+The line `crl_not_issued` below is a different one: it comes when a CRL of such a CA is due.
 
 ## The CRL scheduler (BTD-355)
 

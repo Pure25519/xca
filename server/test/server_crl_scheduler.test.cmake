@@ -5,6 +5,7 @@ if(NOT WIN32)
 	${SERVER_DIR}/test/test_crl_scheduler.cpp
 	${SERVER_DIR}/config.cpp ${SERVER_DIR}/config.h
 	${SERVER_DIR}/crl_scheduler.cpp ${SERVER_DIR}/crl_scheduler.h
+	${SERVER_DIR}/enrollment_start.cpp ${SERVER_DIR}/enrollment_start.h
 	${SERVER_DIR}/session.cpp ${SERVER_DIR}/session.h
 	${SERVER_DIR}/tls.cpp ${SERVER_DIR}/tls.h
 	${SERVER_DIR}/worker.cpp ${SERVER_DIR}/worker.h)

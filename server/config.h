@@ -36,11 +36,13 @@ class ConfigError
   public:
 	QString pointer;
 	QString message;
-	ConfigError(const QString &p, const QString &m)
-		: pointer(p), message(m)
+	QString code;
+	ConfigError(const QString &p, const QString &m,
+			const QString &c = "invalid_config")
+		: pointer(p), message(m), code(c)
 	{
 	}
-	/* "<pointer>: <message>", the detail of invalid_config */
+	/* "<pointer>: <message>", the detail of the error */
 	QString detail() const;
 };
 

@@ -29,6 +29,7 @@
 #include "connections.h"
 #include "read.h"
 #include "config.h"
+#include "enrollment_start.h"
 #include "metrics.h"
 #include "session.h"
 #include "tls.h"
@@ -359,7 +360,7 @@ void reload(Context &ctx, const Identity &id, const httplib::Request &req,
 			ctx.roles, id.actor, peerCertificate(sslOf(req)),
 			ctx.timeout);
 	if (r.state == JobResult::done && r.body.contains("invalid_config")) {
-		problem(res, 422, "invalid_config",
+		problem(res, 422, r.body["code"].toString(),
 			r.body["detail"].toString(), QJsonObject{
 				{ "field", r.body["field"] } });
 		return;
@@ -860,6 +861,7 @@ JobResult reloadConfiguration(DbWorker &worker, const Config &config,
 					"restart"));
 			std::shared_ptr<const RoleTable> t =
 				RoleTable::build(c);
+			checkEnrollmentRoles(c);
 			std::shared_ptr<const ClientCrls> crls =
 				loadClientCrls(c.tlsClientCrl, *cas,
 					clientCrls().get(), &error);
@@ -894,8 +896,9 @@ JobResult reloadConfiguration(DbWorker &worker, const Config &config,
 			appendEntry(actor, AuditLog::actionConfigReload,
 				"configuration", file, QVariantMap{
 					{ "reason", e.detail() } },
-				"failure", "invalid_config");
+				"failure", e.code);
 			return QJsonObject{ { "invalid_config", true },
+				{ "code", e.code },
 				{ "field", e.pointer },
 				{ "detail", e.detail() } };
 		}

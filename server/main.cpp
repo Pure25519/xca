@@ -105,7 +105,7 @@ int fail(const QString &code, const QString &detail, int rc = exitFailure)
 
 int configError(const ConfigError &e)
 {
-	return fail("invalid_config", e.detail(), exitConfig);
+	return fail(e.code, e.detail(), exitConfig);
 }
 
 int uiwriter(UI *, UI_STRING *)
@@ -137,7 +137,8 @@ void reloadOnSignal(DbWorker &worker, const Config &config,
 			{ "event", "config_reload" }, { "trigger", "SIGHUP" },
 			{ "crl_next_update", r.body["crl_next_update"] } });
 	else if (r.state == JobResult::done)
-		fail("invalid_config", QObject::tr("SIGHUP: nothing changed: %1")
+		fail(r.body["code"].toString(), QObject::tr(
+			"SIGHUP: nothing changed: %1")
 			.arg(r.body["detail"].toString()));
 	else if (r.state == JobResult::timedOut)
 		fail("job_timeout", QObject::tr("SIGHUP: the reload is still "
@@ -258,7 +259,14 @@ int serve(const Config &config, const OperationTable &operations)
 	if (opened.state != JobResult::done) {
 		worker.shutdown([]() { return closeSession(); });
 		stopHealth();
-		return fail(opened.code, opened.detail);
+		return fail(opened.code, opened.detail,
+			opened.code == "role_needs_sha256" ? exitConfig :
+							exitFailure);
+	}
+	for (const QJsonValue &v : opened.body["cannot_sign"].toArray()) {
+		QJsonObject o = v.toObject();
+		o["event"] = "ca_cannot_sign";
+		JsonReport::write(stderr, o);
 	}
 
 	/* refused handshakes: auth.denied without an actor */

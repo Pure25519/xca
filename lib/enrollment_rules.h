@@ -51,6 +51,7 @@ class AliasRules
 			const QByteArray &document);
 	/* The issuer for a key (Profile::keyType()), empty: none */
 	QString issuerFor(const QString &keyType) const;
+	QStringList issuers() const;
 };
 
 /* The names of a request or certificate a registration is compared with */

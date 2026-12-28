@@ -233,6 +233,9 @@ const QStringList &AuditParams::allowList()
 		/* the earliest nextUpdate of the client CRLs of xca-server
 		 * at its start and reload (BTD-313) */
 		"crl_next_update",
+		/* the CAs xca-server cannot sign with at its start, by their
+		 * ids (BTD-356) */
+		"cannot_sign",
 		/* what database.reindex repaired (BTD-372) */
 		"tables", "findings",
 	};
