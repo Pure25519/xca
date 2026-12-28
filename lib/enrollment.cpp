@@ -389,11 +389,13 @@ void checkStored(const Enrollment::Registration &reg)
 }
 
 /* The alias of the table with this label. In MariaDB OPCUA and opcua are
- * one key: another case is refused everywhere */
+ * one key: another case is refused, except to remove what is there */
 std::optional<Enrollment::Alias> storedAlias(const QString &protocol,
-		const QString &label)
+		const QString &label, bool exact = false)
 {
 	for (const Enrollment::Alias &a : Enrollment::aliases()) {
+		if (exact && a.label != label)
+			continue;
 		if (a.protocol != protocol ||
 		    a.label.compare(label, Qt::CaseInsensitive) != 0)
 			continue;
@@ -479,8 +481,11 @@ void Enrollment::store(const ServiceContext &ctx, const Alias &given,
 {
 	Alias alias = given;
 	alias.enabled = alias.enabled && !removed;
-	checkAlias(alias.protocol, alias.label);
-	checkDocument(alias.document);
+	/* what another program stored can always be removed */
+	if (!removed) {
+		checkAlias(alias.protocol, alias.label);
+		checkDocument(alias.document);
+	}
 	AuditParams p = AuditParams().set("protocol", alias.protocol)
 			.set("alias", alias.label).set("enabled", alias.enabled);
 	const QString change = removed ? AuditLog::actionAliasRemove :
@@ -488,7 +493,9 @@ void Enrollment::store(const ServiceContext &ctx, const Alias &given,
 	auditedTransaction(ctx, change, "enrollment",
 			aliasId(alias.protocol, alias.label), p, [&]() {
 		std::optional<Alias> known = storedAlias(alias.protocol,
-				alias.label);
+				alias.label, removed);
+		require(known || !removed, QObject::tr("There is no enrollment "
+			"alias '%1'").arg(alias.label));
 		XSqlQuery q;
 		SQL_PREPARE(q, known ?
 			"UPDATE enroll_aliases" + noIndex() +
@@ -505,7 +512,7 @@ void Enrollment::store(const ServiceContext &ctx, const Alias &given,
 					QDateTime::currentDateTimeUtc()));
 		execOrThrow(q);
 		std::optional<Alias> now = storedAlias(alias.protocol,
-				alias.label);
+				alias.label, removed);
 		stored(now && now->document == alias.document &&
 			now->enabled == alias.enabled);
 		QStringList changed;
@@ -600,8 +607,12 @@ void Enrollment::update(const ServiceContext &ctx, const Registration &reg,
 			&hash);
 	}, [&]() {
 		std::optional<Row> old;
-		for (const Row &r : rows(reg.protocol, reg.label, reg.name)) {
-			if (r.reg.id == reg.id)
+		/* rows() finds nothing by an empty name, which only another
+		 * program can have stored */
+		for (const Row &r : reg.name.isEmpty() ?
+				rows(reg.protocol, reg.label) :
+				rows(reg.protocol, reg.label, reg.name)) {
+			if (r.reg.id == reg.id && r.reg.name == reg.name)
 				old = r;
 		}
 		require(old.has_value(), QObject::tr("There is no registration "

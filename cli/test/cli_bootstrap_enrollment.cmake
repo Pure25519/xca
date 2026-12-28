@@ -224,8 +224,9 @@ has_warnings("line back" registration_used)
 entry_is("line back" registration ${REG} changed "[\"retired\"]")
 value_is("line back" "SELECT COUNT(*) FROM enroll_registrations" 2)
 
-# a row changed by hand gets the values and the secret of the file; its use
-# count is not protected and stays
+# a row whose identity was changed by hand is another registration: a new one is
+# made. With other changes it gets the values and the secret of the file, and
+# its use count stays
 sql("by hand" "UPDATE enroll_registrations SET document='{}' WHERE id=1")
 apply("by hand" "${BASE}" 1 1 0 1)
 enrolls("by hand" plc dev env:SECRET_A plc1x "Line CA One")
@@ -261,7 +262,44 @@ list(REMOVE_DUPLICATES w)
 has_warnings("unknown secret back" enrollment_key_replaced
     registration_secret_unknown registration_used)
 set(ENV{REG} "${SECRET_A}")
+# a removed row that was used and that nobody can read may have had this secret
+sql("used" "UPDATE enroll_registrations SET uses=1 WHERE id=2")
 apply("first secret" "${BASE}" 1 1 0 1)
+has_warnings("first secret" registration_secret_unknown)
+
+# two rows nobody can read: the one that was used comes back
+apply("both out" "${j}" 0 1 0 1)
+sql("uses" "UPDATE enroll_registrations SET uses=0, retired=1")
+sql("used" "UPDATE enroll_registrations SET uses=1 WHERE id=3")
+sql("key lost" "DELETE FROM enroll_keys")
+apply("used one back" "${BASE}" 0 1 1 0)
+entry_is("used one back" registration ${REG} id 3)
+# in use, not used, but a used one nobody can read: it is said
+sql("swap" "UPDATE enroll_registrations SET retired=1-retired WHERE id IN (3, 5)")
+sql("key lost" "DELETE FROM enroll_keys")
+apply("used one stays out" "${BASE}" 0 1 1 0)
+entry_is("used one stays out" registration ${REG} id 5)
+has_warnings("used one stays out" enrollment_key_replaced
+    registration_secret_unknown)
+
+# an error in the middle of the writing leaves nothing behind
+string(JSON j SET "${BASE}" enrollment 0 repeat_window "\"PT5M\"")
+string(JSON j SET "${j}" enrollment 0 registrations 0 organization "\"BxC\"")
+sql("trigger" "CREATE TRIGGER no_rows BEFORE UPDATE ON enroll_registrations BEGIN SELECT RAISE(ABORT, 'refused'); END")
+db_state(before)
+bs_write(middle.json "${j}")
+bxc("error in the middle" 1 bootstrap --file "${file}" --db "${DB}")
+db_state(after)
+if(NOT before STREQUAL after)
+  fail("error in the middle: the database changed:\n${before}\n---\n${after}")
+endif()
+sql("no trigger" "DROP TRIGGER no_rows")
+
+# what another program stored can be removed
+sql("no name" "INSERT INTO enroll_registrations (id, protocol, label, name, document, uses, created, retired) SELECT 99, protocol, label, '', '{}', 0, created, 0 FROM enroll_registrations WHERE id=1")
+sql("no protocol" "INSERT INTO enroll_aliases (protocol, label, document, enabled, created) SELECT 'scep', 'x', '{', 1, created FROM enroll_aliases WHERE label='plc'")
+apply("odd rows" "${BASE}" 0 2 0 2)
+apply("odd rows again" "${BASE}" 0 2 0 0)
 
 # what this version cannot do disables the alias it had
 string(JSON j SET "${BASE}" enrollment 0 approval "\"manual\"")

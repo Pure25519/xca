@@ -101,7 +101,9 @@ class RegistrationRules
 	/* Whether one request can fit both: it is refused then as
 	 * registration_ambiguous. p and q: the profiles of the two. Patterns
 	 * are compared by the text before their first and after their last
-	 * '*' only */
+	 * '*' only. Two values of user, organization or https_host that
+	 * differ count as separate, although a request without a CN or an O,
+	 * or with both hosts, fits both */
 	bool overlaps(const Profile &p, const RegistrationRules &other,
 			const Profile &q) const;
 };

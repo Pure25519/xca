@@ -324,6 +324,9 @@ class Decision
 	Enrollment::Alias alias{};
 	Enrollment::Registration row{};
 	bool newSecret{};               // the row gets that of the file
+	/* a used registration with this identity whose secret nobody can
+	 * read, if another row is taken or a new one made */
+	qint64 usedUnknown{};
 };
 
 class Run
@@ -1137,14 +1140,21 @@ void Run::matchRow(Decision &d, const QList<Enrollment::Registration> &rows,
 	const QString id = registrationIdentity(r.name, r.doc);
 	/* in use or retired, by what is known of the secret */
 	QMap<int, Enrollment::Registration> active, retired;
+	/* of several rows in the same state the one that was used more: the
+	 * others must not make it new again */
+	auto keep = [](QMap<int, Enrollment::Registration> &m, int state,
+			const Enrollment::Registration &row) {
+		if (!m.contains(state) || m[state].uses <= row.uses)
+			m[state] = row;
+	};
 	for (const Enrollment::Registration &row : rows) {
 		if (registrationIdentity(row.name, jsonOf(row.document)) != id)
 			continue;
 		if (ctx.plan && !row.retired)
-			active[Enrollment::sameSecret] = row;
+			keep(active, Enrollment::sameSecret, row);
 		else if (!ctx.plan)
-			(row.retired ? retired : active)[states.value(row.id,
-				Enrollment::unreadableSecret)] = row;
+			keep(row.retired ? retired : active, states.value(
+				row.id, Enrollment::unreadableSecret), row);
 	}
 	auto take = [&d](const Enrollment::Registration &row, bool repair) {
 		d.row = row;
@@ -1167,6 +1177,12 @@ void Run::matchRow(Decision &d, const QList<Enrollment::Registration> &rows,
 		 !active.contains(Enrollment::otherSecret) &&
 		 !retired.contains(Enrollment::otherSecret))
 		take(retired[Enrollment::unreadableSecret], true);
+	if (d.hasRow && !d.newSecret)
+		return;
+	const Enrollment::Registration old = retired.value(
+				Enrollment::unreadableSecret);
+	if (old.id != d.row.id && old.uses > d.row.uses)
+		d.usedUnknown = old.id;
 }
 
 void Run::evaluateRegistration(Decision &d)
@@ -1209,6 +1225,13 @@ void Run::evaluateRegistration(Decision &d)
 			.arg(jsonMember(r.pointer, "allowed_names"), name,
 				r.name, e.id()));
 
+	if (d.usedUnknown && !rules.reusable)
+		warningList << qMakePair(QString("registration_secret_unknown"),
+			tr("%1: a removed registration '%2' of the alias %3 (id "
+			"%4) was used, and its secret cannot be read: if it was "
+			"this one, the registration can be used once more; a new "
+			"secret is safe").arg(r.pointer, r.name, e.id())
+			.arg(d.usedUnknown));
 	if (!d.hasRow) {
 		d.action = "create";
 		d.row.document = documentOf(r.doc);
@@ -1251,7 +1274,6 @@ void Run::evaluateRegistrations(int enr, const QMap<qint64,
 	if (dbOpen)
 		rows = Enrollment::registrations(e.protocol, e.label);
 	QList<qint64> taken;
-	QList<Profile> profiles;
 	for (int i = 0; i < e.registrations.size(); i++) {
 		const RegistrationDef &r = e.registrations[i];
 		Decision d;
@@ -1278,24 +1300,35 @@ void Run::evaluateRegistrations(int enr, const QMap<qint64,
 				"registration, and whether a removed one comes "
 				"back with its use count"));
 	}
+	/* each profile once: a name can have hundreds of registrations. One
+	 * that is missing is an error of its registration */
+	QMap<QString, Profile> profiles;
+	auto profileOf = [&e](const RegistrationDef &r) {
+		return r.rules.profile.isEmpty() ? e.profile : r.rules.profile;
+	};
+	QSet<QString> tried;
+	for (const RegistrationDef &r : e.registrations) {
+		const QString id = profileOf(r);
+		if (tried.contains(id))
+			continue;
+		tried << id;
+		try {
+			profiles[id] = enrollmentProfile(e, id, r.pointer);
+		} catch (serviceError &) {
+			continue;
+		}
+	}
 	for (int i = 1; i < e.registrations.size(); i++) {
 		for (int k = 0; k < i; k++) {
 			const RegistrationDef &a = e.registrations[i],
 					&b = e.registrations[k];
 			if (a.name != b.name)
 				continue;
-			try {
-				Profile p = enrollmentProfile(e, a.rules.profile
-					.isEmpty() ? e.profile : a.rules.profile,
-					a.pointer);
-				Profile q = enrollmentProfile(e, b.rules.profile
-					.isEmpty() ? e.profile : b.rules.profile,
-					b.pointer);
-				if (!a.rules.overlaps(p, b.rules, q))
-					continue;
-			} catch (serviceError &) {
-				continue;       // an error of the registration
-			}
+			auto p = profiles.constFind(profileOf(a)),
+				q = profiles.constFind(profileOf(b));
+			if (p == profiles.constEnd() || q == profiles.constEnd() ||
+			    !a.rules.overlaps(*p, b.rules, *q))
+				continue;
 			warningList << qMakePair(QString("registration_overlap"),
 				tr("%1: one request can fit this registration "
 				"and %2; it is refused then "
@@ -1362,7 +1395,10 @@ void Run::evaluateEnrollment()
 			record(d, err);
 		}
 		decisions << d;
-		if (e.skipReason.isEmpty() && d.action != "error")
+		if (d.action == "error")
+			uncheckedList << unchecked(d.id, tr("its registrations, "
+				"until its error is corrected"));
+		else if (e.skipReason.isEmpty())
 			evaluateRegistrations(i, states);
 	}
 	for (const Enrollment::Alias &a : stored) {

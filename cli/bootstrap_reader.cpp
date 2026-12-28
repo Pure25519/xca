@@ -711,7 +711,8 @@ RegistrationRules ruleOf(const QString &member, const QJsonValue &v,
 	}
 }
 
-RegistrationDef readRegistration(const QJsonValue &v, const QString &ptr)
+RegistrationDef readRegistration(const QJsonValue &v, const QString &ptr,
+		const QString &protocol)
 {
 	const char *badFile = "invalid_bootstrap_file";
 	auto mp = [&ptr](const char *m) { return jsonMember(ptr, m); };
@@ -725,6 +726,10 @@ RegistrationDef readRegistration(const QJsonValue &v, const QString &ptr)
 	r.name = asString(o["name"], mp("name"), 1);
 	if (r.name.toUtf8().size() > 255)
 		bad(mp("name"), tr("has more than 255 bytes in UTF-8"));
+	/* HTTP Basic ends the name at the first one (RFC 7617) */
+	if (protocol == "est" && r.name.contains(':'))
+		bad(mp("name"), tr("must have no colon: no EST client could log "
+			"in with it"));
 	r.secret.pointer = mp("secret");
 	r.secret.value = secretRef(o["secret"], r.secret.pointer);
 	if (o.contains("validity")) {
@@ -949,7 +954,7 @@ EnrollmentDef readEnrollment(const FileDef &f, const QJsonValue &v,
 		QJsonArray a = asArray(o["registrations"], rp, 0);
 		for (int i = 0; i < a.size(); i++)
 			e.registrations << readRegistration(a[i],
-						jsonItem(rp, i));
+						jsonItem(rp, i), e.protocol);
 	}
 	return e;
 }

@@ -924,7 +924,7 @@ unchecked database: '/data/lab.xdb' does not exist: every object would be create
 
 | Member of a registration | Meaning |
 |---|---|
-| `name`, `secret` | the login; at most 255 bytes, a reference like every secret. Several registrations of an entry can have one name, they then have one secret |
+| `name`, `secret` | the login; the name has at most 255 bytes, for EST no colon; the secret is a reference like every other. Several registrations of an entry can have one name, they then have one secret |
 | `application_uri` | the URI, or `{"pattern": "urn:bxc:lab:*"}`: `*` stands for one or more letters, digits, `.`, `_`, `-` or `~`; no regular expression |
 | `allowed_names` | host names, IP addresses and mailboxes the request may have. `*` is one label of a host or one number of an IPv4 address, `192.0.2.0/24` a network. Missing: the `allow` rules of the CA's policies decide, and without one every such name is refused; `[]`: none |
 | `organization`, `user`, `https_host` | compared with the request under every profile, and put into the certificate where the profile takes them from the registration |
@@ -968,24 +968,33 @@ What a second run does with the stored rows:
   entry once the file is applied (`profile_not_assigned`) or makes the key itself
   (`profile_key_source`). A registration without a value its profile needs
   (`profile_registration_missing`, `profile_registration_uri`), with one that no request could
-  fit (`profile_registration_invalid`), with a short secret (`registration_secret_too_short`).
+  fit (`profile_registration_invalid`), with a short secret (`registration_secret_too_short`)
+  or one that is not UTF-8 (`registration_secret_invalid`).
 - **Warnings** besides those above: `registration_overlap` (one request can fit two registrations of
-  one name; it is refused then with `registration_ambiguous`), `profile_option_unused` (the
+  one name; it is refused then with `registration_ambiguous`; two that differ in `user`,
+  `organization` or `https_host` are not named, although a request without a CN or an O, or with
+  both hosts, fits both), `profile_option_unused` (the
   profile puts the value into no certificate), `no_first_certificate` (`tls-client-cert` only
   renews).
 - **--plan** reads no secret. It cannot tell that only a secret changed, nor that a removed
-  registration would come back; `unchecked` says so for each registration.
+  registration would come back; `unchecked` says so for each registration. The registrations of an
+  entry with an error are not looked at until it is corrected.
 - **Removing a registration does not stop renewals with a certificate already issued. Revoking the
   certificate does.** Renewals also stop when the alias is disabled or removed, or when the last
   registration with the profile of that certificate is gone and the alias has another profile.
 - **A row changed without the password** (SQL) is never used. The next run writes the values and the
-  secret of the file into it (`changed`: `secret_unreadable`). Not protected are the use count,
+  secret of the file into it (`changed`: `secret_unreadable`). If the change concerns `name`,
+  `application_uri`, `user`, `https_host` or `profile`, it is another registration: the row is
+  removed and a new one made, not used yet. Not protected are the use count,
   the creation time and the deletion of rows, nor is a whole older copy of a row recognized.
 - **A password changed by another program** (XCA, a build before `bxc_schema` 7) leaves the key of
-  the secrets behind: every login is refused with `enrollment_unavailable`. The next run
+  the secrets behind; it can also be missing or damaged. Then every login is refused with `enrollment_unavailable`. The next run
   replaces the key and stores the secrets of the file again (warning `enrollment_key_replaced`,
   audit entry `enrollment.key_replace`). Whether a removed registration had the same secret is
-  then unknown: it comes back with its use count (`registration_secret_unknown`).
+  then unknown: it comes back with its use count (`registration_secret_unknown`). If there are other
+  rows of this registration that can be read or are in use, the old one stays removed, and the same
+  warning says that a one-time registration may be used once more. A new secret is safe in both
+  cases.
 - **A restored backup** does not know the requests and messages seen since: a one-time registration
   used after the backup can be used again.
 - Audit: `enrollment.alias_create`, `enrollment.alias_update`, `enrollment.alias_remove`,
