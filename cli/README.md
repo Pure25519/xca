@@ -710,8 +710,8 @@ bxc-pki bootstrap --file lab.json [--db <db>] [--password <source>] [--plan]
 ```
 
 One JSON file (bxc-pki `schemas/bootstrap.schema.json`, `urn:bxc-pki:schema:bootstrap:v1`)
-describes the PKI; `bootstrap` sets up its `database`, `cas`, `profiles` and `policies` in ONE
-transaction (all or nothing) and is idempotent (bxc-pki PLAN.md 8.2).
+describes the PKI; `bootstrap` sets up its `database`, `cas`, `profiles`, `policies` and
+`enrollment` in ONE transaction (all or nothing) and is idempotent (bxc-pki PLAN.md 8.2).
 
 - **Reader** (`bootstrap_reader.cpp`): a strict typed reader, no schema library. The members
   of this phase are checked as the schema checks them (types, enums, patterns, required and
@@ -724,7 +724,7 @@ transaction (all or nothing) and is idempotent (bxc-pki PLAN.md 8.2).
   fraction of a second in a timestamp (`invalid_value`), a CRL distribution point that is no
   strict URI (`invalid_uri`). Bootstrap checks of the file: CA ids unique, every `parent` a CA
   of the file, no cycle; CAs are set up parents first. `server` and `roles` (Phase 3, BTD-160),
-  `enrollment`, `ocsp`, `publishers`, `rollover` and `"parent": "external"` (with every CA
+  `ocsp`, `publishers`, `rollover` and `"parent": "external"` (with every CA
   below it) are Phase 4 or later: they are checked for their type only and listed in
   `bootstrap.skipped`, never an error, so one `lab.json` works across phases. The bxc-pki side
   cross-checks the reader against the real schema (`bootstrap --plan` against check-jsonschema);
@@ -801,7 +801,7 @@ transaction (all or nothing) and is idempotent (bxc-pki PLAN.md 8.2).
 - **Secrets**: every secret field of the file is a reference (`env:`, `file:` or `op://`); a
   literal is `invalid_bootstrap_file` at its pointer and never shown, also in elements of later
   phases. Before the database is opened the real run reads every reference it uses (the
-  database password, `key_password` of the CAs it sets up) through the BTD-30 sources: an
+  database password, `key_password` of the CAs and the secrets of the registrations it sets up) through the BTD-30 sources: an
   unreadable one is `missing_password` at its pointer, an `op://` reference
   `unresolved_secret_reference` naming the field and the route (`op run` or `op inject` into
   an `env:` reference); the fork contains no 1Password code (`cli_bootstrap_errors` checks the
@@ -817,14 +817,15 @@ transaction (all or nothing) and is idempotent (bxc-pki PLAN.md 8.2).
   that leaves the file hash unchanged and needs no password source, and a missing database
   is not created. An entry written without the password would be unsigned, and repeated
   plans would grow the unsigned tail past the checkpoint interval (BTD-110), so that the next
-  writer fails with `audit_checkpoint_missing`. It lists every object as create, keep, update, skip
+  writer fails with `audit_checkpoint_missing`. It lists every object as create, keep, update, remove, skip
   or error (an error of one object, e.g. `bootstrap_conflict` or `not_supported`, is an entry
   with `error`, exit code 0; an error of the file ends the plan as in the real run) and under
   `unchecked` every check it could not do: the secret references, the private keys and
-  passwords of existing CAs, key generation, signatures and the issuance checks of new CAs.
+  passwords of existing CAs, key generation, signatures, the issuance checks of new CAs and the
+  secrets of the registrations.
 - **Audit**: `bootstrap.apply` (object type `database`) is the first entry of the run's
   transaction, on an empty database seq 1 (a new database writes no entry before it), with
-  `file_sha256`, `schema`, `created`, `kept`, `updated`, `skipped`; the entries of every object
+  `file_sha256`, `schema`, `created`, `kept`, `updated`, `removed`, `skipped`; the entries of every object
   follow (`profile.create`, `policy.create`, `key.generate`, `certificate.issue`,
   `ca.crl_settings`, `crl.generate`, `profile.assign`, ...). Any error rolls the run back; the
   failure entries of the service calls are written again after the rollback, followed by
@@ -836,7 +837,7 @@ transaction (all or nothing) and is idempotent (bxc-pki PLAN.md 8.2).
 ```json
 {"file": "lab.json", "file_sha256": "<hex>", "schema": "urn:bxc-pki:schema:bootstrap:v1",
  "database": "/data/bxc-pki.xdb",
- "counts": {"created": 10, "kept": 0, "updated": 0, "skipped": 6, "errors": 0},
+ "counts": {"created": 14, "kept": 0, "updated": 0, "removed": 0, "skipped": 5, "errors": 0},
  "entries": [
   {"kind": "profile", "bootstrap_id": "root-ca", "pointer": "/profiles/0", "action": "create",
    "type": "profile", "name": "root-ca", "source": "profiles/root-ca.json", "version": 1},
@@ -846,23 +847,30 @@ transaction (all or nothing) and is idempotent (bxc-pki PLAN.md 8.2).
    "subject": "CN=...", "issuer_bootstrap_id": null, "issued_with": "root-ca",
    "profiles": ["issuing-ca"], "policies": [],
    "not_before": "...", "not_after": "...", "crl_id": 4, "crl_number": 1,
-   "next_update": "...", "definition_sha256": "<hex>"}],
+   "next_update": "...", "definition_sha256": "<hex>"},
+  {"kind": "enrollment", "bootstrap_id": "est:opcua-server", "pointer": "/enrollment/0",
+   "action": "create", "type": "enrollment", "protocol": "est", "name": "opcua-server",
+   "enabled": true, "ca": "ot-rsa-issuing", "profile": "tls-server"},
+  {"kind": "registration", "bootstrap_id": "est:opcua-server/idial",
+   "pointer": "/enrollment/0/registrations/0", "action": "create", "type": "registration",
+   "protocol": "est", "alias": "opcua-server", "name": "idial", "id": 1, "uses": 0,
+   "not_after": null}],
  "skipped": [{"element": "/server", "reason": "the server TLS of xca-server comes in Phase 3 (BTD-160)"}],
  "unchecked": [{"object": "ca:ot-rsa-root", "check": "..."}]}
 ```
 
   `action` is create, keep, update (with `changed`: `crl`, `distribution_points`, `aia`, `profiles`, `policies`, `document`,
-  `retired`),
-  skip (with `reason`) or, with `--plan`, error (with `error`: `code`, `detail`; also entries of
-  kind `secret` for an `op://` reference). With `--plan` a new CA has `id`, `serial`,
+  `retired`; for an alias and a registration below), remove, skip (with `reason`) or, with `--plan`, error (with `error`: `code`, `detail`; also entries of
+  kind `secret` for an `op://` reference). `bootstrap_id` of a registration is not unique: an alias
+  can have several of one name; `id` is. With `--plan` a new CA has `id`, `serial`,
   `fingerprint`, `issuer`, `crl_*` and `next_update` null; `unchecked` is present only with
   `--plan`. With `--text` the result is printed for people: the objects written, the counts,
   one line per object with kind, bootstrap id, action and database id (the item id of a CA,
-  the version of a profile or policy, `-` while there is none), `changed`, the reason of a skip
+  the id of a registration, the version of a profile or policy, `-` while there is none), `changed`, the reason of a skip
   or the error of an entry, then the skipped elements and, with `--plan`, the unchecked steps:
 
 ```
-bootstrap lab.json: created 10, kept 0, updated 0, skipped 6, errors 0
+bootstrap lab.json: created 14, kept 0, updated 0, removed 0, skipped 5, errors 0
 profile root-ca: create, version -
 ca ot-rsa-root: create, id -
 ca ot-p256-issuing: update, id 9 (changed: profiles, policies)
@@ -871,7 +879,7 @@ unchecked database: '/data/lab.xdb' does not exist: every object would be create
 ```
 - **Warning codes**: `issued_with_mismatch`, `ca_url_outdated` and `ca_url_kept` (above), `no_cdp` for each CA
   without `crl.distribution_points`, `ca_urls_invalid` and `crl_settings_invalid` for a damaged row that the values of the
-  file replace, besides the warnings of every command.
+  file replace, those of Enrollment below, besides the warnings of every command.
 - **Error codes**: `invalid_bootstrap_file`, `bootstrap_conflict`,
   `unresolved_secret_reference`; from the checks above `invalid_validity`, `invalid_value`,
   `invalid_subject`, `ca_url_in_use`, `ca_urls_invalid`, `crl_settings_invalid`, `missing_password`, `unknown_reference`,
@@ -881,6 +889,117 @@ unchecked database: '/data/lab.xdb' does not exist: every object would be create
   `/cas/2/subject` for an attribute of `subject`): `/cas/2/subject: 'CN=R,O=' is no RFC 4514
   distinguished name: the value of O is empty`; on the command line the source is the option
   (`--subject 'CN=x,C=DEU' is no RFC 4514 distinguished name: ...`).
+
+### Enrollment (BTD-356)
+
+`enrollment` lists the access points for devices, one entry per EST label or CMP path. An entry
+(an **alias**) names the CA, or one CA per key type, the profile and how a client logs in; its
+`registrations` say who may ask for which certificate. xca-server does not serve EST and CMP yet
+(BTD-360, BTD-361); what bootstrap stores is what they will use.
+
+```json
+"enrollment": [
+  {"protocol": "est", "label": "opcua-server", "profile": "opcua-server", "auth": "basic",
+   "ca": {"rsa": "ot-rsa-issuing", "ec-p256": "ot-p256-issuing"},
+   "registrations": [
+     {"name": "plc12", "secret": "env:PLC12_SECRET", "application_uri": "urn:bxc:lab:plc12",
+      "allowed_names": ["plc12.lab.example.org", "192.0.2.12"], "validity": "P30D",
+      "reusable": false},
+     {"name": "gateway", "secret": "file:/run/secrets/gateway", "reusable": true,
+      "application_uri": {"pattern": "urn:bxc:lab:*"}, "allowed_names": ["*.lab.example.org"]}]}]
+```
+
+| Member of an entry | Meaning |
+|---|---|
+| `protocol`, `label` | `est` or `cmp`; the label is unique per protocol |
+| `enabled` | default true |
+| `ca` | id of a CA of this file, or an object from key type (`rsa`, `ec-p256`, `ec-p384`, `brainpool`, `ed25519` or an OPC UA CertificateType) to such an id |
+| `profile` | signs requests (`key_source` csr) and is assigned to every CA of the entry |
+| `auth` | EST: `basic`, `tls-client-cert`; CMP: `pbm` |
+| `min_secret_length` | characters a secret needs: default 16, at least 12 |
+| `repeat_window` | how long a repeated request gets the certificate already issued: default `PT10M` |
+| `path_alias` | CMP: another path of the same access point, not one of xca-server (`/v1`, `/crl`, `/ca`, `/ocsp`, `/.well-known`) |
+| `pbm` | CMP: `owf` (sha1, sha256), `mac` (hmac-sha1, hmac-sha256), `iterations_min` and `iterations_max` within 500 to 100000, `salt_min` from 16 |
+| `trusted_client_cas` | stored, without effect yet (warning `trusted_client_cas_unused`) |
+
+| Member of a registration | Meaning |
+|---|---|
+| `name`, `secret` | the login; the name has at most 255 bytes, for EST no colon; the secret is a reference like every other. Several registrations of an entry can have one name, they then have one secret |
+| `application_uri` | the URI, or `{"pattern": "urn:bxc:lab:*"}`: `*` stands for one or more letters, digits, `.`, `_`, `-` or `~`; no regular expression |
+| `allowed_names` | host names, IP addresses and mailboxes the request may have. `*` is one label of a host or one number of an IPv4 address, `192.0.2.0/24` a network. Missing: the `allow` rules of the CA's policies decide, and without one every such name is refused; `[]`: none |
+| `organization`, `user`, `https_host` | compared with the request under every profile, and put into the certificate where the profile takes them from the registration |
+| `profile` | in place of that of the entry |
+| `reusable` | default true; false: for one certificate only. A device that renews with its login needs true |
+| `validity` | how long after its creation the registration can be used; missing: no end |
+
+**Generate the secrets**, for example with `openssl rand -base64 24`: bootstrap can check their
+length, not whether they can be guessed. They are stored encrypted under the database password.
+
+**Very broad patterns.** `*` as a host, `0.0.0.0/0` and `::/0` are accepted, with the warning
+`registration_pattern_broad` in every run and with `--plan`; it names the alias, the registration
+and the pattern. The audit entry of the registration has them in `broad_patterns`. Whoever has the
+secret of such a registration gets a certificate for every name of that kind.
+
+**Names are compared strictly, the CN too.** A CN that has the form of a host name or an IP address
+must be covered like a name of the SAN. A CN with a space at its edge, or `010.0.0.1`, which some
+programs read as `10.0.0.1` and others as `8.0.0.1`, is covered by no pattern. The client gets
+`san_not_registered`.
+
+What a second run does with the stored rows:
+
+| In the file | What happens |
+|---|---|
+| the same | `keep` |
+| other values of an entry | `update` of the alias |
+| other `allowed_names`, `organization`, `reusable` or `validity` | `update` in place: the use count stays, `validity` still counts from the first creation |
+| another secret | the old registration is removed, a new one made, not used yet |
+| another `name`, `application_uri`, `user`, `https_host` or `profile` | the same: another registration |
+| a registration is gone | `remove` |
+| it comes back with its old secret | `update` (`changed`: `retired`): it is the old one, with its use count and its creation time. Warning `registration_used` or `registration_expired` if it cannot be used any more; a new secret makes a new registration |
+| an entry is gone | `remove`: the alias is disabled, its registrations are removed |
+| an entry is skipped | the alias is disabled if it was stored, its registrations stay |
+| no member `enrollment` | nothing is touched; `"enrollment": []` removes everything |
+
+- **Skipped** with a reason: `approval` `manual`, `auth` `pbmac1` and `signature`, `eku_default`, and
+  an entry with a CA that is skipped.
+- **Refused:** a CA whose key has a password of its own (`key_password_required`) or is on a token
+  (`key_on_token`): nobody types it in xca-server. A CA whose private key is missing
+  (`no_private_key`). A profile that is not assigned to a CA of the
+  entry once the file is applied (`profile_not_assigned`) or makes the key itself
+  (`profile_key_source`). A registration without a value its profile needs
+  (`profile_registration_missing`, `profile_registration_uri`), with one that no request could
+  fit (`profile_registration_invalid`), with a short secret (`registration_secret_too_short`)
+  or one that is not UTF-8 (`registration_secret_invalid`).
+- **Warnings** besides those above: `registration_overlap` (one request can fit two registrations of
+  one name; it is refused then with `registration_ambiguous`; two that differ in `user`,
+  `organization` or `https_host` are not named, although a request without a CN or an O, or with
+  both hosts, fits both), `profile_option_unused` (the
+  profile puts the value into no certificate), `no_first_certificate` (`tls-client-cert` only
+  renews).
+- **--plan** reads no secret. It cannot tell that only a secret changed, nor that a removed
+  registration would come back; `unchecked` says so for each registration. The registrations of an
+  entry with an error are not looked at until it is corrected.
+- **Removing a registration does not stop renewals with a certificate already issued. Revoking the
+  certificate does.** Renewals also stop when the alias is disabled or removed, or when the last
+  registration with the profile of that certificate is gone and the alias has another profile.
+- **A row changed without the password** (SQL) is never used. The next run writes the values and the
+  secret of the file into it (`changed`: `secret_unreadable`). If the change concerns `name`,
+  `application_uri`, `user`, `https_host` or `profile`, it is another registration: the row is
+  removed and a new one made, not used yet. Not protected are the use count,
+  the creation time and the deletion of rows, nor is a whole older copy of a row recognized.
+- **A password changed by another program** (XCA, a build before `bxc_schema` 7) leaves the key of
+  the secrets behind; it can also be missing or damaged. Then every login is refused with `enrollment_unavailable`. The next run
+  replaces the key and stores the secrets of the file again (warning `enrollment_key_replaced`,
+  audit entry `enrollment.key_replace`). Whether a removed registration had the same secret is
+  then unknown: it comes back with its use count (`registration_secret_unknown`). If there are other
+  rows of this registration that can be read or are in use, the old one stays removed, and the same
+  warning says that a one-time registration may be used once more. A new secret is safe in both
+  cases.
+- **A restored backup** does not know the requests and messages seen since: a one-time registration
+  used after the backup can be used again.
+- Audit: `enrollment.alias_create`, `enrollment.alias_update`, `enrollment.alias_remove`,
+  `enrollment.registration_create`, `enrollment.registration_update`,
+  `enrollment.registration_remove`, with alias, id, name and the changed members.
 
 ## mtc-verify (BTD-337, experimental)
 
@@ -960,4 +1079,5 @@ literal, unresolvable and `op://` secrets, conflicts, an error in the middle of 
 `issued_with`, `profiles` and `policies` of the wrong type or not unique, unknown ids as
 `unknown_reference`, DN errors with the pointer instead of `--subject`, `--text`),
 own key passwords, skipped offline roots and the link dependencies (`ldd`, no 1Password
-library); `cli_bootstrap_urls` the URLs of the CAs (BTD-354).
+library); `cli_bootstrap_urls` the URLs of the CAs (BTD-354);
+`cli_bootstrap_enrollment` and `cli_bootstrap_enrollment_errors` its section `enrollment` (BTD-356).

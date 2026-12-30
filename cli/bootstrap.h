@@ -17,6 +17,7 @@
 #include <QStringList>
 
 #include "lib/crl_policy.h"
+#include "lib/enrollment_rules.h"
 #include "cli.h"
 
 namespace bxcpki {
@@ -77,6 +78,45 @@ class DocDef
 	QJsonObject doc{};
 };
 
+/* One line of registrations: name and secret, and who may ask for what */
+class RegistrationDef
+{
+  public:
+	QString pointer{};              // /enrollment/<i>/registrations/<k>
+	QString name{};
+	SecretField secret{};
+	QJsonObject doc{};              // lib/enrollment_rules.h
+	RegistrationRules rules{};      // the same, read
+	IsoDuration validity{};         // from the creation; invalid: no end
+};
+
+/* One entry of enrollment: an EST label or a CMP path */
+class EnrollmentDef
+{
+  public:
+	QString pointer{};              // /enrollment/<i>
+	QString protocol{}, label{};
+	bool enabled{ true };
+	QJsonValue ca{};                // a CA id, or key type to CA id
+	QString profile{};
+	QString auth{};
+	/* the other members of the alias document but trusted_client_cas:
+	 * profile, auth, repeat_window, min_secret_length, path_alias, pbm */
+	QJsonObject doc{};
+	QStringList trustedCas{};       // CA ids
+	int minSecretLength{};
+	QString skipReason{};           // not set up in this phase
+	QList<RegistrationDef> registrations{};
+
+	/* the id in the report: est:opcua-server */
+	QString id() const
+	{
+		return protocol + ":" + label;
+	}
+	/* The CA ids of ca with their JSON pointer */
+	QList<QPair<QString, QString> > cas() const;
+};
+
 class FileDef
 {
   public:
@@ -86,6 +126,8 @@ class FileDef
 	SecretField dbPassword{}, dbKeyPassword{};
 	QList<CaDef> cas{};             // parents before their children
 	QList<DocDef> docs{};           // profiles, then policies
+	bool hasEnrollment{};           // also with an empty list
+	QList<EnrollmentDef> enrollment{};
 	/* elements not set up in this phase: pointer and reason */
 	QList<QPair<QString, QString> > skipped{};
 
@@ -97,6 +139,11 @@ class FileDef
  * schema takes but the fork does not) with the JSON pointer in front of
  * the detail */
 FileDef readBootstrapFile(const QString &path);
+
+/* What makes a registration another one: name, application_uri, https_host,
+ * user and profile of its document, as text; every other member can change
+ * in place */
+QString registrationIdentity(const QString &name, const QJsonObject &doc);
 
 /* JSON pointers (RFC 6901) and errors naming them */
 QString jsonMember(const QString &ptr, const QString &key);

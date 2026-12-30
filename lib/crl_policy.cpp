@@ -574,6 +574,20 @@ QDateTime CrlPolicy::nextUpdate(const QDateTime &thisUpdate) const
 	return validity.addTo(thisUpdate);
 }
 
+crljob CrlPolicy::job(pki_x509 *ca, const QDateTime &thisUpdate,
+		const QString &trigger) const
+{
+	crljob j(ca);
+	j.trigger = trigger;
+	j.lastUpdate = a1time(thisUpdate);
+	j.nextUpdate = a1time(nextUpdate(thisUpdate));
+	const pki_key *key = ca->getRefKey();
+	/* EdDSA, ML-DSA, SLH-DSA */
+	if (key && keytype::byType(key->getKeyType()).fixed())
+		j.hashAlgo = digest(QString());
+	return j;
+}
+
 QDateTime CrlPolicy::reissueAt(const pki_crl *crl) const
 {
 	QDateTime t = crl->getLastUpdate(), n = crl->getNextUpdate();

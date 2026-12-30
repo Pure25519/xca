@@ -27,6 +27,7 @@
 
 #include <QByteArray>
 #include <QList>
+#include <QMap>
 #include <QString>
 
 #include <optional>
@@ -64,7 +65,7 @@ class Enrollment
 		QByteArray document{};  // JSON
 		QString notAfter{};     // RFC 3339 UTC, empty: no end
 		qint64 uses{};
-		QString created{};      // RFC 3339, set when it is stored
+		QString created{};      // RFC 3339; empty: when it is stored
 		bool retired{};
 	};
 
@@ -79,8 +80,10 @@ class Enrollment
 	/* Adds the alias or replaces document and enabled of the stored one.
 	 * Throws serviceError invalid_enrollment for a value the table
 	 * cannot hold, or a label that differs from a stored one only in
-	 * upper and lower case */
-	static void store(const ServiceContext &ctx, const Alias &alias);
+	 * upper and lower case. removed: the alias goes, and is audited so:
+	 * its row stays, disabled */
+	static void store(const ServiceContext &ctx, const Alias &alias,
+			bool removed = false);
 
 	/* --- registrations: never deleted, only retired */
 	/* All rows of an alias in the order of their ids, as stored: whether
@@ -96,8 +99,28 @@ class Enrollment
 	/* Changes document, notAfter and retired of the row with reg.id; its
 	 * alias, name and secret stay. A row whose secret does not decrypt
 	 * can only be retired, it loses the secret; otherwise serviceError
-	 * registration_unreadable */
-	static void update(const ServiceContext &ctx, const Registration &reg);
+	 * registration_unreadable. secret: such a row gets this one; it is
+	 * no way to change a secret that can be read (invalid_enrollment) */
+	static void update(const ServiceContext &ctx, const Registration &reg,
+			const Passwd *secret = nullptr);
+
+	/* --- for a writer that has the secrets (bootstrap) */
+	struct Presented
+	{
+		QString protocol{};
+		QString label{};
+		QString name{};
+		Passwd secret{};
+	};
+	enum SecretState { sameSecret, otherSecret, unreadableSecret };
+	/* How the presented secret compares with that of every row of its
+	 * name, retired and expired ones included, by id. All of them are
+	 * unreadable if the key is missing or does not open */
+	static QMap<qint64, SecretState> compare(
+			const QList<Presented> &secrets);
+	/* A new key in place of one that does not open: every secret under
+	 * the old one is lost, the rows stay. False: nothing to do */
+	static bool replaceLostKey(const ServiceContext &ctx);
 
 	/* --- the login. Neither function asks for a password, nor whether
 	 * the alias exists and is enabled: the caller does that first. */

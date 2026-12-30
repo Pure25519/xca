@@ -26,6 +26,9 @@
  * any more (BTD-313). The expiry and the result of the SIGHUP go to stderr. One that
  * comes while the server starts is done after the start.
  *
+ * The CRL scheduler (BTD-355, crl_scheduler.h) issues the CRLs of the CAs that
+ * are due, at the start and while the server runs.
+ *
  * Exit codes: 0 ok, 1 an error at run time, 2 a refused configuration or
  * command line and database_in_use. Errors are one JSON error object on
  * stderr (the form of bxc-pki), e.g. {"code":"invalid_config",
@@ -63,6 +66,7 @@
 #include "auth.h"
 #include "config.h"
 #include "connections.h"
+#include "crl_scheduler.h"
 #include "health.h"
 #include "metrics.h"
 #include "session.h"
@@ -101,7 +105,7 @@ int fail(const QString &code, const QString &detail, int rc = exitFailure)
 
 int configError(const ConfigError &e)
 {
-	return fail("invalid_config", e.detail(), exitConfig);
+	return fail(e.code, e.detail(), exitConfig);
 }
 
 int uiwriter(UI *, UI_STRING *)
@@ -133,7 +137,8 @@ void reloadOnSignal(DbWorker &worker, const Config &config,
 			{ "event", "config_reload" }, { "trigger", "SIGHUP" },
 			{ "crl_next_update", r.body["crl_next_update"] } });
 	else if (r.state == JobResult::done)
-		fail("invalid_config", QObject::tr("SIGHUP: nothing changed: %1")
+		fail(r.body["code"].toString(), QObject::tr(
+			"SIGHUP: nothing changed: %1")
 			.arg(r.body["detail"].toString()));
 	else if (r.state == JobResult::timedOut)
 		fail("job_timeout", QObject::tr("SIGHUP: the reload is still "
@@ -208,8 +213,9 @@ int serve(const Config &config, const OperationTable &operations)
 	DbWorker worker(config.databasePassword,
 			size_t(config.limits.queueMax));
 	RoleHolder roleHolder(roles);
+	CrlScheduler scheduler(worker, config.crlCheckIntervalS);
 	AuthAudit audit(worker, config);
-	Metrics metrics(config.metrics);
+	Metrics metrics(config.metrics, scheduler);
 	installRoutes(srv, worker, config, operations, clientCas, roleHolder,
 			audit, metrics);
 	if (!srv.bind_to_port(config.listenAddress.toStdString(),
@@ -221,7 +227,8 @@ int serve(const Config &config, const OperationTable &operations)
 	Readiness readiness(worker, config.limits.jobTimeoutS);
 	std::unique_ptr<httplib::Server> health;
 	if (config.health.enabled) {
-		health = healthServer(readiness, worker, config.limits);
+		health = healthServer(readiness, worker, config.limits,
+				scheduler);
 		if (!health->bind_to_port(config.health.address.toStdString(),
 					config.health.port))
 			return fail("listen_failed", QObject::tr("Cannot "
@@ -252,7 +259,14 @@ int serve(const Config &config, const OperationTable &operations)
 	if (opened.state != JobResult::done) {
 		worker.shutdown([]() { return closeSession(); });
 		stopHealth();
-		return fail(opened.code, opened.detail);
+		return fail(opened.code, opened.detail,
+			opened.code == "role_needs_sha256" ? exitConfig :
+							exitFailure);
+	}
+	for (const QJsonValue &v : opened.body["cannot_sign"].toArray()) {
+		QJsonObject o = v.toObject();
+		o["event"] = "ca_cannot_sign";
+		JsonReport::write(stderr, o);
 	}
 
 	/* refused handshakes: auth.denied without an actor */
@@ -276,6 +290,9 @@ int serve(const Config &config, const OperationTable &operations)
 	});
 
 	readiness.setStarted(true);
+	/* the first check now: a CRL may have come due while no server ran */
+	if (!stopSignal)
+		scheduler.start();
 
 	std::atomic<bool> listening{ true };
 	/* stop() is not async-signal-safe: a thread watches the flag; it
@@ -319,11 +336,15 @@ int serve(const Config &config, const OperationTable &operations)
 						roleHolder);
 		}
 		readiness.setStarted(false);
+		/* before the running requests end, not after them */
+		scheduler.requestStop();
 		srv.stop();
 	});
 	bool ok = srv.listen_after_bind();
 	listening = false;
 	watcher.join();
+	/* a signature that has begun is finished */
+	scheduler.stop();
 	setRefusalHook(nullptr);
 	std::signal(SIGTERM, SIG_DFL);
 	std::signal(SIGINT, SIG_DFL);

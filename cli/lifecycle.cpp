@@ -299,17 +299,11 @@ pki_crl *issueCrl(CommandContext &ctx, pki_x509 *ca, const CrlPolicy &policy,
 		const QString &trigger, const QDateTime &thisUpdate, bool report,
 		const QString &allowStale)
 {
-	crljob job(ca);
-	job.trigger = trigger;
+	crljob job = policy.job(ca, thisUpdate.isValid() ? thisUpdate :
+				nowSeconds(), trigger);
 	job.allowStale = allowStale;
-	QDateTime t = thisUpdate.isValid() ? thisUpdate : nowSeconds();
-	job.lastUpdate = a1time(t);
-	job.nextUpdate = a1time(policy.nextUpdate(t));
 	pki_key *signkey = ca->getRefKey();
-	/* --hash, or none for a key type without digest (EdDSA, ML-DSA,
-	 * SLH-DSA); else the default as the CA's key allows */
-	if (ctx.opts.has("hash") || (signkey &&
-			keytype::byType(signkey->getKeyType()).fixed()))
+	if (ctx.opts.has("hash"))
 		job.hashAlgo = hashFrom(ctx.opts, signkey);
 	QString step = ctx.step;
 	ctx.step = QObject::tr("CRL of '%1'").arg(ca->getIntName());

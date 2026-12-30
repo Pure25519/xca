@@ -156,9 +156,11 @@ class IssuerState
 
 	/* The entries of the next CRL of ca: every revocation of the
 	 * issuer but those of expired certificates that may leave (RFC
-	 * 5280 3.3); in doubt an entry stays */
+	 * 5280 3.3); in doubt an entry stays. Each is judged by its serial
+	 * alone, so only (serials as normalized()) gives that part of them */
 	static QList<x509rev> crlEntries(const pki_x509 *ca,
-			const a1time &issued = a1time());
+			const a1time &issued = a1time(),
+			const QSet<QString> *only = nullptr);
 	/* A stored CRL that lacks one of crlEntries() */
 	static bool lacksEntries(const pki_x509 *ca, pki_crl *crl);
 	/* The CAs whose latest CRL may lack a revocation (BTD-372): after a
@@ -168,6 +170,10 @@ class IssuerState
 
 	/* Identifies an issuer beyond the items of the database */
 	static QString issuerId(const pki_x509 *ca);
+	/* Why xca-server cannot sign with the key of ca, where nobody types a
+	 * password or a PIN: no_private_key, key_on_token or
+	 * key_password_required; empty if it can (BTD-356) */
+	static QString signingObstacle(const pki_x509 *ca);
 	static QString issuerId(const x509name &name, const EVP_PKEY *key);
 	/* The revocation state and CRL number of the objects in memory */
 	static void refresh(const pki_x509 *ca);

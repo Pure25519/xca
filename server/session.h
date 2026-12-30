@@ -26,7 +26,9 @@ void installHooks();
 /* Initialises lib/ (OIDs, settings), opens the database of the
  * configuration with the password of the worker's password source and
  * writes server.start (httpLibrary: name and version of the HTTP
- * library). Throws errorEx (serviceError, secretError). */
+ * library). Throws errorEx (serviceError, secretError);
+ * role_needs_sha256 is an error of the configuration. The result has the CAs
+ * that cannot sign in cannot_sign (enrollment_start.h). */
 QJsonObject openSession(const Config &config,
 		const QString &httpLibrary);
 /* The CA scope of a request (auth.h, Access): every CA, or the objects of

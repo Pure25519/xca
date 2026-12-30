@@ -645,6 +645,52 @@ static void checkRegistered(const QString &value, const char *field,
 			.arg(label, value, f.why)).with("field", field);
 }
 
+void Profile::checkRegistration(const Registration &reg,
+			bool uriPattern) const
+{
+	const QString cnSource = this->cnSource();
+	const QStringList required = strings(doc["subject"].toObject()
+				["required_attributes"]);
+	auto as = [](const char *field, auto check) {
+		try {
+			check();
+		} catch (serviceError &err) {
+			throw err.with("field", field);
+		}
+	};
+	/* never the CN of the CSR in its place: nobody checked that one */
+	if (cnSource == "user" && reg.userName.isEmpty())
+		throw serviceError("profile_registration_missing",
+			tr("The profile '%1' needs the registered user").arg(id))
+			.with("field", "user");
+	if (cnSource == "https-host" && reg.httpsHost.isEmpty())
+		throw serviceError("profile_registration_missing",
+			tr("The profile '%1' needs the registered HTTPS host").arg(id))
+			.with("field", "https_host");
+	/* nor the O of the CSR, for the same reason */
+	if (addsOrganization() && required.contains("O") &&
+	    reg.organization.isEmpty())
+		throw serviceError("profile_registration_missing",
+			tr("The profile '%1' needs the registered organization").arg(id))
+			.with("field", "organization");
+	if (cnSource == "user")
+		checkRegistered(reg.userName, "user", tr("The registered user"));
+	if (addsOrganization())
+		checkRegistered(reg.organization, "organization",
+				tr("The registered organization"));
+	if (cnSource == "https-host")
+		as("https_host", [&]() { dntext::checkDns(reg.httpsHost,
+				tr("The registered HTTPS host")); });
+	if (!uriFromRegistration() || uriPattern)
+		return;
+	if (reg.applicationUri.isEmpty())
+		throw serviceError("profile_registration_uri",
+			tr("The profile '%1' needs the registered ApplicationUri").arg(id))
+			.with("field", "application_uri");
+	as("application_uri", [&]() { dntext::checkUri(reg.applicationUri,
+				tr("The registered ApplicationUri")); });
+}
+
 IssuanceSpec Profile::apply(pki_x509req *request, pki_key *key,
 			const Registration &reg, pki_x509 *signer) const
 {
@@ -688,28 +734,11 @@ IssuanceSpec Profile::apply(pki_x509req *request, pki_key *key,
 	const QString cnSource = this->cnSource();
 	QString cn = cnSource == "user" ? reg.userName :
 			cnSource == "https-host" ? reg.httpsHost : QString();
-	/* never the CN of the CSR in its place: nobody checked that one */
-	if (cnSource != "csr" && cn.isEmpty())
-		throw serviceError("profile_registration_missing",
-			cnSource == "user" ?
-			tr("The profile '%1' needs the registered user").arg(id) :
-			tr("The profile '%1' needs the registered HTTPS host").arg(id))
-			.with("field", cnSource == "user" ? "user" : "https_host");
+	checkRegistration(reg);
 	bool addO = addsOrganization();
 	QStringList required = strings(subj["required_attributes"]);
-	/* nor the O of the CSR, for the same reason */
-	if (addO && required.contains("O") && reg.organization.isEmpty())
-		throw serviceError("profile_registration_missing",
-			tr("The profile '%1' needs the registered organization").arg(id))
-			.with("field", "organization");
-	if (cnSource == "user")
-		checkRegistered(cn, "user", tr("The registered user"));
-	if (addO)
-		checkRegistered(reg.organization, "organization",
-				tr("The registered organization"));
 	if (cnSource == "https-host")
-		policy.registeredHost = dntext::checkDns(cn,
-					tr("The registered HTTPS host"));
+		policy.registeredHost = cn;
 	if (subj["copy"].toString() == "normalized") {
 		x509name n;
 		QString o = entry(subject, NID_organizationName);
@@ -796,15 +825,8 @@ IssuanceSpec Profile::apply(pki_x509req *request, pki_key *key,
 	/* SAN: the CSR's (BTD-65) or, without a CSR, the registration's */
 	QJsonObject san = doc["san"].toObject();
 	policy.profile = true;
-	if (uriFromRegistration()) {
+	if (uriFromRegistration())
 		policy.registeredUri = reg.applicationUri;
-		if (reg.applicationUri.isEmpty())
-			throw serviceError("profile_registration_uri",
-				tr("The profile '%1' needs the registered ApplicationUri").arg(id))
-				.with("field", "application_uri");
-		dntext::checkUri(reg.applicationUri,
-				tr("The registered ApplicationUri"));
-	}
 	policy.dnsFromCn = dnsFromCn();
 	/* the SAN, a CSR's or the registration's of a server-side key, is
 	 * checked by IssuanceChecks::request() against these rules (BTD-65,

@@ -8,6 +8,8 @@
 
 #include <openssl/x509.h>
 
+#include <QRandomGenerator>
+
 #include "lib/audit.h"
 #include "lib/crl_policy.h"
 #include "lib/database_model.h"
@@ -76,6 +78,8 @@ class test_service_crl_issuer : public ServiceTestCase
 	void deleteKeepsMarker();
 	void bulkAuditEntries_data();
 	void bulkAuditEntries();
+	void lacksEntriesAsTheFullRule_data();
+	void lacksEntriesAsTheFullRule();
 };
 
 pki_x509 *test_service_crl_issuer::issue(const QString &cn, pki_x509 *ca,
@@ -311,6 +315,14 @@ void test_service_crl_issuer::duplicateSerial()
 	pki_crl *second = crl(ca);
 	QVERIFY(second);
 	QCOMPARE(serials(second), want);
+
+	/* the certificate that was revoked is gone: only the audit log tells
+	 * that the expired one is another */
+	certs()->deleteItems(ctx, { valid });
+	QVERIFY(!IssuerState::lacksEntries(ca, second));
+	pki_crl *third = crl(ca);
+	QVERIFY(third);
+	QCOMPARE(serials(third), want);
 }
 
 /* A database renewed by the faulty version: the new CA item has no
@@ -948,6 +960,109 @@ void test_service_crl_issuer::deleteKeepsMarker()
 	QVERIFY(IssuerState::markerCurrent());
 	certs()->deleteItems(ctx, { nu });
 	QVERIFY(IssuerState::markerCurrent());
+}
+
+void test_service_crl_issuer::lacksEntriesAsTheFullRule_data()
+{
+	QTest::addColumn<quint32>("seed");
+	for (quint32 seed = 1; seed <= 6; seed++)
+		QTest::addRow("seed %u", seed) << seed;
+}
+
+/* lacksEntries() looks at the serials first and asks the rule for the next
+ * CRL only about the others (BTD-355). It must say what the whole rule says,
+ * whatever is in the table: rows gone, restored with an old CRL number,
+ * changed, spelled otherwise, in one generation only, expired and left */
+void test_service_crl_issuer::lacksEntriesAsTheFullRule()
+{
+	QFETCH(quint32, seed);
+	QRandomGenerator random(seed);
+	auto one = [&random](const auto &list) {
+		return list[random.bounded(int(list.size()))];
+	};
+	pki_x509 *ca = issue("Issuer CA", nullptr, -30, 1825);
+	QVERIFY(ca);
+	QList<pki_x509 *> gens{ ca }, leaves;
+	for (int i = 0; i < 6; i++)
+		leaves << issue(QString("leaf-%1").arg(i), ca, -20,
+				i % 2 ? 90 : -10);
+	QVERIFY(!leaves.contains(nullptr));
+	gens << renew(ca, "P20Y");
+	QVERIFY(gens.last());
+	QStringList known{ "ABCD", "abcd", "00ABCD", "-1F" };
+	for (const pki_x509 *c : leaves)
+		known << c->getSerial().toHex();
+
+	const QDateTime now = QDateTime::currentDateTimeUtc();
+	QCOMPARE(CrlPolicy().reissueReason(ca, nullptr, now),
+		QString("missing"));
+	int lacking = 0, complete = 0, left = 0;
+	QStringList steps;
+	for (int step = 0; step < 80; step++) {
+		QVariant id = one(gens)->getSqlItemId();
+		QString serial = one(known);
+		int what = random.bounded(12);
+		steps << QString("%1:%2").arg(what).arg(serial);
+		if (what < 2) {
+			sql("DELETE FROM revocations WHERE serial=?",
+				{ serial });
+		} else if (what < 4) {
+			/* a serial may have several rows */
+			sql("INSERT INTO revocations (caId, serial, "
+				"date, invaldate, crlNo, reasonBit) VALUES "
+				"(?, ?, ?, '', ?, ?)", { id, serial,
+				one(QStringList{ "20260101000000Z",
+					"20260601000000Z" }),
+				random.bounded(9), random.bounded(6) });
+		} else if (what == 4) {
+			sql("UPDATE revocations SET reasonBit=?, date="
+				"'20260701000000Z' WHERE serial=?",
+				{ random.bounded(6), serial });
+		} else if (what < 7) {
+			pki_x509 *c = one(leaves);
+			if (!c->isRevoked() &&
+			    !IssuerState::isRevoked(ca, c->getSerial()))
+				revoke(c);
+		} else if (what < 11 || leaves.size() < 3) {
+			crljob job(one(gens));
+			int day = one(QList<int>{ -15, -5, 0, 0, 0, 30 });
+			job.lastUpdate = a1time(now.addDays(day));
+			job.nextUpdate = a1time(now.addDays(day + 40));
+			try {
+				Database.model<db_crl>()->newCrl(ctx, job);
+			} catch (errorEx &err) {
+				QFAIL(CCHAR(err.getString()));
+			}
+		} else if (random.bounded(3) == 0) {
+			certs()->deleteItems(ctx, { leaves.takeAt(
+				random.bounded(int(leaves.size()))) });
+		}
+
+		QSet<QString> rule, rows;
+		for (const x509rev &r : IssuerState::crlEntries(ca))
+			rule << r.getSerial().toHex();
+		foreach(x509rev r, ca->getRevList())
+			rows << r.getSerial().toHex();
+		for (pki_crl *list : Store.getAll<pki_crl>()) {
+			QSet<QString> listed;
+			foreach(x509rev r, IssuerState::crlRevocations(list,
+							ca, true))
+				listed << r.getSerial().toHex();
+			const bool full = !listed.contains(rule);
+			const bool rowLeft = !listed.contains(rows);
+			(full ? lacking : complete)++;
+			left += rowLeft && !full;
+			for (const pki_x509 *g : gens)
+				QVERIFY2(IssuerState::lacksEntries(g, list) ==
+					full, CCHAR(steps.join(" ")));
+			if (list == CrlPolicy::latestCrl(ca))
+				QCOMPARE(CrlPolicy::check(ca, now).reason ==
+					"incomplete", full);
+		}
+	}
+	/* the steps have led to each kind of state */
+	QVERIFY2(lacking > 20 && complete > 20 && left > 5, CCHAR(QString(
+		"%1 %2 %3").arg(lacking).arg(complete).arg(left)));
 }
 
 XCA_SERVICE_TEST_MAIN(test_service_crl_issuer)

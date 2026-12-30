@@ -71,6 +71,7 @@ const char rolesJson[] = R\"xcaroles(@server_roles_json@)xcaroles\";
   add_executable(xca-server
 	${SERVER_DIR}/main.cpp
 	${SERVER_DIR}/auth.cpp ${SERVER_DIR}/auth.h
+	${SERVER_DIR}/crl_scheduler.cpp ${SERVER_DIR}/crl_scheduler.h
 	${SERVER_DIR}/denied_limit.cpp ${SERVER_DIR}/denied_limit.h
 	${SERVER_DIR}/health.cpp ${SERVER_DIR}/health.h
 	${SERVER_DIR}/metrics.cpp ${SERVER_DIR}/metrics.h
@@ -81,6 +82,7 @@ const char rolesJson[] = R\"xcaroles(@server_roles_json@)xcaroles\";
 	${SERVER_DIR}/connections.cpp ${SERVER_DIR}/connections.h
 	${SERVER_DIR}/listener.h
 	${SERVER_DIR}/worker.cpp ${SERVER_DIR}/worker.h
+	${SERVER_DIR}/enrollment_start.cpp ${SERVER_DIR}/enrollment_start.h
 	${SERVER_DIR}/session.cpp ${SERVER_DIR}/session.h
 	${SERVER_DIR}/read.cpp ${SERVER_DIR}/read.h
 	${SERVER_DIR}/routes.cpp ${SERVER_DIR}/routes.h

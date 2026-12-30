@@ -51,6 +51,7 @@ class AliasRules
 			const QByteArray &document);
 	/* The issuer for a key (Profile::keyType()), empty: none */
 	QString issuerFor(const QString &keyType) const;
+	QStringList issuers() const;
 };
 
 /* The names of a request or certificate a registration is compared with */
@@ -83,6 +84,9 @@ class RegistrationRules
 	/* allowed_names, sorted by kind; the rest of it is filled in by the
 	 * enrollment */
 	NameCover cover{};
+	/* the patterns of allowed_names that match every name of their kind,
+	 * as they are written */
+	QStringList broad{};
 
 	static RegistrationRules fromJson(const QByteArray &document);
 
@@ -94,6 +98,14 @@ class RegistrationRules
 	 * rows it could be the URI of another device */
 	QString mismatch(const EnrollmentNames &names, const Profile &p,
 			bool onlyRow) const;
+	/* Whether one request can fit both: it is refused then as
+	 * registration_ambiguous. p and q: the profiles of the two. Patterns
+	 * are compared by the text before their first and after their last
+	 * '*' only. Two values of user, organization or https_host that
+	 * differ count as separate, although a request without a CN or an O,
+	 * or with both hosts, fits both */
+	bool overlaps(const Profile &p, const RegistrationRules &other,
+			const Profile &q) const;
 };
 
 #endif

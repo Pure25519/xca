@@ -130,7 +130,6 @@
           "name": "idial",
           "secret": "env:BXC_PKI_EST_IDIAL_SECRET",
           "allowed_names": ["*.lab.example.org", "192.0.2.*"],
-          "application_uri": { "pattern": "^urn:bxc:[a-z0-9-]+$" },
           "reusable": true
         }
       ]
@@ -143,7 +142,7 @@
       "auth": "pbm",
       "path_alias": "/pkix/",
       "registrations": [
-        { "name": "idial-cmp", "secret": "op://BxC-Lab/bxc-pki-cmp-idial/password" }
+        { "name": "idial-cmp", "secret": "env:BXC_PKI_CMP_IDIAL_SECRET" }
       ]
     }
   ],

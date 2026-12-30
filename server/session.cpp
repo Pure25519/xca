@@ -32,6 +32,7 @@
 #include "lib/XcaWarningCore.h"
 
 #include "config.h"
+#include "enrollment_start.h"
 #include "tls.h"
 #include "worker.h"
 
@@ -192,14 +193,27 @@ QJsonObject openSession(const Config &config, const QString &httpLibrary)
 			"database or restore a backup")
 			.arg(config.databasePath));
 	}
+	QJsonArray cannotSign;
 	try {
 		/* it would refuse one signature after the other (BTD-372) */
 		if (!IndexCheck::problems().isEmpty())
 			IndexCheck::refuse(XSqlQuery::programTables());
+		try {
+			checkEnrollmentRoles(config);
+		} catch (ConfigError &e) {
+			throw serviceError(e.code, e.detail());
+		}
 		for (const QString &r : IssuerState::heal(serverContext()))
 			qWarning() << "Revocation restored or released:" << r;
+		cannotSign = casThatCannotSign();
+		QStringList ids;
+		for (const QJsonValue &ca : cannotSign)
+			ids << QString::number(ca["ca_id"].toInteger());
+		AuditParams params;
+		if (!ids.isEmpty())
+			params.set("cannot_sign", ids.join(' '));
 		AuditLog::append(serverContext(), AuditLog::actionServerStart,
-			"database", QString(), AuditParams()
+			"database", QString(), params
 				.set("listen_address", config.listenAddress)
 				.set("listen_port", config.listenPort)
 				.set("http_library", httpLibrary)
@@ -209,7 +223,8 @@ QJsonObject openSession(const Config &config, const QString &httpLibrary)
 		Database.close();
 		throw;
 	}
-	return QJsonObject{ { "database", Database.name() } };
+	return QJsonObject{ { "database", Database.name() },
+		{ "cannot_sign", cannotSign } };
 }
 
 QJsonObject statusJob(const QString &actor, const CaScope &scope)

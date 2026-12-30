@@ -26,6 +26,7 @@
 #include "lib/pki_x509.h"
 #include "lib/sql.h"
 
+#include "crl_scheduler.h"
 #include "session.h"
 #include "tls.h"
 #include "worker.h"
@@ -360,6 +361,36 @@ QString Metrics::processText(DbWorker &worker)
 				"fingerprint=%1} %2").arg(label(
 				certSha256(i.ca))).arg(qint64(i.expires) -
 				qint64(std::time(nullptr)));
+	QStringList expiry, blocked, seconds;
+	const qint64 now = QDateTime::currentSecsSinceEpoch();
+	for (const CrlScheduler::CaState &s : crls.caStates()) {
+		QString id = label(s.label);
+		if (s.nextUpdate)
+			expiry << QString("xca_ca_crl_expiry_seconds{ca_id=%1} "
+				"%2").arg(id).arg(*s.nextUpdate - now);
+		if (!s.code.isEmpty())
+			blocked << QString("xca_ca_crl_blocked{ca_id=%1,"
+				"reason=%2} 1").arg(id, label(s.code));
+		if (s.issueSeconds)
+			seconds << QString("xca_ca_crl_issue_seconds{ca_id=%1} "
+				"%2").arg(id, number(*s.issueSeconds));
+	}
+	family(out, "xca_ca_crl_expiry_seconds", "gauge",
+		"Seconds until the nextUpdate of the latest CRL of a CA "
+		"(negative: expired).");
+	out << expiry;
+	family(out, "xca_ca_crl_blocked", "gauge",
+		"1 for a CA without the CRL it needs, by the error code.");
+	out << blocked;
+	family(out, "xca_ca_crl_issue_seconds", "gauge",
+		"The time the last CRL took that this process issued for a CA.");
+	out << seconds;
+	if (std::optional<double> age = crls.checkAge()) {
+		family(out, "xca_ca_crl_check_age_seconds", "gauge",
+			"Seconds since the last check of the CRLs of all CAs.");
+		out << QString("xca_ca_crl_check_age_seconds %1")
+			.arg(number(*age));
+	}
 	family(out, "xca_db_queue_length", "gauge",
 		"Jobs waiting for the database worker.");
 	out << QString("xca_db_queue_length %1").arg(worker.queued());

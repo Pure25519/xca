@@ -36,11 +36,13 @@ class ConfigError
   public:
 	QString pointer;
 	QString message;
-	ConfigError(const QString &p, const QString &m)
-		: pointer(p), message(m)
+	QString code;
+	ConfigError(const QString &p, const QString &m,
+			const QString &c = "invalid_config")
+		: pointer(p), message(m), code(c)
 	{
 	}
-	/* "<pointer>: <message>", the detail of invalid_config */
+	/* "<pointer>: <message>", the detail of the error */
 	QString detail() const;
 };
 
@@ -154,6 +156,9 @@ class Config
 	QList<RoleDef> roles{};
 	HealthListener health{};
 	MetricsLimits metrics{};
+	/* crl.check_interval_s, optional: how often the CRL scheduler looks
+	 * at the CAs (BTD-355) */
+	qint64 crlCheckIntervalS{ 600 };
 
 	/* Reads and checks the file; throws ConfigError */
 	static Config load(const QString &file);

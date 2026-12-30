@@ -54,12 +54,14 @@ const char AuditLog::actionQuerySave[] = "query.save";
 const char AuditLog::actionQueryDelete[] = "query.delete";
 const char AuditLog::actionAliasCreate[] = "enrollment.alias_create";
 const char AuditLog::actionAliasUpdate[] = "enrollment.alias_update";
+const char AuditLog::actionAliasRemove[] = "enrollment.alias_remove";
 const char AuditLog::actionRegistrationCreate[] =
 		"enrollment.registration_create";
 const char AuditLog::actionRegistrationUpdate[] =
 		"enrollment.registration_update";
 const char AuditLog::actionRegistrationRemove[] =
 		"enrollment.registration_remove";
+const char AuditLog::actionEnrollKeyReplace[] = "enrollment.key_replace";
 const int AuditLog::defaultCheckpointInterval = 100;
 const int AuditLog::maxCheckpointInterval = 1000;
 
@@ -176,8 +178,9 @@ const QStringList &AuditParams::allowList()
 		/* the collection of a saved query (BTD-162) */
 		"collection",
 		/* enrollment aliases and registrations, never a secret
-		 * (BTD-356) */
+		 * (BTD-356); the name patterns that match everything */
 		"protocol", "alias", "enabled", "registration_id",
+		"broad_patterns",
 		"version", "dropped_extensions", "profile_warnings",
 		/* renewal: the member that is wrong in profile_version
 		 * (BTD-374) */
@@ -206,9 +209,10 @@ const QStringList &AuditParams::allowList()
 		"serial_kept",
 		/* bxc-pki bootstrap (BTD-166), action bootstrap.apply: the
 		 * SHA-256 of the file, its schema id and the number of
-		 * objects created, kept, updated and elements skipped */
+		 * objects created, kept, updated, removed and elements
+		 * skipped */
 		"file_sha256", "schema", "created", "kept", "updated",
-		"skipped",
+		"removed", "skipped",
 		/* settings.update (BTD-224): the setting, and its values
 		 * only for the options of the Options dialog, otherwise
 		 * redacted */
@@ -229,6 +233,9 @@ const QStringList &AuditParams::allowList()
 		/* the earliest nextUpdate of the client CRLs of xca-server
 		 * at its start and reload (BTD-313) */
 		"crl_next_update",
+		/* the CAs xca-server cannot sign with at its start, by their
+		 * ids (BTD-356) */
+		"cannot_sign",
 		/* what database.reindex repaired (BTD-372) */
 		"tables", "findings",
 	};

@@ -37,6 +37,7 @@
 #include "lib/db_x509.h"
 #include "lib/digest.h"
 #include "lib/exception.h"
+#include "lib/issuer_state.h"
 #include "lib/issuance.h"
 #include "lib/pkcs11.h"
 #include "lib/pk11_attribute.h"
@@ -701,6 +702,7 @@ void test_service_softhsm::profileWithTokenCa()
 	QVERIFY(ca);
 	QCOMPARE(moveToToken(key), QString());
 	QVERIFY(ca->getRefKey() && ca->getRefKey()->isToken());
+	QCOMPARE(IssuerState::signingObstacle(ca), QString("key_on_token"));
 	ProfileStore::importFile(ctx, "profile",
 		SERVICE_TEST_DATA "/profiles/tls-server-web.json");
 	ProfileStore::assign(ctx, ca, "profile", "tls-server-web");

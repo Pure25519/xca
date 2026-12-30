@@ -6,6 +6,7 @@ if(NOT WIN32)
 	${SERVER_DIR}/auth.cpp ${SERVER_DIR}/auth.h
 	${SERVER_DIR}/config.cpp ${SERVER_DIR}/config.h
 	${SERVER_DIR}/denied_limit.cpp ${SERVER_DIR}/denied_limit.h
+	${SERVER_DIR}/enrollment_start.cpp ${SERVER_DIR}/enrollment_start.h
 	${SERVER_DIR}/session.cpp ${SERVER_DIR}/session.h
 	${SERVER_DIR}/tls.cpp ${SERVER_DIR}/tls.h
 	${SERVER_DIR}/worker.cpp ${SERVER_DIR}/worker.h
