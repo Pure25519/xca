@@ -325,11 +325,13 @@ for l in "est $EST" "http $HTTP" "rest $PORT"; do
     # shellcheck disable=SC2086
     set -- $l
     sum=$(sha256sum < "$DB")
+    # not the "bound" of the port before
+    rm -f "$WORK/bound"
     "$PYTHON" -c "import socket, sys, time
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 s.bind(('127.0.0.1', $2)); s.listen(); print('bound', flush=True); time.sleep(120)" > "$WORK/bound" &
     holder=$!
-    until_ok 30 grep -q bound "$WORK/bound" || die "port $2 cannot be taken"
+    until_ok 30 grep -qs bound "$WORK/bound" || die "port $2 cannot be taken"
     rc=0
     timeout -s KILL 60 "$SERVER" --config "$CONF" > /dev/null 2> "$WORK/taken.err" || rc=$?
     kill "$holder"; wait "$holder" 2> /dev/null
