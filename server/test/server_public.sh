@@ -12,7 +12,8 @@
 #     that does not fit, a file that is gone and a FIFO for the password of a
 #     changed key change nothing; what needs a restart is named, also by SIGHUP
 #  6. a port that is taken: no start, and nothing is written to the database;
-#     the descriptors are counted for all listeners
+#     the descriptors are counted for all listeners; no start without the
+#     certificate of EST
 #  7. SIGTERM while a request of REST waits for the database: it gets its
 #     answer, exit 0
 #  8. a listener that ends by itself ends the server: exit 1, server.stop
@@ -342,14 +343,21 @@ rc=0
 [ "$rc" -eq 2 ] && grep -q "/http/limits/accept_queue_max.*file descriptors" "$WORK/few.err" ||
     fail "512 descriptors for 1024 connections of HTTP: exit $rc: $(cat "$WORK/few.err")"
 config
+config est/tls "{ \"cert\": \"$P/none.pem\", \"key\": \"$P/est.key\" }"
+rc=0
+timeout -s KILL 60 "$SERVER" --config "$CONF" > /dev/null 2> "$WORK/none.err" || rc=$?
+[ "$rc" -eq 2 ] && grep '"invalid_config"' "$WORK/none.err" | grep -q '/est/tls/cert: ' ||
+    fail "a start without the certificate of EST: exit $rc: $(cat "$WORK/none.err")"
+config
 ok "6. no start with a port that is taken, the database is unchanged"
 
 # 7. a stop during a request; the test seam keeps the worker busy
 start
-curl_ -X POST "http://127.0.0.1:$HPORT/_test/stall?seconds=8"
+curl_ -X POST "http://127.0.0.1:$HPORT/_test/stall?seconds=20"
 rest -o /dev/null -w '%{http_code}' "https://127.0.0.1:$PORT/v1/status" > "$WORK/during" &
 asked=$!
-sleep 3
+sleep 5
+[ -s "$WORK/during" ] && fail "the request did not wait: $(cat "$WORK/during")"
 kill -TERM "$PID"
 ends 0
 wait "$asked"
