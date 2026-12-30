@@ -28,6 +28,7 @@
 #include "auth.h"
 #include "connections.h"
 #include "read.h"
+#include "server_certificate.h"
 #include "config.h"
 #include "enrollment_start.h"
 #include "metrics.h"
@@ -148,9 +149,9 @@ class Context
 {
   public:
 	DbWorker &worker;
-	const Config &config;
+	const ReloadTargets &targets;
 	const OperationTable &operations;
-	std::shared_ptr<const ClientCas> cas;
+	const Config &config;
 	RoleHolder &roles;
 	AuthAudit &audit;
 	Metrics &metrics;
@@ -356,9 +357,8 @@ bool caReference(const Operation &op, const httplib::Request &req,
 void reload(Context &ctx, const Identity &id, const httplib::Request &req,
 		httplib::Response &res)
 {
-	JobResult r = reloadConfiguration(ctx.worker, ctx.config, ctx.cas,
-			ctx.roles, id.actor, peerCertificate(sslOf(req)),
-			ctx.timeout);
+	JobResult r = reloadConfiguration(ctx.worker, ctx.targets,
+			id.actor, peerCertificate(sslOf(req)), ctx.timeout);
 	if (r.state == JobResult::done && r.body.contains("invalid_config")) {
 		problem(res, 422, r.body["code"].toString(),
 			r.body["detail"].toString(), QJsonObject{
@@ -825,29 +825,17 @@ void run(Context &ctx, Authorized &authorized, const Operation &op,
 
 }
 
-std::string certActor(const httplib::Request &req)
-{
-	const SSL *ssl = sslOf(req);
-	X509 *cert = ssl ? SSL_get0_peer_certificate(ssl) : nullptr;
-	if (!cert)
-		return std::string();
-	return ("cert:" + certSha256(cert)).toStdString();
-}
-
-JobResult reloadConfiguration(DbWorker &worker, const Config &config,
-		std::shared_ptr<const ClientCas> cas, RoleHolder &roles,
+JobResult reloadConfiguration(DbWorker &worker, const ReloadTargets &targets,
 		const QString &actor,
 		std::shared_ptr<const PeerCertificate> caller, qint64 timeout)
 {
-	QString file = config.file;
-	bool apiKeys = config.apiKeys;
-	QString clientCa = config.tlsClientCa;
-	RoleHolder *holder = &roles;
-	return worker.call([file, apiKeys, clientCa, cas, holder, actor,
-					caller]() {
+	const ReloadTargets *t = &targets;
+	return worker.call([t, actor, caller]() {
+		const Config &running = t->config;
+		const QString file = running.file;
 		try {
 			Config c = Config::load(file);
-			if (c.apiKeys != apiKeys)
+			if (c.apiKeys != running.apiKeys)
 				throw ConfigError("/auth/api_keys", QObject::tr(
 					"a change of API keys needs a restart"));
 			QString error;
@@ -855,15 +843,16 @@ JobResult reloadConfiguration(DbWorker &worker, const Config &config,
 				loadClientCas(c.tlsClientCa, &error);
 			if (!now)
 				throw ConfigError("/tls/client_ca", error);
-			if (c.tlsClientCa != clientCa || !now->sameAs(*cas))
+			if (c.tlsClientCa != running.tlsClientCa ||
+			    !now->sameAs(*t->cas))
 				throw ConfigError("/tls/client_ca", QObject::tr(
 					"a change of the client CAs needs a "
 					"restart"));
-			std::shared_ptr<const RoleTable> t =
+			std::shared_ptr<const RoleTable> roles =
 				RoleTable::build(c);
 			checkEnrollmentRoles(c);
 			std::shared_ptr<const ClientCrls> crls =
-				loadClientCrls(c.tlsClientCrl, *cas,
+				loadClientCrls(c.tlsClientCrl, *t->cas,
 					clientCrls().get(), &error);
 			if (!crls)
 				throw ConfigError("/tls/client_crl", error);
@@ -875,11 +864,27 @@ JobResult reloadConfiguration(DbWorker &worker, const Config &config,
 					"with these CRLs the certificate of the "
 					"caller would be refused: %1").arg(
 					X509_verify_cert_error_string(code)));
-			QJsonArray changed = t->changes(*holder->get());
+			/* only the listeners that run: a new section is
+			 * named in restart_required */
+			std::unique_ptr<ServerCertificate::Fresh> rest =
+				t->rest.changed(c.tls), est;
+			if (t->est && c.est.enabled)
+				est = t->est->changed(c.est.tls);
+			QJsonArray changed = roles->changes(*t->roles.get());
 			QStringList text;
 			for (const QJsonValue &v : changed)
 				text << v["id"].toString() + ":" +
 					v["change"].toString();
+			auto replaced = [&](const ServerCertificate &s) {
+				changed << QJsonObject{ { "kind", "tls" },
+					{ "id", s.name },
+					{ "change", "updated" } };
+				text << "tls:" + s.name + ":updated";
+			};
+			if (rest)
+				replaced(t->rest);
+			if (est)
+				replaced(*t->est);
 			appendEntry(actor, AuditLog::actionConfigReload,
 				"configuration", file, QVariantMap{
 					{ "changed", text.join(',') },
@@ -888,10 +893,16 @@ JobResult reloadConfiguration(DbWorker &worker, const Config &config,
 				"success", QString());
 			/* applied after its entry, on the worker: a caller
 			 * that timed out still gets what the log says */
-			holder->set(t);
+			t->roles.set(roles);
 			setClientCrls(crls);
+			if (rest)
+				t->rest.apply(*rest);
+			if (est)
+				t->est->apply(*est);
 			return QJsonObject{ { "changed", changed },
-				{ "crl_next_update", crls->nextUpdate } };
+				{ "crl_next_update", crls->nextUpdate },
+				{ "restart_required", QJsonArray::fromStringList(
+					running.restartRequired(c)) } };
 		} catch (ConfigError &e) {
 			appendEntry(actor, AuditLog::actionConfigReload,
 				"configuration", file, QVariantMap{
@@ -905,12 +916,11 @@ JobResult reloadConfiguration(DbWorker &worker, const Config &config,
 	}, timeout);
 }
 
-void installRoutes(httplib::Server &srv, DbWorker &worker,
-		const Config &config, const OperationTable &operations,
-		std::shared_ptr<const ClientCas> cas, RoleHolder &roles,
+void installRoutes(RestServer &srv, DbWorker &worker,
+		const OperationTable &operations, const ReloadTargets &targets,
 		AuthAudit &audit, Metrics &metrics)
 {
-	const Limits limits = config.limits;
+	const Limits limits = targets.config.limits;
 	/* condition 5 of the architecture: every limit explicit */
 	srv.set_payload_max_length(size_t(limits.payloadMaxBytes));
 	srv.set_socket_options(exclusivePort);
@@ -918,8 +928,8 @@ void installRoutes(httplib::Server &srv, DbWorker &worker,
 	srv.set_write_timeout(time_t(limits.writeTimeoutS), 0);
 	srv.set_keep_alive_max_count(size_t(limits.keepAliveMaxCount));
 
-	std::shared_ptr<Context> ctx(new Context{ worker, config,
-		operations, cas, roles, audit, metrics,
+	std::shared_ptr<Context> ctx(new Context{ worker, targets,
+		operations, targets.config, targets.roles, audit, metrics,
 		limits.jobTimeoutS });
 
 	srv.set_pre_routing_handler([ctx, limits](const httplib::Request &req,
@@ -946,7 +956,7 @@ void installRoutes(httplib::Server &srv, DbWorker &worker,
 		}
 		/* its client may have gone; before anything that needs the
 		 * database */
-		if (TlsServer::waitedTooLong()) {
+		if (ListenerServer::waitedTooLong()) {
 			res.set_header("Retry-After", "1");
 			problem(res, 503, "queue_full", QObject::tr(
 				"Too many requests of this client wait for the "

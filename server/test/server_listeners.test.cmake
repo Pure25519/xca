@@ -8,6 +8,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
 	${SERVER_DIR}/test/test_listeners.cpp
 	${SERVER_DIR}/config.cpp ${SERVER_DIR}/config.h
 	${SERVER_DIR}/connections.cpp ${SERVER_DIR}/connections.h
+	${SERVER_DIR}/public_paths.cpp ${SERVER_DIR}/public_paths.h
+	${SERVER_DIR}/server_certificate.cpp ${SERVER_DIR}/server_certificate.h
 	${SERVER_DIR}/tls.cpp ${SERVER_DIR}/tls.h
 	${PROJECT_BINARY_DIR}/xca_server_roles.cpp)
   target_include_directories(test_server_listeners PRIVATE ${SERVER_DIR})

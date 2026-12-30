@@ -9,8 +9,10 @@
 
 #include <atomic>
 #include <chrono>
+#include <functional>
 #include <future>
 #include <memory>
+#include <stdexcept>
 #include <thread>
 #include <vector>
 
@@ -30,6 +32,7 @@
 
 #include "config.h"
 #include "connections.h"
+#include "public_paths.h"
 #include "tls.h"
 #include "lib/Passwd.h"
 
@@ -285,7 +288,9 @@ class Running
 	/* requests that came to the routing at all */
 	std::atomic<int> routed{ 0 };
 
-	explicit Running(httplib::Server &s) : srv(s)
+	/* before: what else the server gets before it listens */
+	explicit Running(httplib::Server &s,
+			const std::function<void()> &before = nullptr) : srv(s)
 	{
 		srv.set_keep_alive_timeout(600);
 		srv.set_pre_routing_handler([this](const httplib::Request &,
@@ -316,6 +321,8 @@ class Running
 			res.set_content(commonName(cert).toStdString(),
 					"text/plain");
 		});
+		if (before)
+			before();
 		port = srv.bind_to_any_port("127.0.0.1");
 		if (port <= 0)
 			qFatal("no port");
@@ -328,6 +335,7 @@ class Running
 		srv.stop();
 		thread.join();
 	}
+	void stop() { srv.stop(); }
 	/* ends the jobs of /slow */
 	void finish()
 	{
@@ -366,9 +374,13 @@ class test_listeners: public QObject
 	void refusedWhileItSends();
 	void bodyByteByByte();
 	void stopWithHalfARequest();
+	void stopDuringARequest_data();
+	void stopDuringARequest();
 	void expectContinue();
 	void pipelined();
 	void strangersDoNotKeepOthersOut();
+	void refusedClientMakesRoom();
+	void onlyListedPaths();
 	void wholeRequestsDuringALongJob();
 	void anyClientCertificate_data();
 	void anyClientCertificate();
@@ -567,6 +579,36 @@ void test_listeners::stopWithHalfARequest()
 	QVERIFY(c.ended());
 }
 
+void test_listeners::stopDuringARequest_data()
+{
+	QTest::addColumn<bool>("tls");
+	QTest::newRow("est") << true;
+	QTest::newRow("http") << false;
+}
+
+/* a request that is being handled gets its answer, nobody else gets in */
+void test_listeners::stopDuringARequest()
+{
+	QFETCH(bool, tls);
+	std::unique_ptr<ListenerServer> srv;
+	if (tls)
+		srv.reset(new EstServer(testLimits(), context("server-a")));
+	else
+		srv.reset(new HttpServer(testLimits()));
+	Running run(*srv);
+	Client c(run.port, 2), idle(run.port, 3);
+	QVERIFY(!tls || (c.tls() && idle.tls()));
+	QVERIFY(c.send(post("/slow", "job")));
+	QVERIFY(run.waitForSlow(1));
+	run.stop();
+	QVERIFY(idle.ended());
+	run.finish();
+	QByteArray got;
+	QCOMPARE(c.answer(&got), 200);
+	QCOMPARE(got, QByteArray("job"));
+	QVERIFY(c.ended());
+}
+
 void test_listeners::expectContinue()
 {
 	HttpServer srv(testLimits());
@@ -630,6 +672,94 @@ void test_listeners::strangersDoNotKeepOthersOut()
 	QCOMPARE(c.answer(), 200);
 }
 
+/* what a refused client still sends waits for a worker like a request, but the
+ * connection has had its answer: it is closed for a new one. The only worker is
+ * busy meanwhile */
+void test_listeners::refusedClientMakesRoom()
+{
+	Limits limits = testLimits();
+	limits.workerThreads = 1;
+	limits.acceptQueueMax = 1;
+	HttpServer srv(limits);
+	Running run(srv);
+	Client refused(run.port, 2);
+	QVERIFY(refused.send("POST /echo HTTP/1.1\r\nHost: x\r\n"
+			"Content-Length: 999999\r\n\r\n"));
+	QCOMPARE(refused.answer(), 413);
+	Client busy(run.port, 3);
+	QVERIFY(busy.send(post("/slow", "job")));
+	QVERIFY(run.waitForSlow(1));
+	QVERIFY(refused.send(QByteArray(1000, 'x')));
+	/* the gate has seen it: nobody reads it before the worker is free */
+	QTest::qWait(500);
+	Client late(run.port, 4);
+	QVERIFY(late.send(post("/echo", "late")));
+	QTest::qWait(500);
+	run.finish();
+	QCOMPARE(busy.answer(), 200);
+	QByteArray got;
+	QCOMPARE(late.answer(&got), 200);
+	QCOMPARE(got, QByteArray("late"));
+}
+
+/* a path that is not in the list is 404 without a body whatever the library
+ * would do with it, another method 405; the library decodes a path before it
+ * is compared */
+void test_listeners::onlyListedPaths()
+{
+	HttpServer srv(testLimits());
+	/* handlers that are not in the list, before and after it */
+	srv.Get("/v1/health", [](const httplib::Request &,
+			httplib::Response &res) { res.status = 200; });
+	Running run(srv, [&srv]() {
+		PublicPaths paths(srv);
+		paths.get("/crl/[a-z]+\\.crl", [](const httplib::Request &,
+				httplib::Response &res) {
+			res.set_content("list", "text/plain");
+		});
+		paths.post("/pkix/", [](const httplib::Request &,
+				httplib::Response &) {
+			throw std::runtime_error("secret of the server");
+		});
+	});
+	const struct {
+		const char *request;
+		int status;
+		const char *allow;
+	} cases[] {
+		{ "GET /crl/ca.crl", 200, "" }, { "GET /crl/%63a.crl", 200, "" },
+		{ "GET /crl/ca.crl?x=/v1/health", 200, "" },
+		{ "GET /v1/health", 404, "" }, { "POST /echo", 404, "" },
+		{ "GET /", 404, "" }, { "GET /crl/", 404, "" },
+		{ "GET /crl/../v1/health", 404, "" },
+		{ "GET /crl/ca.crl/", 404, "" }, { "OPTIONS /", 404, "" },
+		{ "POST /crl/ca.crl", 405, "GET, HEAD" },
+		{ "OPTIONS /crl/ca.crl", 405, "GET, HEAD" },
+		{ "GET /pkix/", 405, "POST" }, { "HEAD /pkix/", 405, "POST" },
+		{ "POST /pkix/", 500, "" },
+	};
+	for (const auto &t : cases) {
+		Client c(run.port, 2);
+		QVERIFY(c.send(QByteArray(t.request) + " HTTP/1.1\r\n"
+				"Host: x\r\nContent-Length: 0\r\n\r\n"));
+		QByteArray head = c.header();
+		QVERIFY2(head.startsWith("HTTP/1.1 " +
+			QByteArray::number(t.status) + " "),
+			t.request + QByteArray(": ") + head);
+		const QByteArray allow(t.allow);
+		QVERIFY2(allow.isEmpty() ? !head.contains("Allow:") :
+			head.contains("Allow: " + allow + "\r\n"), head);
+		if (t.status != 200)
+			QVERIFY2(head.contains("Content-Length: 0\r\n"), head);
+		QVERIFY2(!head.contains("secret"), head);
+	}
+	Client c(run.port, 2);
+	QVERIFY(c.send("HEAD /crl/ca.crl HTTP/1.1\r\nHost: x\r\n\r\n"));
+	QByteArray head = c.header();
+	QVERIFY2(head.startsWith("HTTP/1.1 200 ") &&
+			head.contains("Content-Length: 4\r\n"), head);
+}
+
 /* whole requests that wait for their share keep others out, but neither
  * another listener nor for longer than the job and the job timeout */
 void test_listeners::wholeRequestsDuringALongJob()
@@ -637,12 +767,13 @@ void test_listeners::wholeRequestsDuringALongJob()
 	Limits limits = testLimits();
 	limits.jobTimeoutS = 3;
 	EstServer srv(limits, context("server-a"));
-	Running run(srv);
-	TlsServer rest(testLimits(), [this](SSL_CTX *c) {
-		QString pointer, message;
-		return setupEstTls(c, file("server-b.pem"),
-			file("server-b.key"), Passwd(), &pointer, &message);
+	/* the 503 is the one of the product, the handlers are those of run */
+	Running run(srv, [&srv]() {
+		PublicPaths paths(srv);
+		paths.post("/slow", nullptr);
+		paths.get("/who", nullptr);
 	});
+	RestServer rest(testLimits(), context("server-b"));
 	Running restRun(rest);
 	std::vector<std::unique_ptr<Client>> flood;
 	/* threads + queue, all of them open */

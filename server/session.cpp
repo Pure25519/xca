@@ -212,6 +212,10 @@ QJsonObject openSession(const Config &config, const QString &httpLibrary)
 		AuditParams params;
 		if (!ids.isEmpty())
 			params.set("cannot_sign", ids.join(' '));
+		if (config.est.enabled)
+			params.set("est_port", config.est.port);
+		if (config.http.enabled)
+			params.set("http_port", config.http.port);
 		AuditLog::append(serverContext(), AuditLog::actionServerStart,
 			"database", QString(), params
 				.set("listen_address", config.listenAddress)

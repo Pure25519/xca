@@ -31,6 +31,7 @@
 
 #include <openssl/err.h>
 
+#include <QJsonObject>
 #include <QObject>
 
 #include "lib/json_report.h"
@@ -50,7 +51,8 @@ using Clock = std::chrono::steady_clock;
 class Throttled
 {
   public:
-	Throttled(const char *c, const QString &t) : code(c), text(t) { }
+	Throttled(const char *c, Listener l, const QString &t)
+		: code(c), listener(listenerName(l)), text(t) { }
 
 	/* one more refusal; detail is what the text says about it */
 	void hit(const QString &detail = QString())
@@ -75,18 +77,28 @@ class Throttled
 		QString d = text;
 		d.replace("{n}", QString::number(count))
 			.replace("{peer}", last);
-		JsonReport::write(stderr, JsonReport::error(code, d));
+		QJsonObject o = JsonReport::error(code, d);
+		o["listener"] = listener;
+		JsonReport::write(stderr, o);
 		count = 0;
 		next = now + std::chrono::seconds(1);
 	}
 
 	const char *code;
+	const QString listener;
 	const QString text;
 	std::mutex mutex{};
 	QString last{};
 	qulonglong count{};
 	Clock::time_point next{};
 };
+
+/* The member of xca-server.json with the limits of a listener */
+QString limitsOf(Listener l)
+{
+	return l == Listener::rest ? QString("limits") :
+			QString("%1.limits").arg(listenerName(l));
+}
 
 /* A non-blocking close-on-exec pipe; macOS has no pipe2() */
 bool makePipe(int fds[2])
@@ -146,12 +158,11 @@ static bool writable(int fd)
 	return poll(&p, 1, 0) > 0 && (p.revents & POLLOUT);
 }
 
-bool reserveDescriptors(const Limits &limits, QString *why)
+bool reserveDescriptors(qint64 connections, QString *why)
 {
-	/* one per connection, and the listener, the database with its
+	/* one per connection, and the listeners, the database with its
 	 * journal, the pipes and the log */
-	const rlim_t need = rlim_t(limits.workerThreads +
-				limits.acceptQueueMax + 64);
+	const rlim_t need = rlim_t(connections + 96);
 	rlimit r{};
 	if (getrlimit(RLIMIT_NOFILE, &r) == 0) {
 		if (r.rlim_cur >= need)
@@ -162,8 +173,8 @@ bool reserveDescriptors(const Limits &limits, QString *why)
 		getrlimit(RLIMIT_NOFILE, &r);
 	}
 	*why = QObject::tr("worker_threads + accept_queue_max connections "
-		"need %1 file descriptors, the limit of this process is %2 "
-		"and cannot be raised (ulimit -n)")
+		"of all listeners need %1 file descriptors, the limit of this "
+		"process is %2 and cannot be raised (ulimit -n)")
 		.arg(qulonglong(need)).arg(qulonglong(r.rlim_max));
 	return false;
 }
@@ -445,14 +456,14 @@ class ListenerServer::Front final : public httplib::TaskQueue
 					 s.threads)),
 		  writeTimeout(s.write_timeout_sec_),
 		  idleTimeout(s.keep_alive_timeout_sec_),
-		  full("accept_queue_full", QObject::tr("{n} connection(s) "
-			"closed: all %1 open connections (limits.worker_threads "
-			"and limits.accept_queue_max) are in use")
-			.arg(s.threads + s.queue)),
-		  peerFull("peer_connections_full", QObject::tr(
+		  full("accept_queue_full", s.kind, QObject::tr("{n} "
+			"connection(s) closed: all %1 open connections "
+			"(%2.worker_threads and %2.accept_queue_max) are in "
+			"use").arg(s.threads + s.queue).arg(limitsOf(s.kind))),
+		  peerFull("peer_connections_full", s.kind, QObject::tr(
 			"{n} connection(s) closed: the peer {peer} has %1 open "
-			"connections (limits.connections_per_peer_max)")
-			.arg(s.perPeer))
+			"connections (%2.connections_per_peer_max)")
+			.arg(s.perPeer).arg(limitsOf(s.kind)))
 	{
 		if (!makePipe(wakePipe) || !makePipe(stopPipe))
 			throw std::runtime_error("pipe");
@@ -488,14 +499,18 @@ class ListenerServer::Front final : public httplib::TaskQueue
 		signal(wakePipe[1]);
 		cv.notify_all();
 		gate.join();
+		/* before the workers end: a request may still take long.
+		 * Nothing is added to these any more */
+		Held over;
+		{
+			std::lock_guard<std::mutex> lock(mutex);
+			over.splice(over.end(), waiting);
+			over.splice(over.end(), ready);
+		}
+		for (auto &c : over)
+			drop(std::move(c));
 		for (std::thread &w : workers)
 			w.join();
-		/* nothing else has a connection now */
-		for (Held *held : { &waiting, &ready }) {
-			for (auto &c : *held)
-				drop(std::move(c));
-			held->clear();
-		}
 		full.flush(true);
 		peerFull.flush(true);
 		server.front = nullptr;
@@ -1264,9 +1279,8 @@ bool ListenerServer::process_and_close_socket(socket_t sock)
 	return true;
 }
 
-TlsServer::TlsServer(const Limits &limits,
-		const std::function<bool(SSL_CTX *)> &setup)
-	: ListenerServer(Listener::rest, limits, makeTlsContext(setup))
+RestServer::RestServer(const Limits &limits, TlsContext context)
+	: ListenerServer(Listener::rest, limits, std::move(context))
 {
 }
 

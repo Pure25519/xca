@@ -21,12 +21,19 @@ namespace xcaserver {
 
 namespace ServerTestSeams {
 
+std::function<void(const std::string &)> endListener;
+
 bool handle(const httplib::Request &req, httplib::Response &res,
 		DbWorker &worker)
 {
 	const char *on = std::getenv("BXC_PKI_TEST_SEAMS");
 	if (!on || std::string(on) != "1")
 		return false;
+	if (req.method == "POST" && req.path == "/_test/end" && endListener) {
+		endListener(req.get_param_value("listener"));
+		res.status = 202;
+		return true;
+	}
 	if (req.method != "POST" || req.path != "/_test/stall")
 		return false;
 	int seconds = std::atoi(req.get_param_value("seconds").c_str());

@@ -125,9 +125,11 @@ on a volume of one host (one Docker host for the container).
 | Per connection: the identities with `auth.login`, the verify error of a refused certificate | `server/tls.cpp` (`ConnState`, SSL ex_data) | per connection: only the connection's own thread uses it; freed with the SSL object |
 | CRL snapshot of the client CAs (`ClientCrls`, BTD-313) | `server/tls.cpp` | thread-safe: a `shared_ptr` to an immutable CRL stack, with references to the client CA certificates it covers (only read: name and key), behind a mutex; each handshake and each request takes a snapshot and hands it to `X509_verify_cert` (OpenSSL sorts a CRL's revoked list under the CRL's own lock), the start sets it before `listen_after_bind()`, a reload (`POST /v1/reload`, SIGHUP) swaps it on the DB worker; the reload never changes an `SSL_CTX` or its store |
 | TLS context of a listener (`ListenerServer::ctx`, BTD-357) | `server/connections.cpp` | thread-safe: `setContext()` swaps the pointer and `newSession()` makes the session of a new connection, both under `ctxMutex`; the context itself is complete before the swap and does not change afterwards; an open connection holds a reference to the one it began with |
+| Certificate and key in use of a TLS listener (`ServerCertificate::inUse`, BTD-357) | `server/server_certificate.cpp` | two hashes: written in `main()` before the threads, then only touched in the reload job on the DB worker |
+| Paths of the EST and the HTTP listener (`PublicPaths`, BTD-357) | `server/public_paths.cpp` | filled in `main()` before the listeners run, read-only afterwards |
 | Client CAs (`ClientCas`, BTD-313) | `server/main.cpp`, `server/tls.cpp` | read once at the start, a `shared_ptr` to an immutable list of certificates; read-only afterwards |
 | `stopSignal`, `reloadSignal` | `server/main.cpp` | atomics set by the signal handlers, read by the watcher thread |
-| Refusal hook of the TLS layer | `server/tls.cpp` | set before `listen_after_bind()`, cleared after it returned; read-only while connections run |
+| Refusal hook of the TLS layer | `server/tls.cpp` | set before the listeners run, cleared after all of them have ended; read-only while connections run |
 | `current` (identity of the request between pre-routing and route) | `server/routes.cpp` | `thread_local`: per pool thread, one request at a time |
 | `PwDialogHeadless::readSource()` (the API keys, `tls.key_password`) | `lib/PwDialogCore.cpp` | at the start before the threads, and in the reload job on the DB worker; never on a request thread |
 
@@ -148,6 +150,7 @@ on a volume of one host (one Docker host for the container).
 | Readiness (`Readiness::started`, `pending`) | `server/health.cpp` | thread-safe: `std::atomic`, and `pending` with its own mutex, shared with the job; one readiness job waits at a time |
 | Last audit write of the server (`auditWritten`) | `server/session.cpp` | only touched on the DB worker (`appendEntry()` and the readiness job) |
 | Test seam `ServerTestSeams` (stall job) | `server/test_seams.cpp` | only with BXC_PKI_TEST_SEAMS and the environment variable `BXC_PKI_TEST_SEAMS=1`; queues a job nobody waits for, touches nothing else |
+| Test seam `ServerTestSeams::endListener` (BTD-357) | `server/test_seams.cpp` | set in `main()` before the health listener runs, then only read; `stop()` of the library may be called from any thread |
 
 ## Conclusion
 

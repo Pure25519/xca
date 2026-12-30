@@ -1,29 +1,37 @@
 /* vi: set sw=4 ts=4:
  *
- * xca-server (BTD-154): the REST server of the bxc-pki fork.
+ * xca-server (BTD-154): the server of the bxc-pki fork, with up to three
+ * public listeners: REST, and with the sections est and http of the
+ * configuration EST and plain HTTP (BTD-357).
  *
  *   xca-server --config <xca-server.json>            start
  *   xca-server --config <xca-server.json> --check-config
  *   xca-server --version
  *
- * Start: the configuration is checked, the API keys of the roles and the
- * password of an encrypted TLS key are read (BTD-155), the CRLs of the
+ * Start: the configuration is checked, the API keys of the roles are read
+ * (BTD-155), the CRLs of the
  * client CAs are loaded and checked (BTD-313: one per client CA, signed
  * by it, not expired; else invalid_config /tls/client_crl), the lock
  * <database>.lock is taken (database_in_use if another process holds it),
- * the TLS server is set up (tls.h: TLS 1.2 at least, the client CAs; mTLS:
- * no handshake without a client certificate of those CAs unless API keys
- * are on) and bound, the DB worker opens the database and writes
- * server.start, then the server answers until SIGTERM or SIGINT. The
+ * the TLS listeners are set up with their certificates and the passwords of
+ * encrypted keys (tls.h: TLS 1.2 at least; REST: the client CAs, no
+ * handshake without a client certificate of those CAs unless API keys
+ * are on; EST: any client certificate or none), every listener is bound, so
+ * that a port that is taken ends the start before anything is written, the DB
+ * worker opens the database and writes
+ * server.start, then the server answers until SIGTERM or SIGINT, or until one
+ * of the listeners ends by itself (listen_failed, exit 1). The
  * optional health listener (BTD-163) answers from before the open until the
  * last request is done. Stop:
- * no new connections, the running job finishes, the summaries of the
+ * no new connections on any listener, the running requests get their answers,
+ * the running job finishes, the summaries of the
  * rate-limited auth.denied entries are written, the worker writes
  * server.stop and closes the database, the lock is released, exit 0.
  *
  * SIGHUP is the reload of POST /v1/reload without a client: the way back in
  * after a client CRL has expired, when the clients of its CA get no handshake
- * any more (BTD-313). The expiry and the result of the SIGHUP go to stderr. One that
+ * any more (BTD-313). The reload also takes a new certificate and key of REST
+ * and EST, and names what needs a restart (BTD-357). The expiry and the result of the SIGHUP go to stderr. One that
  * comes while the server starts is done after the start.
  *
  * The CRL scheduler (BTD-355, crl_scheduler.h) issues the CRLs of the CAs that
@@ -40,10 +48,16 @@
 #include <chrono>
 #include <csignal>
 #include <ctime>
+#include <exception>
+#include <functional>
 #include <memory>
+#include <string>
+#include <system_error>
 #include <thread>
+#include <vector>
 
 #include <QCoreApplication>
+#include <QDebug>
 #include <QJsonObject>
 #include <QStringList>
 
@@ -59,9 +73,7 @@
 #include "lib/exception.h"
 #include "lib/func_base.h"
 #include "lib/json_report.h"
-#include "lib/Passwd.h"
 #include "lib/pki_export.h"
-#include "lib/PwDialogCore.h"
 
 #include "auth.h"
 #include "config.h"
@@ -69,9 +81,14 @@
 #include "crl_scheduler.h"
 #include "health.h"
 #include "metrics.h"
+#include "public_paths.h"
+#include "server_certificate.h"
 #include "session.h"
 #include "tls.h"
 #include "worker.h"
+#ifdef BXC_PKI_TEST_SEAMS
+#include "test_seams.h"
+#endif
 /* last: sys/param.h of the header redefines MIN of lib/base.h, which
  * is quiet only in this order (system header) */
 #include "routes.h"
@@ -127,15 +144,15 @@ QString usage()
 
 /* The reload of SIGHUP, on the watcher thread, which also handles the stop
  * signals: it waits a few seconds at most, the job itself is not cut short */
-void reloadOnSignal(DbWorker &worker, const Config &config,
-		std::shared_ptr<const ClientCas> cas, RoleHolder &roles)
+void reloadOnSignal(DbWorker &worker, const ReloadTargets &targets)
 {
-	JobResult r = reloadConfiguration(worker, config, cas, roles, QString(),
-			nullptr, std::min<qint64>(config.limits.jobTimeoutS, 5));
+	JobResult r = reloadConfiguration(worker, targets, QString(), nullptr,
+		std::min<qint64>(targets.config.limits.jobTimeoutS, 5));
 	if (r.state == JobResult::done && !r.body.contains("invalid_config"))
 		JsonReport::write(stderr, QJsonObject{
 			{ "event", "config_reload" }, { "trigger", "SIGHUP" },
-			{ "crl_next_update", r.body["crl_next_update"] } });
+			{ "crl_next_update", r.body["crl_next_update"] },
+			{ "restart_required", r.body["restart_required"] } });
 	else if (r.state == JobResult::done)
 		fail(r.body["code"].toString(), QObject::tr(
 			"SIGHUP: nothing changed: %1")
@@ -151,11 +168,26 @@ void reloadOnSignal(DbWorker &worker, const Config &config,
 			"the job queue of the database is full") : r.detail));
 }
 
+/* A listener that runs, with its address for the messages */
+class Listening
+{
+  public:
+	const char *name;
+	ListenerServer *server;
+	QString address;
+	int port;
+
+	int failed(const QString &text) const
+	{
+		return fail("listen_failed", text.arg(address).arg(port)
+						.arg(name));
+	}
+};
+
 int serve(const Config &config, const OperationTable &operations)
 {
 	std::shared_ptr<const RoleTable> roles;
 	std::shared_ptr<const ClientCas> clientCas;
-	Passwd keyPassword;
 	/* first: its default would end the process, and a CRL put in place
 	 * during the start would not be loaded */
 	std::signal(SIGHUP, onReloadSignal);
@@ -173,15 +205,6 @@ int serve(const Config &config, const OperationTable &operations)
 		if (!crls)
 			throw ConfigError("/tls/client_crl", error);
 		setClientCrls(crls);
-		if (!config.tlsKeyPassword.isEmpty()) {
-			try {
-				keyPassword = PwDialogHeadless::readSource(
-						config.tlsKeyPassword);
-			} catch (errorEx &e) {
-				throw ConfigError("/tls/key_password",
-						e.getString());
-			}
-		}
 	} catch (ConfigError &e) {
 		return configError(e);
 	}
@@ -200,29 +223,71 @@ int serve(const Config &config, const OperationTable &operations)
 			exitConfig);
 	}
 
-	QString tlsPointer, tlsMessage;
-	TlsServer srv(config.limits, [&](SSL_CTX *ctx) {
-		return setupTls(ctx, config, *clientCas, keyPassword,
-				&tlsPointer, &tlsMessage);
+	ServerCertificate restCertificate(Listener::rest, "/tls",
+		[&](SSL_CTX *ctx, const TlsFiles &files, const Passwd &password,
+				QString *pointer, QString *message) {
+			Config c = config;
+			c.tls = files;
+			return setupTls(ctx, c, *clientCas, password, pointer,
+					message);
+		});
+	ServerCertificate estCertificate(Listener::est, "/est/tls",
+		[](SSL_CTX *ctx, const TlsFiles &files, const Passwd &password,
+				QString *pointer, QString *message) {
+			return setupEstTls(ctx, files.cert, files.key, password,
+					pointer, message);
+		});
+	std::unique_ptr<RestServer> rest;
+	std::unique_ptr<EstServer> est;
+	std::unique_ptr<HttpServer> http;
+	try {
+		rest.reset(new RestServer(config.limits,
+				restCertificate.load(config.tls)));
+		if (config.est.enabled)
+			est.reset(new EstServer(config.est.limits,
+				estCertificate.load(config.est.tls)));
+	} catch (ConfigError &e) {
+		return configError(e);
+	}
+	restCertificate.setListener([&rest](TlsContext ctx) {
+		return rest->setContext(std::move(ctx));
 	});
-	keyPassword.cleanse();
-	if (!srv.is_valid())
-		return configError(tlsPointer.isEmpty() ? ConfigError("/tls",
-			QObject::tr("the certificate, key or client CA cannot "
-			"be loaded")) : ConfigError(tlsPointer, tlsMessage));
+	estCertificate.setListener([&est](TlsContext ctx) {
+		return est->setContext(std::move(ctx));
+	});
+	if (config.http.enabled)
+		http.reset(new HttpServer(config.http.limits));
+
+	RoleHolder roleHolder(roles);
+	const ReloadTargets targets{ config, clientCas, roleHolder,
+		restCertificate, est ? &estCertificate : nullptr };
 	DbWorker worker(config.databasePassword,
 			size_t(config.limits.queueMax));
-	RoleHolder roleHolder(roles);
 	CrlScheduler scheduler(worker, config.crlCheckIntervalS);
 	AuthAudit audit(worker, config);
 	Metrics metrics(config.metrics, scheduler);
-	installRoutes(srv, worker, config, operations, clientCas, roleHolder,
-			audit, metrics);
-	if (!srv.bind_to_port(config.listenAddress.toStdString(),
-				config.listenPort))
-		return fail("listen_failed", QObject::tr("Cannot listen on "
-			"%1:%2").arg(config.listenAddress)
-			.arg(config.listenPort));
+	installRoutes(*rest, worker, operations, targets, audit, metrics);
+	/* no path yet: EST is BTD-361, CMP BTD-360, the CRLs are BTD-358 */
+	if (est)
+		PublicPaths paths(*est);
+	if (http)
+		PublicPaths paths(*http);
+
+	/* REST is the last one: it runs on this thread */
+	std::vector<Listening> listeners;
+	if (est)
+		listeners.push_back({ "est", est.get(), config.est.address,
+					config.est.port });
+	if (http)
+		listeners.push_back({ "http", http.get(), config.http.address,
+					config.http.port });
+	listeners.push_back({ "rest", rest.get(), config.listenAddress,
+					config.listenPort });
+	/* all of them before the database is opened */
+	for (const Listening &l : listeners)
+		if (!l.server->bind_to_port(l.address.toStdString(), l.port))
+			return l.failed(QObject::tr(
+					"Cannot listen on %1:%2 (%3)"));
 	/* the optional health listener, plain HTTP (BTD-163) */
 	Readiness readiness(worker, config.limits.jobTimeoutS);
 	std::unique_ptr<httplib::Server> health;
@@ -240,6 +305,13 @@ int serve(const Config &config, const OperationTable &operations)
 	/* a stop signal during the open stops right after it */
 	std::signal(SIGTERM, onStopSignal);
 	std::signal(SIGINT, onStopSignal);
+#ifdef BXC_PKI_TEST_SEAMS
+	ServerTestSeams::endListener = [&listeners](const std::string &name) {
+		for (const Listening &l : listeners)
+			if (name == l.name)
+				l.server->stop();
+	};
+#endif
 	/* the probes are answered while the database is opened */
 	std::thread healthThread;
 	if (health)
@@ -295,6 +367,25 @@ int serve(const Config &config, const OperationTable &operations)
 		scheduler.start();
 
 	std::atomic<bool> listening{ true };
+	/* a listener ended although nobody stopped it */
+	std::atomic<bool> ended{ false };
+	/* named at once: the stop may wait for a long job. The watcher stops
+	 * the others */
+	auto over = [&](const Listening &l) {
+		if (!listening.exchange(false) || stopSignal)
+			return;
+		ended = true;
+		l.failed(QObject::tr("The server stops: it no longer listens "
+				"on %1:%2 (%3)"));
+	};
+	auto listen = [&](const Listening &l) {
+		try {
+			l.server->listen_after_bind();
+		} catch (std::exception &e) {
+			qWarning() << "Listener" << l.name << e.what();
+		}
+		over(l);
+	};
 	/* stop() is not async-signal-safe: a thread watches the flag; it
 	 * also ends the minutes of the auth.denied rate limit, runs the
 	 * reload of SIGHUP and names each CRL
@@ -332,17 +423,29 @@ int serve(const Config &config, const OperationTable &operations)
 				checked = t;
 			}
 			if (reloadSignal.exchange(false))
-				reloadOnSignal(worker, config, clientCas,
-						roleHolder);
+				reloadOnSignal(worker, targets);
 		}
 		readiness.setStarted(false);
 		/* before the running requests end, not after them */
 		scheduler.requestStop();
-		srv.stop();
+		/* one after the other, but none waits for its requests here */
+		for (const Listening &l : listeners)
+			l.server->stop();
 	});
-	bool ok = srv.listen_after_bind();
-	listening = false;
+	std::vector<std::thread> threads;
+	for (size_t i = 0; i + 1 < listeners.size(); i++) {
+		try {
+			threads.emplace_back(listen, std::cref(listeners[i]));
+		} catch (std::system_error &e) {
+			qWarning() << "Listener" << listeners[i].name
+					<< e.what();
+			over(listeners[i]);
+		}
+	}
+	listen(listeners.back());
 	watcher.join();
+	for (std::thread &t : threads)
+		t.join();
 	/* a signature that has begun is finished */
 	scheduler.stop();
 	setRefusalHook(nullptr);
@@ -360,11 +463,7 @@ int serve(const Config &config, const OperationTable &operations)
 	lock.reset();
 	if (closed.state != JobResult::done)
 		return fail(closed.code, closed.detail);
-	if (!ok && !stopSignal)
-		return fail("listen_failed", QObject::tr("The server stopped "
-			"listening on %1:%2").arg(config.listenAddress)
-			.arg(config.listenPort));
-	return exitOk;
+	return ended ? exitFailure : exitOk;
 }
 
 int run(const QStringList &args)
@@ -405,9 +504,9 @@ int run(const QStringList &args)
 		return configError(e);
 	}
 	/* also for --check-config: the start would fail */
-	if (!reserveDescriptors(config.limits, &error))
-		return configError(ConfigError("/limits/accept_queue_max",
-					error));
+	QString pointer;
+	if (!reserveDescriptors(config.connections(&pointer), &error))
+		return configError(ConfigError(pointer, error));
 	if (check)
 		return exitOk;
 	return serve(config, operations);

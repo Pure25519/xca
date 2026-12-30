@@ -12,8 +12,8 @@
 # clients: 21000 auth, 22000 lifecycle, 23000 limits, 24000 lock, 25000 tls,
 # 26000 slow, 27000 http, 28000 crl, 29000 token_library, 30000 health,
 # 31000 metrics, 32000 read (only up to 32749). That range is full,
-# below it are 20000 filter, 19000 crl_scheduler and 18000 enrollment: a new
-# test takes a free thousand below 18000.
+# below it are 20000 filter, 19000 crl_scheduler, 18000 enrollment and 17000
+# public: a new test takes a free thousand below 17000.
 
 : "${CMAKE:?CMAKE is not set}" "${SERVER_TEST_DIR:?SERVER_TEST_DIR is not set}"
 

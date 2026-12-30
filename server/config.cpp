@@ -208,9 +208,94 @@ RoleDef role(const QJsonValue &v, const QString &p, bool apiKeys)
 	return r;
 }
 
+/* The certificate and key at pointer (the object tls) */
+TlsFiles tlsFiles(const QJsonObject &tls, const QString &pointer)
+{
+	TlsFiles f;
+	f.cert = string(tls, "cert", pointer);
+	f.key = string(tls, "key", pointer);
+	if (tls.contains("key_password"))
+		f.keyPassword = secretReference(tls, "key_password", pointer);
+	return f;
+}
+
+/* The limits of one listener, the object limits at pointer */
+Limits listenerLimits(const QJsonObject &parent, const QString &parentPointer,
+		const QStringList &more = {})
+{
+	const QString p = parentPointer + "/limits";
+	QJsonObject limits = object(parent, "limits", parentPointer,
+		QStringList{ "payload_max_bytes", "header_max_bytes",
+		"read_timeout_s", "write_timeout_s", "keep_alive_max_count",
+		"job_timeout_s", "worker_threads", "accept_queue_max" } + more,
+		{ "connections_per_peer_max" });
+	const qint64 max = std::numeric_limits<int>::max();
+	Limits l;
+	l.payloadMaxBytes = integer(limits, "payload_max_bytes",
+					p, 1, max);
+	/* at most the line limit cpp-httplib is built with: a longer
+	 * single line fails in the parser with 400 before the 431 check
+	 * (BTD-319) */
+	l.headerMaxBytes = integer(limits, "header_max_bytes",
+					p, 1, CPPHTTPLIB_HEADER_MAX_LENGTH);
+	/* the total time of the TLS handshake and of one request (line,
+	 * headers, body), and of one response; a peer that stays silent or
+	 * sends a byte at a time is closed then (connections.h, BTD-304).
+	 * It holds a worker only while it sends a request, at most this
+	 * long */
+	l.readTimeoutS = integer(limits, "read_timeout_s",
+					p, 1, 300);
+	l.writeTimeoutS = integer(limits, "write_timeout_s",
+					p, 1, 300);
+	l.keepAliveMaxCount = integer(limits, "keep_alive_max_count",
+					p, 1, max);
+	l.jobTimeoutS = integer(limits, "job_timeout_s",
+					p, 1, 86400);
+	/* the worker threads, the connections open beside them and the
+	 * share of one peer (BTD-304). worker_threads and accept_queue_max
+	 * are required (8 and 64 are good values), connections_per_peer_max
+	 * is 32 if left out; behind a reverse proxy, where every client has
+	 * the proxy's address, set it to worker_threads + accept_queue_max.
+	 * All clients of one IPv6 subnet (/64) share it too. Requests
+	 * have worker_threads - 1 of the threads, those of one client half
+	 * of worker_threads; the others wait in the queue (connections.h).
+	 * A client is a certificate; those with only an API key are one
+	 * client per address, behind a reverse proxy all together */
+	l.workerThreads = integer(limits, "worker_threads", p,
+					1, 64);
+	l.acceptQueueMax = integer(limits, "accept_queue_max",
+					p, 1, 1024);
+	if (limits.contains("connections_per_peer_max"))
+		l.connectionsPerPeerMax = integer(limits,
+			"connections_per_peer_max", p, 1, 1088);
+	return l;
+}
+
+/* The section of an optional listener (BTD-357) */
+PublicListener publicListener(const QJsonObject &root, const QString &name,
+		bool tls)
+{
+	PublicListener l;
+	if (!root.contains(name))
+		return l;
+	const QString p = "/" + name;
+	QStringList names{ "address", "port", "limits" };
+	if (tls)
+		names << "tls";
+	QJsonObject o = object(root, name, "", names);
+	l.enabled = true;
+	l.address = string(o, "address", p);
+	l.port = int(integer(o, "port", p, 1, 65535));
+	if (tls)
+		l.tls = tlsFiles(object(o, "tls", p, { "cert", "key" },
+				{ "key_password" }), p + "/tls");
+	l.limits = listenerLimits(o, p);
+	return l;
+}
+
 /* The optional health listener (BTD-163): loopback unless allow_remote is
- * true; never the port of the TLS listener */
-HealthListener healthListener(const QJsonObject &root, int listenPort)
+ * true */
+HealthListener healthListener(const QJsonObject &root)
 {
 	QJsonObject o = object(root, "health", "", { "address", "port" },
 				{ "allow_remote" });
@@ -234,9 +319,6 @@ HealthListener healthListener(const QJsonObject &root, int listenPort)
 		throw ConfigError("/health/address", tr("must be a loopback "
 			"address (127.0.0.1, ::1) unless allow_remote is true: "
 			"the listener has no TLS and no authentication"));
-	if (h.port == listenPort)
-		throw ConfigError("/health/port", tr("must differ from the "
-			"port of the TLS listener (/listen/port)"));
 	return h;
 }
 
@@ -282,9 +364,9 @@ Config Config::load(const QString &file)
 	QJsonObject root = doc.object();
 	const QStringList top { "schema", "listen", "database", "tls",
 				"limits", "auth", "metrics", "roles" };
+	const QStringList optional { "est", "http", "health", "crl" };
 	for (const QString &key : root.keys())
-		if (!top.contains(key) && key != "health" &&
-		    key != "crl")
+		if (!top.contains(key) && !optional.contains(key))
 			throw ConfigError("/" + key, tr("unknown member"));
 	for (const QString &key : top)
 		if (!root.contains(key))
@@ -296,6 +378,7 @@ Config Config::load(const QString &file)
 
 	Config c;
 	c.file = file;
+	c.document = root;
 	QJsonObject listen = object(root, "listen", "", { "address", "port" });
 	c.listenAddress = string(listen, "address", "/listen");
 	c.listenPort = int(integer(listen, "port", "/listen", 1, 65535));
@@ -307,58 +390,14 @@ Config Config::load(const QString &file)
 	QJsonObject tls = object(root, "tls", "",
 				{ "cert", "key", "client_ca", "client_crl" },
 				{ "key_password" });
-	c.tlsCert = string(tls, "cert", "/tls");
-	c.tlsKey = string(tls, "key", "/tls");
+	c.tls = tlsFiles(tls, "/tls");
 	c.tlsClientCa = string(tls, "client_ca", "/tls");
 	c.tlsClientCrl = string(tls, "client_crl", "/tls");
-	if (tls.contains("key_password"))
-		c.tlsKeyPassword = secretReference(tls, "key_password",
-						"/tls");
 
-	QJsonObject limits = object(root, "limits", "", {
-		"payload_max_bytes", "header_max_bytes", "read_timeout_s",
-		"write_timeout_s", "keep_alive_max_count", "job_timeout_s",
-		"queue_max", "worker_threads", "accept_queue_max" },
-		{ "connections_per_peer_max" });
-	const qint64 max = std::numeric_limits<int>::max();
-	c.limits.payloadMaxBytes = integer(limits, "payload_max_bytes",
-					"/limits", 1, max);
-	/* at most the line limit cpp-httplib is built with: a longer
-	 * single line fails in the parser with 400 before the 431 check
-	 * (BTD-319) */
-	c.limits.headerMaxBytes = integer(limits, "header_max_bytes",
-					"/limits", 1, CPPHTTPLIB_HEADER_MAX_LENGTH);
-	/* the total time of the TLS handshake and of one request (line,
-	 * headers, body), and of one response; a peer that stays silent or
-	 * sends a byte at a time is closed then (connections.h, BTD-304).
-	 * It holds a worker only while it sends a request, at most this
-	 * long */
-	c.limits.readTimeoutS = integer(limits, "read_timeout_s",
-					"/limits", 1, 300);
-	c.limits.writeTimeoutS = integer(limits, "write_timeout_s",
-					"/limits", 1, 300);
-	c.limits.keepAliveMaxCount = integer(limits, "keep_alive_max_count",
-					"/limits", 1, max);
-	c.limits.jobTimeoutS = integer(limits, "job_timeout_s",
-					"/limits", 1, 86400);
-	c.limits.queueMax = integer(limits, "queue_max", "/limits", 1, max);
-	/* the worker threads, the connections open beside them and the
-	 * share of one peer (BTD-304). worker_threads and accept_queue_max
-	 * are required (8 and 64 are good values), connections_per_peer_max
-	 * is 32 if left out; behind a reverse proxy, where every client has
-	 * the proxy's address, set it to worker_threads + accept_queue_max.
-	 * All clients of one IPv6 subnet (/64) share it too. Requests
-	 * have worker_threads - 1 of the threads, those of one client half
-	 * of worker_threads; the others wait in the queue (connections.h).
-	 * A client is a certificate; those with only an API key are one
-	 * client per address, behind a reverse proxy all together */
-	c.limits.workerThreads = integer(limits, "worker_threads", "/limits",
-					1, 64);
-	c.limits.acceptQueueMax = integer(limits, "accept_queue_max",
-					"/limits", 1, 1024);
-	if (limits.contains("connections_per_peer_max"))
-		c.limits.connectionsPerPeerMax = integer(limits,
-			"connections_per_peer_max", "/limits", 1, 1088);
+	/* the job queue of the database, which all listeners share */
+	c.limits = listenerLimits(root, "", { "queue_max" });
+	c.limits.queueMax = integer(root["limits"].toObject(), "queue_max",
+			"/limits", 1, std::numeric_limits<int>::max());
 
 	QJsonObject auth = object(root, "auth", "",
 				{ "api_keys", "denied_per_minute",
@@ -383,8 +422,20 @@ Config Config::load(const QString &file)
 					"/metrics", 0, 1000000);
 	c.metrics.auditCacheS = integer(metrics, "audit_cache_s", "/metrics",
 					0, 3600);
+	c.est = publicListener(root, "est", true);
+	c.http = publicListener(root, "http", false);
 	if (root.contains("health"))
-		c.health = healthListener(root, c.listenPort);
+		c.health = healthListener(root);
+	QMap<int, QString> ports{ { c.listenPort, "/listen/port" } };
+	for (const auto &l : { qMakePair(QString("/est/port"), c.est.port),
+			       qMakePair(QString("/http/port"), c.http.port),
+			       qMakePair(QString("/health/port"), c.health.port) }) {
+		/* 0: this listener is off */
+		if (l.second && ports.contains(l.second))
+			throw ConfigError(l.first, QObject::tr("must differ "
+				"from %1").arg(ports[l.second]));
+		ports[l.second] = l.first;
+	}
 	if (root.contains("crl")) {
 		QJsonObject crl = object(root, "crl", "",
 				{ "check_interval_s" });
@@ -394,10 +445,51 @@ Config Config::load(const QString &file)
 	return c;
 }
 
+static void differences(const QJsonValue &a, const QJsonValue &b,
+		const QString &pointer, QStringList *list)
+{
+	static const QStringList reloaded{ "/schema", "/roles", "/tls",
+						"/est/tls" };
+	if (a == b || reloaded.contains(pointer))
+		return;
+	if (!a.isObject() || !b.isObject()) {
+		*list << pointer;
+		return;
+	}
+	QStringList names = a.toObject().keys() + b.toObject().keys();
+	names.removeDuplicates();
+	names.sort();
+	for (const QString &name : names)
+		differences(a[name], b[name], pointer + "/" + name, list);
+}
+
+QStringList Config::restartRequired(const Config &now) const
+{
+	QStringList list;
+	differences(document, now.document, QString(), &list);
+	return list;
+}
+
+qint64 Config::connections(QString *pointer) const
+{
+	qint64 sum = 0, most = 0;
+	/* those of a listener that is off are 0 */
+	for (const auto &l : { qMakePair(QString(), limits),
+			       qMakePair(QString("/est"), est.limits),
+			       qMakePair(QString("/http"), http.limits) }) {
+		qint64 n = l.second.workerThreads + l.second.acceptQueueMax;
+		sum += n;
+		if (n > most)
+			*pointer = l.first + "/limits/accept_queue_max";
+		most = qMax(most, n);
+	}
+	return sum;
+}
+
 void Config::checkFiles() const
 {
 	const QList<QPair<QString, QString>> files {
-		{ "/tls/cert", tlsCert }, { "/tls/key", tlsKey },
+		{ "/tls/cert", tls.cert }, { "/tls/key", tls.key },
 		{ "/tls/client_ca", tlsClientCa },
 		{ "/tls/client_crl", tlsClientCrl } };
 	for (const auto &f : files) {

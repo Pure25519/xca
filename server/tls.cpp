@@ -384,20 +384,24 @@ bool setupServerTls(SSL_CTX *ctx, const QString &base, const QString &certFile,
 				cert.constData()) == 1;
 	bool keyOk = certOk && SSL_CTX_use_PrivateKey_file(ctx,
 				key.constData(), SSL_FILETYPE_PEM) == 1;
+	/* the key was read, so its password is right */
+	unsigned long err = keyOk ? 0 : ERR_peek_last_error();
+	bool foreign = ERR_GET_LIB(err) == ERR_LIB_X509 &&
+			ERR_GET_REASON(err) == X509_R_KEY_VALUES_MISMATCH;
 	SSL_CTX_set_default_passwd_cb_userdata(ctx, nullptr);
 	if (!certOk)
 		return failed(pointer, message, base + "/cert", QObject::tr(
 			"the certificate '%1' cannot be loaded")
 			.arg(certFile));
-	if (!keyOk && !keyPassword.isEmpty())
+	if (!keyOk && !foreign && !keyPassword.isEmpty())
 		return failed(pointer, message, base + "/key_password",
 			QObject::tr("the key '%1' cannot be loaded with "
 			"this password").arg(keyFile));
-	if (!keyOk)
+	if (!keyOk && !foreign)
 		return failed(pointer, message, base + "/key", QObject::tr(
 			"the key '%1' cannot be loaded (an encrypted key "
 			"needs %2/key_password)").arg(keyFile, base));
-	if (SSL_CTX_check_private_key(ctx) != 1)
+	if (foreign || SSL_CTX_check_private_key(ctx) != 1)
 		return failed(pointer, message, base + "/key", QObject::tr(
 			"the key '%1' does not belong to the certificate '%2'")
 			.arg(keyFile, certFile));
@@ -443,7 +447,7 @@ QString revocationReason(int code)
 bool setupTls(SSL_CTX *ctx, const Config &config, const ClientCas &cas,
 		const Passwd &keyPassword, QString *pointer, QString *message)
 {
-	if (!setupServerTls(ctx, "/tls", config.tlsCert, config.tlsKey,
+	if (!setupServerTls(ctx, "/tls", config.tls.cert, config.tls.key,
 				keyPassword, pointer, message))
 		return false;
 	for (X509 *c : cas.certs)
