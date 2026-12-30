@@ -5,6 +5,7 @@
  * All rights reserved.
  */
 
+#include <QScopeGuard>
 #include <QTest>
 #include <QLocale>
 #include <QTimeZone>
@@ -21,6 +22,7 @@ private slots:
     void construct_op();
     void output();
     void reassigned();
+    void plainIsUtc();
 };
 
 void test_asn1time::construct_op()
@@ -48,6 +50,53 @@ void test_asn1time::reassigned()
 	a1time u(t.get());
 	QCOMPARE(u, t);
 	t = a1time("20280101000000Z");
+}
+
+/* BTD-355: the text is UTC in every zone; 02:30 on 28 March 2027 does not
+ * exist in the local time of Berlin */
+void test_asn1time::plainIsUtc()
+{
+#if !defined(Q_OS_WIN32)
+	const QByteArray zone = qgetenv("TZ");
+	setenv("TZ", "Europe/Berlin", 1);
+	tzset();
+	auto restore = qScopeGuard([&zone]() {
+		if (zone.isNull())
+			unsetenv("TZ");
+		else
+			setenv("TZ", zone.constData(), 1);
+		tzset();
+	});
+	/* without the time zone data the test would prove nothing. On
+	 * Windows it proves something only in a zone that skips one of
+	 * the times below */
+	QCOMPARE(QDateTime(QDate(2027, 7, 1), QTime(12, 0)).offsetFromUtc(),
+		7200);
+#endif
+	for (const char *t : { "20270328023000Z", "20271031023000Z",
+			"20270701120000Z", "19500101000000Z" }) {
+		a1time a{ QString(t) };
+		QVERIFY(a.isValid());
+		QCOMPARE(a.toPlain(), QString(t));
+		QCOMPARE(a1time(a.get()).toPlain(), QString(t));
+	}
+	QCOMPARE(a1time(QString("20270328023000Z")).toSecsSinceEpoch(),
+		Q_INT64_C(1806201000));
+	QVERIFY(a1time(QString("99991231235959Z")).isUndefined());
+	for (const char *t : { "", "20270328", "20270328023000", "junk",
+			"20270328023000ZZ", "20271328023000Z",
+			"20270328253000Z", "270328023000Z", "2027032802300 Z",
+			"20270230023000Z", "20270328240000Z",
+			"20270328023060Z", "+0270328023000Z",
+			"20270328+23000Z", "20270328023000z",
+			"\u0662\u0660270328023000Z" }) {
+		a1time a;
+		QCOMPARE(a.fromPlain(QString::fromUtf8(t)), -1);
+		QVERIFY2(!a.isValid(), t);
+	}
+	a1time a;
+	QCOMPARE(a.fromPlain("20270328023000Z"), 0);
+	QCOMPARE(a.fromPlain("99991231235959Z"), 0);
 }
 
 void test_asn1time::output()
