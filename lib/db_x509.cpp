@@ -472,6 +472,7 @@ pki_base *db_x509::insert(pki_base *item)
 	TransThrow();
 	pki_base *stored = insertPKI(cert);
 	IssuerState::certificateStored(cert);
+	CrlPolicy::certificateStored(cert);
 	TransCommitThrow();
 	return stored;
 }
@@ -1401,6 +1402,10 @@ pki_x509 *db_x509::issue(const IssuanceSpec &spec, AuditParams &params,
 	    EVP_PKEY_eq(X509_get0_pubkey(spec.predecessor->getCert()),
 			X509_get0_pubkey(stored->getCert())) != 1) {
 		ProfileStore::inherit(ctx, spec.predecessor, stored);
+		notes.crlSettingsLost = !CrlPolicy::inherit(ctx,
+						spec.predecessor, stored);
+		if (notes.crlSettingsLost)
+			params.warn("crl_settings_not_inherited");
 		/* the old URLs serve what the old key signed (BTD-354) */
 		notes.notInherited = CaUrls::stored(spec.predecessor);
 		if (notes.notInherited)
@@ -2065,14 +2070,15 @@ void db_x509::setCaProperties(const ServiceContext &ctx, pki_x509 *ca,
 	if (!ca)
 		throw serviceError("issuer_not_ca",
 			tr("No CA certificate given"));
-	bool daysChanged = crlDays != ca->getCrlDays();
+	/* the setting the command line uses, with the GUI's days. A broken
+	 * stored one is refused here like in the command line, also when
+	 * the days are the fallback the dialog showed for it */
+	CrlPolicy policy = CrlPolicy::of(ca);
+	bool daysChanged = crlDays != policy.wholeDays();
 	bool templateChanged = templateId != ca->getTemplateSqlId();
 	if (!daysChanged && !templateChanged)
 		return;
 
-	/* the setting the command line uses, with the GUI's days; a
-	 * broken stored row is refused here like in the command line */
-	CrlPolicy policy = CrlPolicy::of(ca);
 	if (daysChanged)
 		policy.validity = CrlPolicy::checkValidity(IsoDuration::parse(
 				QString("P%1D").arg(crlDays)), "crl_days");

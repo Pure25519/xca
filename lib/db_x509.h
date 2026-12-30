@@ -113,7 +113,7 @@ class db_x509: public db_x509super
 		void toRequest(QModelIndex idx);
 		/* The CA Properties dialog (BTD-219), one transaction: a
 		 * changed CRL validity of crlDays whole days goes through
-		 * CrlPolicy (the crlpolicy row of the command line, crlDays,
+		 * CrlPolicy (the row of the issuer, crlDays of its generations,
 		 * entry ca.crl_settings), a changed template writes entry
 		 * ca.set_template (ca_id, name, template). Unchanged values
 		 * write nothing. On a failure database and memory keep the

@@ -799,9 +799,14 @@ void test_service_ca_urls::damagedRowOfAnotherCa()
 {
 	pki_x509 *a = root("Damaged CA"), *b = root("B");
 	QVERIFY(a && b);
-	/* no certificate of that issuer: ignored */
+	/* no certificate of that issuer: ignored, damaged or with the URLs
+	 * another CA takes, e.g. under an id of before BTD-355 */
 	QVERIFY(sql("INSERT INTO settings (key_, value) VALUES "
 		"('caurl_00000000000000', '{')"));
+	QVERIFY(sql(QString("INSERT INTO settings (key_, value) VALUES "
+		"('caurl_11111111111111', '{\"crl\":[\"%1\"],"
+		"\"ca_issuers\":[],\"ocsp\":[],\"issuer_id\":\"%2\"}')")
+		.arg(crlUrl, QString(64, '1'))));
 	QVERIFY(all().store(ctx, a));
 	QVERIFY(sql("UPDATE settings SET value='{' WHERE key_='caurl_" +
 		IssuerState::issuerId(a).left(14) + "'"));

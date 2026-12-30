@@ -1,7 +1,7 @@
 /* vi: set sw=4 ts=4:
  *
  * The CA Properties of the GUI (BTD-219): the CRL days change the stored
- * CRL setting of the CA (the crlpolicy_<id> row the command line uses)
+ * CRL setting of the CA (the crlset_ row of its issuer, BTD-355)
  * with one ca.crl_settings entry, a template change is audited, and a
  * failed store leaves database and memory as they were.
  */
@@ -17,6 +17,7 @@
 #include "lib/db_x509.h"
 #include "lib/exception.h"
 #include "lib/issuance.h"
+#include "lib/issuer_state.h"
 #include "lib/pki_temp.h"
 #include "lib/template.h"
 #include "lib/pki_x509.h"
@@ -47,6 +48,7 @@ class test_service_ca_properties : public ServiceTestCase
 	void crlDaysUpdateTheCrlSetting();
 	void templateChangeIsAudited();
 	void failedStoreKeepsEverything();
+	void damagedSettingIsNoUnchangedOne();
 };
 
 pki_x509 *test_service_ca_properties::rootCa(const QString &cn)
@@ -92,8 +94,7 @@ QString test_service_ca_properties::storedPolicy(pki_x509 *ca)
 {
 	QSqlQuery q(QSqlDatabase::database());
 	q.prepare("SELECT value FROM settings WHERE key_=?");
-	q.addBindValue(QString("crlpolicy_%1").arg(
-			ca->getSqlItemId().toLongLong()));
+	q.addBindValue("crlset_" + IssuerState::issuerId(ca).left(13));
 	return q.exec() && q.first() ? q.value(0).toString() : QString();
 }
 
@@ -216,6 +217,34 @@ void test_service_ca_properties::failedStoreKeepsEverything()
 	QCOMPARE(e.errorCode, QString("database_error"));
 	AuditVerifyResult v = AuditLog::verify();
 	QVERIFY2(v.ok(), v.toJson().constData());
+}
+
+/* The dialog shows a fallback for a damaged setting (BTD-355): confirming
+ * exactly that is refused, too, and does not pass for "nothing changed" */
+void test_service_ca_properties::damagedSettingIsNoUnchangedOne()
+{
+	pki_x509 *ca = rootCa("Damaged Root CA");
+	QVERIFY(ca);
+	QVERIFY(CrlPolicy::problem(ca).isEmpty());
+	CrlPolicy p = CrlPolicy::of(ca);
+	p.store(cli, ca);
+	QVERIFY(sql(QString("UPDATE settings SET value='{' WHERE key_="
+		"'crlset_%1'").arg(IssuerState::issuerId(ca).left(13))));
+	QString problem = CrlPolicy::problem(ca);
+	/* the CA and the way out */
+	QVERIFY2(problem.contains("Damaged Root CA") &&
+		problem.contains("bxc-pki crl"), CCHAR(problem));
+	int shown = CrlPolicy::days(ca);
+	for (int days : { shown, shown + 1 }) {
+		QString code;
+		try {
+			setProperties(ca, days, nullptr);
+		} catch (serviceError &err) {
+			code = err.code;
+		}
+		QCOMPARE(code, QString("crl_settings_invalid"));
+	}
+	QCOMPARE(storedPolicy(ca), QString("{"));
 }
 
 XCA_SERVICE_TEST_MAIN(test_service_ca_properties)

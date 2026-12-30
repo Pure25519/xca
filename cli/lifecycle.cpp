@@ -8,6 +8,10 @@
 
 #include <QJsonArray>
 #include <QRegularExpression>
+#ifdef BXC_PKI_FAULTS
+#include <QFile>
+#include <QThread>
+#endif
 
 #include <openssl/evp.h>
 
@@ -168,6 +172,11 @@ void warnCaUrls(CommandContext &ctx, const CaUrlNotes &notes,
 			"'%1' has a new key and no URLs: those of its "
 			"predecessor serve what the old key signed. Set new ones "
 			"with 'bxc-pki ca-urls'").arg(name));
+	if (notes.crlSettingsLost)
+		ctx.result->warning("crl_settings_not_inherited", QObject::tr(
+			"'%1' has a new key and the default CRL settings: those "
+			"of its predecessor are damaged. Set them with "
+			"'bxc-pki crl --ca'").arg(name));
 }
 
 static QJsonObject caUrlsReport(const pki_x509 *ca, const CaUrls &urls)
@@ -350,17 +359,242 @@ pki_crl *reissueIfDue(CommandContext &ctx, pki_x509 *ca,
 	pki_crl *latest = CrlPolicy::latestCrl(ca);
 	if (!latest)
 		return nullptr;
-	bool lacks = IssuerState::lacksEntries(ca, latest);
-	if (!lacks && !policy.reissueDue(latest, nowSeconds()))
+	QString reason = policy.reissueReason(ca, latest, nowSeconds());
+	if (reason.isEmpty())
 		return nullptr;
 	pki_key *key = ca->getRefKey();
 	if (!key || key->isPubKey())
 		return nullptr;
-	return issueCrl(ctx, ca, policy, lacks ? "incomplete" : "reissue_due");
+	return issueCrl(ctx, ca, policy, reason);
 }
 
-/* Tolerated clock difference of a given date in the future (BTD-211) */
-static const qint64 clockSkew = 300;
+/* --- crl --if-due (BTD-355) ---------------------------------------------- */
+
+#ifdef BXC_PKI_FAULTS
+/* Test build only: the run stands here, with the CRL found due and without a
+ * lock, from the creation of the file BXC_PKI_DUE_WAIT until it is gone */
+static void waitBeforeIssue()
+{
+	QString name = qEnvironmentVariable("BXC_PKI_DUE_WAIT");
+	QFile f(name);
+	if (name.isEmpty() || !f.open(QIODevice::WriteOnly))
+		return;
+	f.close();
+	while (QFile::exists(name))
+		QThread::msleep(100);
+}
+#else
+static void waitBeforeIssue() { }
+#endif
+
+/* The CRL of one CA in a transaction of its own; the entry r gets result
+ * and code. A failure leaves the other CAs alone */
+static void issueDue(CommandContext &ctx, const CrlCheck &c, QJsonObject &r)
+{
+	/* a rolled back CRL is not reported */
+	const ResultCollector before = *ctx.result;
+	r["result"] = ctx.plan ? "would_issue" : "issued";
+	try {
+		if (ctx.plan) {
+			issueCrl(ctx, c.ca, c.policy, c.reason);
+			return;
+		}
+		/* r says the new state only once it is committed */
+		QJsonObject done = r;
+		waitBeforeIssue();
+		runInTransaction(ctx, { [&](CommandContext &) {
+			if (CrlPolicy::issuedElsewhere(c.ca)) {
+				done["result"] = "already_issued";
+				/* the CRL this process knew is not the latest */
+				for (const char *m : { "crl_id", "reissue_at",
+						"next_update" })
+					done.remove(m);
+				return;
+			}
+			/* another process may have changed or damaged it */
+			CrlPolicy policy;
+			try {
+				policy = CrlPolicy::of(c.ca);
+			} catch (errorEx &err) {
+				AuditParams params;
+				params.set("ca_id",
+					c.ca->getSqlItemId().toLongLong());
+				params.set("trigger", c.reason);
+				auditRefusal(ctx, ctx.auditAction, nullptr,
+					params, JsonReport::error(err)["code"]
+						.toString());
+				throw;
+			}
+			pki_crl *crl = issueCrl(ctx, c.ca, policy, c.reason);
+			done["crl_id"] = crl->getSqlItemId().toLongLong();
+			done["reissue_at"] = JsonReport::timestamp(a1time(
+						policy.reissueAt(crl)));
+			done["next_update"] = JsonReport::timestamp(
+						crl->getNextUpdate());
+		} });
+		r = done;
+	} catch (errorEx &err) {
+		*ctx.result = before;
+		ctx.step.clear();
+		r["result"] = "failed";
+		r["code"] = JsonReport::error(err)["code"].toString();
+		r["detail"] = err.getString();
+	}
+}
+
+static void notIssued(CommandContext &ctx, const QJsonObject &r)
+{
+	ctx.result->warning("crl_not_issued", QObject::tr(
+		"No new CRL of '%1' [%2]: %3").arg(r["ca_name"].toString(),
+			r["code"].toString(), r["detail"].toString()));
+}
+
+/* One CA; returns whether it is without the CRL it needs. audited:
+ * the failure entry for what blocks every CA is written */
+static bool checkOne(CommandContext &ctx, const CrlCheck &c, bool named,
+		bool *audited)
+{
+	QJsonObject r;
+	bool failed = false;
+	r["ca_id"] = c.ca->getSqlItemId().toLongLong();
+	r["ca_name"] = c.ca->getIntName();
+	r["reason"] = c.reason;
+	if (c.latest) {
+		r["crl_id"] = c.latest->getSqlItemId().toLongLong();
+		if (c.state == CrlCheck::notDue || c.state == CrlCheck::due)
+			r["reissue_at"] = JsonReport::timestamp(a1time(
+					c.policy.reissueAt(c.latest)));
+		r["next_update"] = JsonReport::timestamp(
+					c.latest->getNextUpdate());
+	}
+	switch (c.state) {
+	case CrlCheck::notDue:
+		r["result"] = "not_due";
+		break;
+	case CrlCheck::skipped:
+		r["result"] = "skipped";
+		r["code"] = c.code;
+		r["detail"] = c.detail;
+		failed = named;
+		break;
+	case CrlCheck::missing:
+		/* an imported CA may have CRLs with higher numbers elsewhere */
+		r["result"] = "skipped";
+		r["code"] = "crl_missing";
+		r["detail"] = QObject::tr("The CA '%1' has no CRL; the first "
+			"one is not issued automatically, 'bxc-pki crl --ca %2' "
+			"does it").arg(c.ca->getIntName(),
+				c.ca->getSqlItemId().toString());
+		ctx.result->warning("crl_missing", r["detail"].toString());
+		failed = named;
+		break;
+	case CrlCheck::due:
+		issueDue(ctx, c, r);
+		break;
+	case CrlCheck::blocked: {
+		r["result"] = "failed";
+		r["code"] = c.code;
+		r["detail"] = c.detail;
+		if (c.everyCa && *audited)
+			break;
+		*audited = *audited || c.everyCa;
+		AuditParams params;
+		params.set("ca_id", c.ca->getSqlItemId().toLongLong());
+		if (!c.reason.isEmpty())
+			params.set("trigger", c.reason);
+		auditRefusal(ctx, ctx.auditAction, nullptr, params, c.code);
+		break;
+	}
+	}
+	if (r["result"].toString() == "failed") {
+		failed = true;
+		notIssued(ctx, r);
+	}
+	ctx.result->append("crl_checks", r);
+	return failed;
+}
+
+static void crlIfDue(CommandContext &ctx)
+{
+	const Options &o = ctx.opts;
+	bool named = o.has("ca");
+	QList<CrlCheck> checks;
+	/* a CA or a CRL may be among the items that are not loaded */
+	try {
+		database_model::refuseIncomplete();
+	} catch (serviceError &err) {
+		AuditParams params;
+		params.set("command", ctx.command);
+		auditRefusal(ctx, ctx.auditAction, nullptr, params, err.code);
+		throw;
+	}
+	/* an empty list, too, says that every CA was looked at */
+	ctx.result->set("crl_checks", QJsonArray());
+	/* the check needs the revocations of every generation, as the other
+	 * commands do: complete them first (BTD-342) */
+	if (!ctx.plan)
+		runInTransaction(ctx, {});
+	/* where heal() restores nothing, "not due" would hide what the latest
+	 * CRL lacks. Only a full heal looks into old CRLs and the audit log,
+	 * so a CA set it has not seen says nothing about them */
+	bool restores = ServiceContext::processPasswordVerified &&
+			!database_model::read_only && !IndexCheck::anyProblem();
+	try {
+		bool open = false;
+		if (ctx.plan || !restores) {
+			ReadTransaction;
+			TransThrow();
+			open = !IssuerState::markerCurrent() ||
+				IssuerState::incomplete();
+			TransRollback();
+		}
+		if (open) {
+			ctx.result->warning("revocations_incomplete", restores ?
+				QObject::tr("The revocations of the CAs may "
+				"not be complete; the run without --plan "
+				"completes them first and may find more CRLs "
+				"due") :
+				QObject::tr("The revocations of the CAs may "
+				"not be complete and cannot be completed now: "
+				"a CRL may be due that is not shown. Run the "
+				"command with the password of the database and "
+				"write access to it, and repair a damaged "
+				"database first"));
+			if (!restores)
+				ctx.status = exitFailure;
+		}
+		if (named)
+			checks << CrlPolicy::check(urlCa(o), nowSeconds());
+		else
+			checks = CrlPolicy::checkAll(nowSeconds());
+	} catch (errorEx &err) {
+		AuditParams params;
+		params.set("command", ctx.command);
+		auditRefusal(ctx, ctx.auditAction, nullptr, params,
+			JsonReport::error(err)["code"].toString());
+		throw;
+	}
+	bool audited = false;
+	for (const CrlCheck &c : checks)
+		if (checkOne(ctx, c, named, &audited))
+			ctx.status = exitFailure;
+	if (named)
+		return;
+	/* no failure entry: the opening wrote database.rows_skipped */
+	for (const auto &ca : CrlPolicy::unreadableCas()) {
+		QJsonObject r;
+		r["ca_id"] = ca.first;
+		r["ca_name"] = ca.second;
+		r["result"] = "failed";
+		r["reason"] = "";
+		r["code"] = "database_damaged";
+		r["detail"] = QObject::tr("The certificate is in the database "
+			"but cannot be read");
+		notIssued(ctx, r);
+		ctx.result->append("crl_checks", r);
+		ctx.status = exitFailure;
+	}
+}
 
 /* --- revoke ------------------------------------------------------------- */
 
@@ -592,10 +826,10 @@ static QString checkThisUpdate(CommandContext &ctx, pki_x509 *ca,
 	QStringList overridden;
 	QDateTime now = nowSeconds();
 	QString given = a1time(thisUpdate).toPrettyGMT();
-	if (thisUpdate > now.addSecs(clockSkew))
+	if (thisUpdate > now.addSecs(CrlPolicy::clockSkew))
 		throw usageError("invalid_this_update", QObject::tr(
 			"--this-update %1 is more than %2 minutes in the "
-			"future").arg(given).arg(clockSkew / 60));
+			"future").arg(given).arg(CrlPolicy::clockSkew / 60));
 	QDateTime next = policy.nextUpdate(thisUpdate);
 	if (now >= next) {
 		QString why = QObject::tr("--this-update %1 gives a CRL that "
@@ -626,7 +860,7 @@ static QString checkThisUpdate(CommandContext &ctx, pki_x509 *ca,
 	return overridden.join(",");
 }
 
-static void cmdCrl(CommandContext &ctx)
+static void crlOfCa(CommandContext &ctx)
 {
 	const Options &o = ctx.opts;
 	if (o.has("allow-stale-crl") && !o.has("this-update"))
@@ -652,6 +886,14 @@ static void cmdCrl(CommandContext &ctx)
 	pki_crl *crl = issueCrl(ctx, ca, policy, "command", thisUpdate, true,
 				allowStale);
 	writeOut(ctx, crl, "crl", ca->getIntName());
+}
+
+static void cmdCrl(CommandContext &ctx)
+{
+	if (ctx.opts.has("if-due"))
+		crlIfDue(ctx);
+	else
+		runInTransaction(ctx, { crlOfCa });
 }
 
 /* --- Registration ------------------------------------------------------- */
@@ -704,10 +946,20 @@ void registerLifecycleCommands(Registry &r)
 	c.description = QObject::tr(
 		"  Next CRL number, nextUpdate = thisUpdate + the CRL validity "
 		"of the CA. Given\n  --crl-* options become the CA's stored "
-		"CRL settings. Publishing to targets\n  is Phase 4.");
+		"CRL settings. Publishing to targets\n  is Phase 4.\n"
+		"  --if-due is for a scheduled job without xca-server: every "
+		"CA (or --ca) whose\n  CRL lacks a revocation or is past its "
+		"re-issue point gets a new one, each in\n  a transaction of "
+		"its own; crl_checks of the result names every CA. Exit code\n"
+		"  0: nothing was due or all were issued; 1: a CA got none, or\n  "
+		"revocations may be missing and cannot be restored (no "
+		"password). A CA without\n  any CRL is only a warning, with "
+		"--ca exit code 1. --plan shows what would\n  happen.");
 	c.options = QList<OptionSpec> {
 		opt("ca", OptionSpec::reference, "<ca>",
 			QObject::tr("the CA certificate"), false, true),
+		opt("if-due", OptionSpec::flag, QString(), QObject::tr(
+			"only a CRL that is due; without --ca of every CA")),
 		opt("this-update", OptionSpec::timestamp, "<date-time>",
 			QObject::tr("thisUpdate, RFC 3339 (default: now); at "
 			"most 5 minutes in the future, not before the CA's "
@@ -721,7 +973,12 @@ void registerLifecycleCommands(Registry &r)
 			"none for EdDSA, ML-DSA and SLH-DSA)")),
 	} + crlOptions(QObject::tr("; stored as the CA's setting")) +
 		outOptions(false);
+	c.options[0].unless = "if-due";
+	for (const OptionSpec &s : c.options)
+		if (s.name != "ca" && s.name != "if-due")
+			c.conflicts << qMakePair(QString("if-due"), s.name);
 	c.writes = true;
+	c.ownTransaction = true;
 	c.auditAction = "crl.generate";
 	c.auditObject = "crl";
 	c.handler = cmdCrl;

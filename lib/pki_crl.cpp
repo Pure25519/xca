@@ -8,6 +8,7 @@
 
 #include "pki_crl.h"
 #include "issuer_state.h"
+#include "crl_policy.h"
 #include "func.h"
 #include "exception.h"
 #include "database_model.h"
@@ -518,4 +519,9 @@ void pki_crl::print(BioByteArray &bba, enum print_opt opt) const
 a1int crljob::lastNumber(pki_x509 *issuer)
 {
 	return IssuerState::crlNumber(issuer);
+}
+
+int crljob::daysOf(const pki_x509 *issuer)
+{
+	return CrlPolicy::days(issuer);
 }
