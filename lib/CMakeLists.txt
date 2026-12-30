@@ -59,6 +59,7 @@ cert_index.cpp	cert_index.h
 inventory_filter.cpp	inventory_filter.h
 dn_text.cpp	dn_text.h
 saved_queries.cpp	saved_queries.h
+enrollment.cpp	enrollment.h
 template.cpp	template.h
 XcaPresentation.cpp	XcaPresentation.h
 json_report.cpp	json_report.h

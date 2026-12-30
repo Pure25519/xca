@@ -180,7 +180,7 @@ void test_service_cert_index::loadDump(const QString &name)
 void test_service_cert_index::schemaHasTablesAndIndexes()
 {
 	QCOMPARE(value("SELECT value FROM settings WHERE key_='bxc_schema'")
-			.toString(), QString("6"));
+			.toString(), QString("7"));
 	QStringList tables = rows("SELECT name FROM sqlite_master WHERE "
 			"type='table' AND name IN ('cert_index', 'cert_san', "
 			"'saved_queries')");
@@ -351,7 +351,7 @@ void test_service_cert_index::schemaStepRepeats()
 	}
 	QCOMPARE(error, QString());
 	QCOMPARE(value("SELECT value FROM settings WHERE key_='bxc_schema'")
-			.toString(), QString("6"));
+			.toString(), QString("7"));
 	QCOMPARE(value("SELECT count(*) FROM sqlite_master WHERE type='index' "
 			"AND name='i_cert_san_value'").toInt(), 1);
 	QCOMPARE(CertIndex::missing(), 0);
@@ -436,7 +436,7 @@ void test_service_cert_index::auditCheckOpenWritesNoRows()
 }
 
 /* The schema 8 dump of a bxc_schema 3 database (an imported CA): the open
- * migrates it to bxc_schema 6 after a copy of the file (BTD-70), and its
+ * migrates it to bxc_schema 7 after a copy of the file (BTD-70), and its
  * certificate gets its row */
 void test_service_cert_index::forkDumpMigratesWithBackup()
 {
@@ -446,7 +446,7 @@ void test_service_cert_index::forkDumpMigratesWithBackup()
 		QStringList() << QFileInfo(dbFile).fileName() + ".bak-*");
 	openDatabase();
 	QCOMPARE(value("SELECT value FROM settings WHERE key_='bxc_schema'")
-			.toString(), QString("6"));
+			.toString(), QString("7"));
 	QStringList backups = dir.entryList(
 		QStringList() << QFileInfo(dbFile).fileName() + ".bak-*");
 	QCOMPARE(backups.size(), backupsBefore.size() + 1);
@@ -457,17 +457,17 @@ void test_service_cert_index::forkDumpMigratesWithBackup()
 
 /* A database of a newer fork build (bxc_schema above this build's): it
  * opens as before, nothing is migrated and no copy is made. This is the
- * path an older fork build takes with a bxc_schema 6 database; upstream
+ * path an older fork build takes with a bxc_schema 7 database; upstream
  * XCA ignores bxc_schema and the fork tables altogether. */
 void test_service_cert_index::newerForkSchemaStillOpens()
 {
-	exec("UPDATE settings SET value='7' WHERE key_='bxc_schema'");
+	exec("UPDATE settings SET value='8' WHERE key_='bxc_schema'");
 	QDir dir = QFileInfo(dbFile).dir();
 	int backups = dir.entryList(
 		QStringList() << QFileInfo(dbFile).fileName() + ".bak-*").size();
 	reopenDatabase();
 	QCOMPARE(value("SELECT value FROM settings WHERE key_='bxc_schema'")
-			.toString(), QString("7"));
+			.toString(), QString("8"));
 	QCOMPARE(dir.entryList(QStringList() << QFileInfo(dbFile).fileName()
 			+ ".bak-*").size(), backups);
 }

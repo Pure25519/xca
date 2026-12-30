@@ -16,8 +16,10 @@
 
 #include "audit.h"
 #include "audit_key.h"
+#include "enrollment.h"
 #include "entropy.h"
 #include "exception.h"
+#include "func_base.h"
 #include "importexport.h"
 #include "pkcs11.h"
 
@@ -517,6 +519,7 @@ void db_key::changeDatabasePassword(const Passwd &pass)
 {
 	QString salt = Entropy::makeSalt();
 	QString passhash = pki_evp::sha512passwT(pass, salt);
+	bool secretsKept = true;
 
     try {
 	/* The keys are read with the write lock: one that another process
@@ -552,6 +555,7 @@ void db_key::changeDatabasePassword(const Passwd &pass)
 				.arg(key->getIntName()));
 	}
 	AuditKey::reencrypt(pass);
+	secretsKept = Enrollment::reencrypt(pass);
 	Settings["pwhash"] = passhash;
 	if (!TransCommit())
 		throw errorEx(tr("The new password was not stored"));
@@ -565,6 +569,16 @@ void db_key::changeDatabasePassword(const Passwd &pass)
 	if (KeyContext *keys = KeyContext::session()) {
 		keys->passHash = passhash;
 		keys->password = pass;
+	}
+	if (!secretsKept) {
+		QString text = tr("The secrets of the enrollment registrations "
+			"stay unreadable: another program changed the password "
+			"of the database before");
+		/* the status bar would cut it off */
+		if (IS_GUI_APP)
+			XCA_WARN(text);
+		else
+			xcaWarning::codeWarning("enrollment_unavailable", text);
 	}
 }
 

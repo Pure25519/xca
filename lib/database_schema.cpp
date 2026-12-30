@@ -437,6 +437,60 @@
 << "UPDATE settings SET value='6' WHERE key_='bxc_schema'"
 	;
 
+	bxc_schemas[6]
+// Enrollment through EST and CMP (BTD-356, lib/enrollment.h). An alias is an
+// EST label or a CMP path
+<< "CREATE TABLE IF NOT EXISTS enroll_aliases ("
+	"protocol VARCHAR(8), "         // est or cmp
+	"label VARCHAR(64), "
+	"document " B64_BLOB ", "       // JSON
+	"enabled SMALLINT NOT NULL DEFAULT 1, "
+	"created VARCHAR(32), "         // UTC time, RFC 3339
+	"PRIMARY KEY (protocol, label))"
+// Who may ask at an alias for what. Never deleted, only retired: the audit
+// log names the id, and a used one must not come back
+<< "CREATE TABLE IF NOT EXISTS enroll_registrations ("
+	"id INTEGER PRIMARY KEY, "      // 1, 2, 3, ... set by the program
+	"protocol VARCHAR(8), "
+	"label VARCHAR(64), "
+	"name VARCHAR(255), "           // at most 255 bytes of UTF-8
+	"document " B64_BLOB ", "       // JSON
+	"secret " B64_BLOB ", "         // AES-256-GCM, bound to the row
+	"not_after VARCHAR(32), "       // UTC time, RFC 3339; empty: no end
+	"uses INTEGER NOT NULL DEFAULT 0, "
+	"created VARCHAR(32), "
+	"retired SMALLINT NOT NULL DEFAULT 0)"
+// What was handed out through an alias: one row for each message, also for
+// one that gets a certificate issued before. A row stays when its certificate is
+// deleted: a CMP message seen before must not issue again. No foreign key:
+// upstream XCA deletes certificates without knowing this table. SQLite gives
+// the id of a deleted item to a new one, so the row names the certificate
+// by its fingerprint, too
+<< "CREATE TABLE IF NOT EXISTS enroll_issued ("
+	"id INTEGER PRIMARY KEY, "      // in the order of the answers
+	"item INTEGER, "                // items(id); NULL: deleted
+	"fingerprint CHAR(64), "        // hex SHA-256 of the certificate
+	"protocol VARCHAR(8), "
+	"label VARCHAR(64), "
+	"registration INTEGER, "        // NULL: by a client certificate
+	"request_hash CHAR(64), "       // hex SHA-256 of the signed part of
+	                                // the CSR
+	"message_hash CHAR(64), "       // the same of a CMP message, or NULL
+	"created VARCHAR(32))"          // when the certificate was issued,
+	                                // also if it is handed out again
+// The key of the registration secrets, encrypted with the database password
+<< "CREATE TABLE IF NOT EXISTS enroll_keys ("
+	"id INTEGER PRIMARY KEY, "
+	"created VARCHAR(32), "
+	"wrapped " B64_BLOB ")"
+<< "CREATE INDEX IF NOT EXISTS i_enroll_registrations_label ON enroll_registrations (protocol, label)"
+<< "CREATE INDEX IF NOT EXISTS i_enroll_issued_fingerprint ON enroll_issued (fingerprint)"
+<< "CREATE INDEX IF NOT EXISTS i_enroll_issued_item ON enroll_issued (item)"
+<< "CREATE INDEX IF NOT EXISTS i_enroll_issued_request ON enroll_issued (request_hash)"
+<< "CREATE INDEX IF NOT EXISTS i_enroll_issued_message ON enroll_issued (message_hash)"
+<< "UPDATE settings SET value='7' WHERE key_='bxc_schema'"
+	;
+
 /* When adding new tables or views, also add them to the list
  * in XSqlQuery::rewriteQuery(QString) in lib/sql.cpp
  */

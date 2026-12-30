@@ -52,6 +52,14 @@ const char AuditLog::actionAuthDenied[] = "auth.denied";
 const char AuditLog::actionConfigReload[] = "config.reload";
 const char AuditLog::actionQuerySave[] = "query.save";
 const char AuditLog::actionQueryDelete[] = "query.delete";
+const char AuditLog::actionAliasCreate[] = "enrollment.alias_create";
+const char AuditLog::actionAliasUpdate[] = "enrollment.alias_update";
+const char AuditLog::actionRegistrationCreate[] =
+		"enrollment.registration_create";
+const char AuditLog::actionRegistrationUpdate[] =
+		"enrollment.registration_update";
+const char AuditLog::actionRegistrationRemove[] =
+		"enrollment.registration_remove";
 const int AuditLog::defaultCheckpointInterval = 100;
 const int AuditLog::maxCheckpointInterval = 1000;
 
@@ -167,6 +175,9 @@ const QStringList &AuditParams::allowList()
 		"profile", "profile_version", "policies", "policy_result",
 		/* the collection of a saved query (BTD-162) */
 		"collection",
+		/* enrollment aliases and registrations, never a secret
+		 * (BTD-356) */
+		"protocol", "alias", "enabled", "registration_id",
 		"version", "dropped_extensions", "profile_warnings",
 		/* renewal: the member that is wrong in profile_version
 		 * (BTD-374) */

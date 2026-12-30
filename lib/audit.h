@@ -452,6 +452,12 @@ class AuditLog
 	 * query.delete, object type query, params name and collection */
 	static const char actionQuerySave[];
 	static const char actionQueryDelete[];
+	/* enrollment aliases and registrations (BTD-356) */
+	static const char actionAliasCreate[];
+	static const char actionAliasUpdate[];
+	static const char actionRegistrationCreate[];
+	static const char actionRegistrationUpdate[];
+	static const char actionRegistrationRemove[];
 	static const int defaultCheckpointInterval;
 	static const int maxCheckpointInterval;   // bound of the setting
 

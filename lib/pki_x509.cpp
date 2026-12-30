@@ -171,6 +171,9 @@ QSqlError pki_x509::deleteSqlData()
 		<< "DELETE FROM renewals WHERE item=?"
 		<< "DELETE FROM cert_index WHERE item=?"
 		<< "DELETE FROM cert_san WHERE item=?"
+		/* the row stays: what was issued must not be issued again
+		 * for the same message (BTD-356) */
+		<< "UPDATE enroll_issued SET item=NULL WHERE item=?"
 		;
 	foreach(QString task, tasks) {
 		SQL_PREPARE(q, task);

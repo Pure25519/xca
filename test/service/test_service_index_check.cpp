@@ -1151,8 +1151,10 @@ static bool damage(const QString &table, const QString &dbFile)
 		QString column = ok ? q.value(1).toString() : QString();
 		q.finish();
 		ok = ok && q.exec("INSERT INTO " + table + " DEFAULT VALUES");
+		/* the row just added has the id 1 */
 		ok = ok && q.exec("CREATE INDEX zz ON " + table +
-				" (length('a'))");
+			(column == "id" ? " (length('ab'))" :
+				" (length('a'))"));
 		ok = ok && q.exec("PRAGMA writable_schema=ON") &&
 			q.exec(QString("UPDATE sqlite_master SET sql='CREATE "
 				"INDEX zz ON %1 (%2)' WHERE name='zz'")
@@ -1174,14 +1176,16 @@ void test_service_index_check::damagedTableStopsTheSignature_data()
 	const QStringList both = { "certs", "x509super", "authority",
 		"revocations", "private_keys", "tokens", "settings" };
 	const QStringList certificate = { "policies", "profiles",
-		"issued_profiles", "assignments" };
+		"issued_profiles", "assignments", "enroll_aliases",
+		"enroll_registrations", "enroll_issued" };
 	for (const char *signature : { "crl", "certificate", "renewal" }) {
 		bool crl = !qstrcmp(signature, "crl");
 		for (const QString &table : both + certificate)
 			QTest::addRow("%s, %s", CCHAR(table), signature)
 				<< table << QString(signature)
 				<< (!crl || both.contains(table));
-		for (const char *table : { "items", "crls", "saved_queries" })
+		for (const char *table : { "items", "crls", "saved_queries",
+				"enroll_keys" })
 			QTest::addRow("%s, %s", table, signature)
 				<< QString(table) << QString(signature)
 				<< false;
