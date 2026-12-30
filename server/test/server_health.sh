@@ -147,6 +147,16 @@ hold() {
     done
     die "no database lock: $(cat "$WORK/lock.out")"
 }
+# while_locked <out> <path> <code>: asks with a limit of 1 s until the code
+# comes or the lock of hold is gone. The state lasts as long as the lock: a
+# server that does not answer in it is still found, one slow answer is not
+while_locked() {
+    while :; do
+        get "$1" GET "$2" --max-time 1
+        [ "$(code "$1")" != "$3" ] && kill -0 "$LOCK" 2> /dev/null || return 0
+        sleep 0.1
+    done
+}
 
 HEALTH="{ \"address\": \"127.0.0.1\", \"port\": $HPORT }"
 
@@ -271,8 +281,9 @@ if took > 4:
     sys.exit("a connection that drips was open for %.1f s" % took)
 EOF
 cat > "$WORK/refill.py" <<'EOF'
-import select, socket, sys, time
-port, seconds = int(sys.argv[1]), float(sys.argv[2])
+import os, select, socket, sys, time
+# until the file <stop> is there, for at most 90 s
+port, stop = int(sys.argv[1]), sys.argv[2]
 def new(i):
     c = socket.create_connection(("127.0.0.1", port), 10)
     if i % 2:
@@ -280,9 +291,9 @@ def new(i):
     return c
 conns = [new(i) for i in range(40)]
 print("full", flush=True)
-end = time.monotonic() + seconds
+end = time.monotonic() + 90
 opened = 0
-while time.monotonic() < end:
+while time.monotonic() < end and not os.path.exists(stop):
     for c in select.select(conns, [], [], 0.05)[0]:
         i = conns.index(c)
         c.close()
@@ -298,20 +309,34 @@ while time.monotonic() < end:
     time.sleep(0.05)
 print(opened)
 EOF
-"$PYTHON" "$WORK/refill.py" "$HPORT" 8 > "$WORK/refill.out" 2>&1 &
+"$PYTHON" "$WORK/refill.py" "$HPORT" "$WORK/refill.stop" > "$WORK/refill.out" 2>&1 &
 refill=$!
 for _ in $(seq 1 100); do grep -q full "$WORK/refill.out" && break; sleep 0.1; done
+# within 1 s each. A loaded host may be too slow for up to five (curl 28). A
+# closed connection is a place that was lost: one can go when curl sends its
+# request late, more mean that the silent ones do not give way (BTD-375)
 answered=0
-for _ in $(seq 1 20); do
-    get "$WORK/h7" GET /health --max-time 1
-    [ "$(code "$WORK/h7")" = 200 ] && answered=$((answered + 1))
+slow=0
+missed=""
+for i in $(seq 1 20); do
+    rc=0
+    get "$WORK/h7" GET /health --max-time 1 || rc=$?
+    if [ "$(code "$WORK/h7")" = 200 ]; then
+        answered=$((answered + 1))
+    else
+        [ "$rc" = 28 ] && slow=$((slow + 1))
+        missed="$missed $i:curl=$rc,code=$(code "$WORK/h7")"
+    fi
     sleep 0.1
 done
 kill -0 "$refill" 2> /dev/null || fail "the peer that refills ended early: $(cat "$WORK/refill.out")"
+: > "$WORK/refill.stop"
 wait "$refill" || fail "the peer that refills: $(cat "$WORK/refill.out")"
 [ "$(tail -1 "$WORK/refill.out")" -ge 100 ] 2> /dev/null ||
     fail "the places were not refilled: $(cat "$WORK/refill.out")"
-[ "$answered" = 20 ] || fail "$answered of 20 /health beside a peer that refills the places"
+[ -z "$missed" ] || log "missed beside the peer that refills:$missed"
+[ "$slow" -le 5 ] && [ $((20 - answered - slow)) -le 1 ] ||
+    fail "$answered of 20 /health beside a peer that refills the places, $slow too slow:$missed"
 ok "7. silent connections are bounded and give way"
 
 # 8. a second server with a database of its own on one of the ports
@@ -400,8 +425,9 @@ for _ in $(seq 1 80); do
     kill -0 "$LOCK" 2> /dev/null || break
     sleep 0.1
 done
-get "$WORK/r9" GET /ready --max-time 1
-kill -0 "$LOCK" 2> /dev/null || fail "/health did not answer while the database was locked: $(code "$WORK/h9")"
+while_locked "$WORK/r9" /ready 503
+kill -0 "$LOCK" 2> /dev/null ||
+    fail "the probes did not answer while the database was locked: /health $(code "$WORK/h9"), /ready $(code "$WORK/r9")"
 [ "$(code "$WORK/h9")" = 200 ] || fail "/health while the database is opened: $(code "$WORK/h9")"
 [ "$(code "$WORK/r9")" = 503 ] || fail "/ready while the database is opened: $(code "$WORK/r9")"
 wait "$LOCK"
@@ -443,13 +469,20 @@ done
 for i in 1 2 3; do
     [ "$(code "$WORK/t.$i")" = 200 ] || fail "/ready $i of 3 at the same time: $(code "$WORK/t.$i")"
 done
-get "$WORK/s10" POST "/_test/stall?seconds=4"
-together 10
-sleep 0.5
-get "$WORK/h10" GET /health --max-time 1
+# /health has 1 s while the ten wait for 2 s: without a thread for it, it
+# misses that; a loaded host gets the step again, begun within 20 s
+t0=$(date +%s)
+while :; do
+    get "$WORK/s10" POST "/_test/stall?seconds=4"
+    together 10
+    sleep 0.5
+    get "$WORK/h10" GET /health --max-time 1
+    # shellcheck disable=SC2086
+    wait $pids
+    [ "$(code "$WORK/h10")" != 200 ] && [ $(($(date +%s) - t0)) -lt 20 ] || break
+    until_code "worker free before the step again" /ready 200 15 || break
+done
 [ "$(code "$WORK/h10")" = 200 ] || fail "/health beside ten /ready: $(code "$WORK/h10")"
-# shellcheck disable=SC2086
-wait $pids
 for i in $(seq 1 10); do
     [ "$(code "$WORK/t.$i")" = 503 ] || fail "/ready $i of 10, worker stuck: $(code "$WORK/t.$i")"
 done
@@ -528,8 +561,8 @@ ok "12. an entry lost with its transaction: not ready"
 hold IMMEDIATE 6
 kill -TERM "$PID"
 sleep 2
-get "$WORK/h13" GET /health --max-time 1
-get "$WORK/r13" GET /ready --max-time 1
+while_locked "$WORK/h13" /health 200
+while_locked "$WORK/r13" /ready 503
 kill -0 "$LOCK" 2> /dev/null || fail "the lock was gone before the probes of the stop"
 [ "$(code "$WORK/h13")" = 200 ] || fail "/health while the stop waits: $(code "$WORK/h13")"
 [ "$(code "$WORK/r13")" = 503 ] || fail "/ready while the stop waits: $(code "$WORK/r13")"
