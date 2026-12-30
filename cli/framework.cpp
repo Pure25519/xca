@@ -243,6 +243,24 @@ QString ResultCollector::text() const
 			.arg(c["reissue_at"].toString())
 			.arg(c["remaining_validity"].toString());
 	}
+	/* crl --if-due (BTD-355) */
+	for (const QJsonValue &v : extra["crl_checks"].toArray()) {
+		QJsonObject c = v.toObject();
+		QStringList why;
+		for (const char *m : { "reason", "code" })
+			if (!c[m].toString().isEmpty())
+				why << c[m].toString();
+		s += QObject::tr("CA %1 '%2': %3").arg(
+			c["ca_id"].toVariant().toString(),
+			c["ca_name"].toString(), c["result"].toString());
+		if (!why.isEmpty())
+			s += QString(" (%1)").arg(why.join(", "));
+		if (!c["reissue_at"].toString().isEmpty())
+			s += QObject::tr(", re-issue at %1, next update %2")
+				.arg(c["reissue_at"].toString(),
+					c["next_update"].toString());
+		s += "\n";
+	}
 	/* ca-urls (BTD-354) */
 	QJsonObject cu = extra["ca_urls"].toObject();
 	if (!cu.isEmpty()) {

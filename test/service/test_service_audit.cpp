@@ -17,6 +17,7 @@
 #include <QSqlQuery>
 
 #include "lib/audit.h"
+#include "lib/crl_policy.h"
 #include "lib/database_model.h"
 #include "lib/db_key.h"
 #include "lib/exception.h"
@@ -251,25 +252,44 @@ void test_service_audit::upgradeForkDatabase()
 			.toString(), QString("7"));
 
 	/* Every row is unchanged. settings only gains bxc_schema, the
-	 * option the harness sets on each open and the marker of the
-	 * one-time PKCS#12 default migration (BTD-52). */
+	 * option the harness sets on each open, the marker of the
+	 * one-time PKCS#12 default migration (BTD-52) and the CRL settings
+	 * of the CA, taken over from its 30 crlDays (BTD-355). */
 	QMap<QString, QStringList> after = tableRows(QSqlDatabase::database());
 	QStringList audit = after.take("audit_log");
 	QCOMPARE(after.take("audit_keys"), QStringList());
 	takeStoreTables(&after);
 	QStringList settingsBefore = before.take("settings");
 	QStringList settingsAfter = after.take("settings");
-	QCOMPARE(after, before);
+	QCOMPARE(after.keys(), before.keys());
+	for (const QString &table : before.keys())
+		QVERIFY2(after[table] == before[table], CCHAR(table + ": " +
+			after[table].join("\n").left(300) + "\nbefore: " +
+			before[table].join("\n").left(300)));
+	QStringList crlSettings = settingsAfter.filter(
+			QRegularExpression("^crlset_[0-9a-f]{13}\\|"));
+	QCOMPARE(crlSettings.size(), 1);
+	QCOMPARE(QJsonDocument::fromJson(crlSettings[0].section('|', 1)
+		.toUtf8()).object().value("validity").toString(),
+			QString("P30D"));
+	settingsAfter.removeOne(crlSettings[0]);
 	settingsAfter.removeIf([](const QString &s) {
 		return s.startsWith("suppress_messages|") ||
 			s == "bxc_schema|7" || s == "pkcs12_migrated|yes";
 	});
 	QCOMPARE(settingsAfter, settingsBefore);
 
-	/* The baseline: the existing revocation, then audit.init */
-	QCOMPARE(audit.size(), 2);
+	/* The baseline: the existing revocation, then audit.init. After it
+	 * the CRL settings taken over. */
+	QCOMPARE(audit.size(), 3);
 	QList<AuditEntry> baseline = AuditLog::entries();
-	QCOMPARE(baseline.size(), 2);
+	QCOMPARE(baseline.size(), 3);
+	QCOMPARE(baseline[2].action, QString(CrlPolicy::actionSettings));
+	QCOMPARE(baseline[2].objectId, QString("2"));
+	QCOMPARE(baseline[2].params.value("crl_validity").toString(),
+			QString("P30D"));
+	QCOMPARE(baseline[2].params.value("settings_from").toLongLong(),
+			qint64(2));
 	QCOMPARE(baseline[0].action, QString(AuditLog::actionRevocationBaseline));
 	/* "certificate" as every certificate entry (BTD-97) */
 	QCOMPARE(baseline[0].objectType, QString("certificate"));
@@ -302,12 +322,13 @@ void test_service_audit::upgradeForkDatabase()
 	}
 
 	/* The upgraded database takes audit entries; the old revocation
-	 * is known from the baseline. The baseline is written only once. */
+	 * is known from the baseline. The baseline is written only once, and
+	 * so are the CRL settings. */
 	appendSample(2);
 	reopenDatabase();
 	AuditVerifyResult r = AuditLog::verify();
 	QVERIFY2(r.ok(), r.toJson().constData());
-	QCOMPARE(r.entries, qint64(4));
+	QCOMPARE(r.entries, qint64(5));
 	QCOMPARE(r.unauditedRevocations, qint64(0));
 
 	/* A revocation added after the upgrade without an entry */
@@ -740,9 +761,10 @@ void test_service_audit::baselineRecordsUnlock()
 	}
 	QCOMPARE(ServiceContext::processPasswordVerified, withPassword);
 	QList<AuditEntry> baseline = AuditLog::entries();
-	QCOMPARE(baseline.size(), 2);
+	QCOMPARE(baseline.size(), 3);
 	QCOMPARE(baseline[0].action, QString(AuditLog::actionRevocationBaseline));
 	QCOMPARE(baseline[1].action, QString(AuditLog::actionInit));
+	QCOMPARE(baseline[2].action, QString(CrlPolicy::actionSettings));
 	for (const AuditEntry &e : baseline) {
 		QVERIFY2(e.params.contains("db_unlock_verified"),
 			CCHAR(e.action));

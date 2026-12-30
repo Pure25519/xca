@@ -38,6 +38,7 @@
 #include "db_temp.h"
 #include "audit.h"
 #include "cert_index.h"
+#include "crl_policy.h"
 #include "index_check.h"
 #include "staged_file.h"
 #include "test_seams.h"
@@ -808,6 +809,11 @@ database_model::database_model(const QString &name, const Passwd &pass)
 				qInfo().noquote() << "Filter columns written for"
 					<< n << "certificates";
 		}
+		/* the CRL settings of a build before BTD-355; they are read by
+		 * the same rule while a damaged database keeps them */
+		if (ServiceContext::processPasswordVerified && !read_only &&
+		    !refuse_schema_upgrade && !IndexCheck::anyProblem())
+			CrlPolicy::adoptOld();
 		reportSkippedRows(ServiceContext::processPasswordVerified &&
 				  !read_only && !refuse_schema_upgrade);
 		reportLoadFailure();

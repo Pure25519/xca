@@ -10,6 +10,7 @@
 #include "db_base.h"
 #include "index_check.h"
 #include "ca_urls.h"
+#include "crl_policy.h"
 #include "database_model.h"
 #include "issuer_state.h"
 #include "profile_store.h"
@@ -1002,10 +1003,12 @@ DeleteResult db_base::deleteItems(const ServiceContext &ctx,
 				if (heir.isValid() && !(profiles.isEmpty() &&
 							policies.isEmpty()))
 					params.set("ca_id", heir.toLongLong());
-				/* with the last generation the URLs go, too
-				 * (BTD-354) */
+				/* with the last generation the URLs (BTD-354)
+				 * and the CRL settings go, too */
 				if (!heir.isValid())
 					CaUrls::deletionParams(ca, params);
+				CrlPolicy::deletionParams(ca, !heir.isValid(),
+							params);
 			}
 
 			QList<pki_base *> deps = dependentsOf(pki, &revocations);

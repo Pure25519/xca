@@ -119,6 +119,19 @@ function(xca_run label code)
   set(err "${e}" PARENT_SCOPE)
 endfunction()
 
+# issuer_id(<ca> <var>): the issuer id of a CA; the key of its row in
+# settings is "crlset_" (BTD-355) or "caurl_" and its first digits
+function(issuer_id ca var)
+  bxc("issuer id of ${ca}" 0 ca-urls --ca "${ca}" --db "${DB}" ${PW})
+  string(JSON id GET "${out}" ca_urls issuer_id)
+  set(${var} "${id}" PARENT_SCOPE)
+endfunction()
+function(crl_settings_key ca var)
+  issuer_id("${ca}" id)
+  string(SUBSTRING "${id}" 0 13 id)
+  set(${var} "crlset_${id}" PARENT_SCOPE)
+endfunction()
+
 # split_lines(<text> <var>): the non-empty lines of text as a list; a
 # ';' inside a line is kept as @SEMI@ (restore with string(REPLACE))
 function(split_lines text var)

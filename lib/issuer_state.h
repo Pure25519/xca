@@ -65,6 +65,9 @@ class IssuerState
 		~Deferred() { deferred--; }
 	};
 
+	/* One CA per issuer of the database, with the number of its
+	 * generations in memory */
+	static QList<QPair<pki_x509 *, int> > issuers();
 	/* The item ids of the generations of ca, as the database has them;
 	 * generations(): those that are in memory. A CA certificate with a
 	 * damaged extension is one, too (pki_x509::countsAsCA()) */

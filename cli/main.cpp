@@ -385,7 +385,8 @@ static int run(const QStringList &argv)
 			console_write(stdout, result.text().toUtf8());
 		else
 			JsonReport::write(stdout, result.document());
-		return lostEntries(ctx);
+		int lost = lostEntries(ctx);
+		return lost ? lost : ctx.status;
 	} catch (errorEx &err) {
 		return report(err, ctx);
 	} catch (enum open_result r) {

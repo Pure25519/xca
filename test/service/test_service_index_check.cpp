@@ -12,6 +12,7 @@
 #include <QSqlQuery>
 
 #include "lib/audit.h"
+#include "lib/crl_policy.h"
 #include "lib/database_model.h"
 #include "lib/db_crl.h"
 #include "lib/db_key.h"
@@ -155,6 +156,7 @@ class test_service_index_check : public ServiceTestCase
 	void unusedKeysWithAProblem();
 	void importedCrlFindsAHiddenCa();
 	void crlDaysGoToTheirOwnCa();
+	void oldCrlSettingsStayWithAProblem();
 	void everyDeletionIsRefused_data();
 	void everyDeletionIsRefused();
 	void replacingAKeyIsRefused();
@@ -1478,6 +1480,29 @@ void test_service_index_check::crlDaysGoToTheirOwnCa()
 	QCOMPARE(value(other).toString(), before);
 	QCOMPARE(value("SELECT crlDays FROM authority NOT INDEXED WHERE "
 			"item=" + a).toInt(), 123);
+}
+
+/* The CRL settings of an older build (BTD-355): used, but nothing is
+ * rewritten while the database is damaged */
+void test_service_index_check::oldCrlSettingsStayWithAProblem()
+{
+	const QString rows = "SELECT COUNT(*) FROM settings NOT INDEXED WHERE "
+			"key_ LIKE 'crlset%'";
+	pki_x509 *one = issue("One", nullptr);
+	QString a = one->getSqlItemId().toString();
+	QVERIFY(sql("UPDATE authority SET crlDays=30 WHERE item=" + a));
+	QCOMPARE(value(rows).toInt(), 0);
+	QVERIFY(hiddenRow("authority", "item", "item <> " + a));
+	QVERIFY(duplicates());
+	reopenDatabase();
+	QVERIFY(IndexCheck::anyProblem());
+	one = dynamic_cast<pki_x509 *>(
+			Database.model<db_x509>()->getByName("One"));
+	QVERIFY(one);
+	QCOMPARE(CrlPolicy::of(one).wholeDays(), 30);
+	QCOMPARE(value(rows).toInt(), 0);
+	QCOMPARE(value("SELECT COUNT(*) FROM audit_log NOT INDEXED WHERE "
+			"action='ca.crl_settings'").toInt(), 0);
 }
 
 void test_service_index_check::everyDeletionIsRefused_data()
