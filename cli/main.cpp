@@ -37,7 +37,9 @@ using namespace bxcpki;
 #include <cstdio>
 #include <unistd.h>
 #include <QDir>
+#include <QThread>
 #include "lib/staged_file.h"
+#include "lib/test_seams.h"
 
 /* The directory of a target (a directory target itself, else the one it
  * is in) is renamed to <dir>.moved and replaced by a symbolic link to
@@ -62,9 +64,17 @@ static void swapDirectory(const QString &target)
  * exit code 137 like a killed run (mode kill), at the step swap of a
  * directory the file late.txt is added to it (mode addfile), the target
  * file appears with the content "late" (mode addtarget), or the directory
- * of the target is swapped for a symbolic link (mode swapdir) */
+ * of the target is swapped for a symbolic link (mode swapdir).
+ * BXC_PKI_MIGRATION_PAUSE=<ms>: the migration of an old database stands still
+ * for that long after its copy, so that another process gets in between if
+ * the write lock is not held any more (BTD-376) */
 static void installFaults()
 {
+	int pause = qEnvironmentVariableIntValue("BXC_PKI_MIGRATION_PAUSE");
+	if (pause > 0)
+		TestSeams::duringMigration = [pause]() {
+			QThread::msleep(pause);
+		};
 	QList<QStringList> faults;
 	for (const QString &spec : QString::fromLocal8Bit(
 			qgetenv("BXC_PKI_FAULT")).split(',', Qt::SkipEmptyParts)) {
