@@ -17,11 +17,16 @@
  * auth.denied_total_per_minute. Role names are those of the bootstrap schema
  * (reader, ra-operator, ca-admin, auditor); the OpenAPI document and
  * roles.json name them reader, ra_operator, ca_admin, auditor (auth.h).
+ *
+ * BTD-357 adds the optional sections "est" and "http": a section switches its
+ * listener on, and every member in it is required but tls.key_password and
+ * limits.connections_per_peer_max. All listeners have ports of their own.
  */
 
 #ifndef __XCA_SERVER_CONFIG_H
 #define __XCA_SERVER_CONFIG_H
 
+#include <QJsonObject>
 #include <QList>
 #include <QString>
 #include <QStringList>
@@ -112,6 +117,29 @@ class HealthListener
 	bool allowRemote{};
 };
 
+/* The certificate chain and the key of a TLS listener; keyPassword: the
+ * password of an encrypted key, a reference or empty */
+class TlsFiles
+{
+  public:
+	QString cert{};
+	QString key{};
+	QString keyPassword{};
+};
+
+/* The optional listeners for EST (TLS, any client certificate) and for CMP,
+ * CRLs and CA certificates (plain HTTP), BTD-357. tls: of EST only. The job
+ * queue of the database (limits.queueMax) is the one of /limits */
+class PublicListener
+{
+  public:
+	bool enabled{};
+	QString address{};
+	int port{};
+	TlsFiles tls{};
+	Limits limits{};
+};
+
 /* metrics (BTD-163), both required: per-certificate values up to
  * certificatesMax certificates, the audit counters cached for
  * auditCacheS seconds */
@@ -132,13 +160,10 @@ class Config
 	QString databasePath{};
 	/* the password source, env: or file: */
 	QString databasePassword{};
-	QString tlsCert{};
-	QString tlsKey{};
+	TlsFiles tls{};
 	QString tlsClientCa{};
 	/* PEM file with one CRL per CA of tlsClientCa (BTD-313) */
 	QString tlsClientCrl{};
-	/* the password of an encrypted tls.key: a reference or empty */
-	QString tlsKeyPassword{};
 	Limits limits{};
 	/* auth.api_keys: X-API-Key besides client certificates */
 	bool apiKeys{};
@@ -154,12 +179,23 @@ class Config
 	 * minute over all peers (BTD-314) */
 	qint64 deniedTotalPerMinute{};
 	QList<RoleDef> roles{};
+	PublicListener est{};
+	PublicListener http{};
 	HealthListener health{};
 	MetricsLimits metrics{};
 	/* crl.check_interval_s, optional: how often the CRL scheduler looks
 	 * at the CAs (BTD-355) */
 	qint64 crlCheckIntervalS{ 600 };
 
+	/* the file as it is, for restartRequired() */
+	QJsonObject document{};
+
+	/* What of now a reload does not take over: the JSON pointers of the
+	 * members that differ from those this process has started with. Not
+	 * those of roles and tls, which it applies or refuses */
+	QStringList restartRequired(const Config &now) const;
+	/* The connections all listeners may have open */
+	qint64 connections() const;
 	/* Reads and checks the file; throws ConfigError */
 	static Config load(const QString &file);
 	/* Checks what only a real start can: the TLS files are readable;

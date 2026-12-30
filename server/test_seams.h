@@ -7,12 +7,17 @@
  *
  *   POST /_test/stall?seconds=N on the health listener: a job that keeps
  *   the DB worker busy for N seconds (1 to 60); 202 at once.
+ *   POST /_test/end?listener=<rest, est or http> there: this listener ends as
+ *   if by itself (BTD-357); 202 at once.
  */
 
 #ifndef __XCA_SERVER_TEST_SEAMS_H
 #define __XCA_SERVER_TEST_SEAMS_H
 
 #ifdef BXC_PKI_TEST_SEAMS
+
+#include <functional>
+#include <string>
 
 namespace httplib {
 struct Request;
@@ -27,6 +32,8 @@ namespace ServerTestSeams {
 /* true when req was a seam request and res is its answer */
 bool handle(const httplib::Request &req, httplib::Response &res,
 		DbWorker &worker);
+/* set by main() before the health listener runs */
+extern std::function<void(const std::string &)> endListener;
 }
 
 }

@@ -1,6 +1,42 @@
 # xca-server: operation
 
-The probes and the metrics are in [METRICS.md](METRICS.md). This page is about the checks for the enrollment and the CRLs of the CAs.
+The probes and the metrics are in [METRICS.md](METRICS.md). This page is about the listeners, the checks for the enrollment and the CRLs of the CAs.
+
+## The listeners (BTD-357)
+
+| Listener | Transport | What answers there |
+|---|---|---|
+| REST (`listen`, `tls`, `limits`) | TLS, client certificate or API key | `/v1/...` |
+| EST (`est`) | TLS with a certificate of its own, client certificate optional | nothing yet: EST is BTD-361 |
+| HTTP (`http`) | plain | nothing yet: CMP is BTD-360, the CRLs and CA certificates are BTD-358 |
+| health (`health`) | plain, loopback | `/health`, `/ready`, see [METRICS.md](METRICS.md) |
+
+A section switches its listener on; without `est` and `http` the server is what it was. Every member is required but `key_password` and `connections_per_peer_max`:
+
+```json
+"est":  { "address": "0.0.0.0", "port": 8444,
+          "tls": { "cert": "/etc/xca-server/est.pem", "key": "/etc/xca-server/est.key", "key_password": "file:/run/secrets/est-key" },
+          "limits": { "payload_max_bytes": 131072, "header_max_bytes": 8192, "read_timeout_s": 10, "write_timeout_s": 10,
+                      "keep_alive_max_count": 10, "job_timeout_s": 14, "worker_threads": 4, "accept_queue_max": 64 } },
+"http": { "address": "0.0.0.0", "port": 8080,
+          "limits": { "payload_max_bytes": 131072, "header_max_bytes": 8192, "read_timeout_s": 10, "write_timeout_s": 10,
+                      "keep_alive_max_count": 10, "job_timeout_s": 14, "worker_threads": 8, "accept_queue_max": 128 } }
+```
+
+- **Nothing of REST answers on EST or HTTP,** also not with a valid API key. A path that a listener does not have is 404 there, without a body and without an audit entry.
+- **All ports are bound before the database is opened.** If one is taken, the server does not start (`listen_failed` with address, port and listener) and has written nothing. If a listener ends by itself later, the whole server stops with exit code 1.
+- **The certificate of EST** must chain to the root of the label its clients use, because a client may take that root from `cacerts` as its only trust anchor; `cert` holds the chain. Its SAN needs every name and address the clients use.
+- **EST accepts any client certificate in the handshake.** Whether it counts is decided for each request. A proxy in front of EST must pass TLS through.
+- **Limits and refusals count for each listener.** `accept_queue_full` and `peer_connections_full` on stderr and `auth.denied` in the audit log have the member `listener`. The job queue of the database (`limits.queue_max`) is one for all.
+- Behind the published port of a container every client has the address of the gateway: set `connections_per_peer_max` to `worker_threads` plus `accept_queue_max` there.
+
+### Reload
+
+`POST /v1/reload` and SIGHUP re-read the roles, the CRLs of the client CAs, and the certificate and key of REST and EST. It is all or nothing: one file that does not load refuses the whole reload, and everything in use stays.
+
+- A certificate or key counts as new when the content of its file has changed. New connections get it, open ones go on. Replace both files, then reload.
+- `key_password` is read again only for a changed certificate or key, and then from `env:` or a regular file. A variable cannot change in a running process, so a key with a new password needs `file:` or a restart.
+- `restart_required` in the answer, and in the event `config_reload` on stderr, names what has changed in the file and needs a restart, for example `/est/port`, or `/http` for a section that is new or gone. Until then the listeners go on as they started. Changed client CAs or `auth.api_keys` refuse the reload.
 
 ## Enrollment: checks at the start (BTD-356)
 

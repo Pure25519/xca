@@ -6,7 +6,7 @@
  * bounds each wait on the socket, not their sum, so a few silent or slow
  * clients hold every thread. ListenerServer is an httplib::Server that keeps
  * the routing and the HTTP parser of the library and owns the connections.
- * What follows is the REST listener (TlsServer); the differences of the EST
+ * What follows is the REST listener (RestServer); the differences of the EST
  * and the HTTP listener (BTD-357) are at the end.
  *
  *   accept thread  admits the connection or closes it: at most
@@ -120,9 +120,10 @@ namespace xcaserver {
 
 class Limits;
 
-/* Raises the soft limit of file descriptors to what the connections of
- * limits need; false with the reason if the hard limit does not allow it */
-bool reserveDescriptors(const Limits &limits, QString *why);
+/* Raises the soft limit of file descriptors to what so many connections, of
+ * all listeners, need; false with the reason if the hard limit does not allow
+ * it */
+bool reserveDescriptors(qint64 connections, QString *why);
 
 class FreeTlsContext
 {
@@ -179,14 +180,13 @@ class ListenerServer : public httplib::Server
 };
 
 /* The REST listener */
-class TlsServer final : public ListenerServer
+class RestServer final : public ListenerServer
 {
   public:
-	/* setup gets the new TLS context; false makes the server invalid.
-	 * The limits of the requests are set on the server as usual
+	/* Its context is one of setupTls() (tls.h); without one it is not
+	 * valid. The limits of the requests are set on the server as usual
 	 * (set_read_timeout, ...) before it listens. */
-	TlsServer(const Limits &limits,
-			const std::function<bool(SSL_CTX *)> &setup);
+	RestServer(const Limits &limits, TlsContext context);
 	using ListenerServer::setContext;
 };
 

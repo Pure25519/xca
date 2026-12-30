@@ -443,7 +443,7 @@ QString revocationReason(int code)
 bool setupTls(SSL_CTX *ctx, const Config &config, const ClientCas &cas,
 		const Passwd &keyPassword, QString *pointer, QString *message)
 {
-	if (!setupServerTls(ctx, "/tls", config.tlsCert, config.tlsKey,
+	if (!setupServerTls(ctx, "/tls", config.tls.cert, config.tls.key,
 				keyPassword, pointer, message))
 		return false;
 	for (X509 *c : cas.certs)
