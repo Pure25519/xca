@@ -1,6 +1,84 @@
 bxc-main (bxc-pki fork, unreleased)
 -----------------------------------
 
+ * BTD-356 (xca#247): bxc-pki bootstrap takes a section enrollment with
+   the aliases and registrations for EST and CMP; xca-server has no
+   listener for them yet. The database is migrated (bxc_schema 7), with
+   a copy of an SQLite file; --audit-verify and --audit-export refuse an
+   older one until it has been opened normally once
+   (schema_upgrade_required). A role of xca-server needs the member sha256
+   for a client certificate whose issuer is a CA of an enabled enrollment
+   alias, without it the server does not start. At its start the server
+   names the CAs whose key it cannot use, one without a private key only
+   if an enabled alias uses it.
+ * BTD-355 (xca#245): xca-server issues the CRLs of its CAs itself when
+   they are due, at the start and then every crl.check_interval_s seconds
+   (10 to 3600, 600 without the member). It cannot be switched off: a
+   server started on a copy of a database issues CRLs there, too, with
+   the numbers of the original. A CA that never had a CRL gets none. A
+   CRL that cannot be issued is named on stderr, in the audit log, in the
+   metrics xca_ca_crl_* and with "crl":"attention" in /health. See
+   server/README.md.
+ * BTD-355 (xca#243): a date in the hour that the clock skips in spring
+   was read one hour late on hosts with daylight saving time, and could
+   be written like that into CRLs, certificates, the database and the
+   audit log. Nothing is repaired automatically: compare such dates (in
+   Berlin 03:00 to 03:59 UTC on the last Sunday of March) with the
+   original, and issue a new CRL after a correction. --audit-verify keeps
+   reporting a difference of date or invaldate where a baseline or import
+   entry of an older version holds such a date.
+ * BTD-355 (xca#240): bxc-pki crl --if-due issues the CRLs that are due:
+   those that lack a revocation or are past their re-issue point. It
+   does not work while xca-server runs (database_in_use). The CRL
+   settings belong to the issuer and survive a renewal. The id of an
+   issuer no longer depends on oids.txt: on a host with names of its own
+   there, set the URLs of such a CA and save the queries that name it
+   again.
+ * BTD-374 (xca#239): mistakes inside the sections of a certificate profile
+   are refused with the path of the member. Profile files and stored
+   profiles with such mistakes that worked until now have to be corrected.
+ * BTD-353 (xca#238): sign --profile takes the registered values for the
+   request (--application-uri, --organization, --user, --https-host), and
+   the new commands profile-list, profile-show, policy-list and
+   policy-show show what a database holds. Under a profile a missing,
+   wrong, unused or malformed registered value is refused, and every
+   failure of an issuance under a profile is one audit entry. A final line
+   feed no longer passes the checks of URI, DNS name, IP address, mailbox
+   and duration.
+ * BTD-372 (xca#235, xca#237): security: XCA checks the indexes and the
+   schema of an SQLite database at every opening, repairs damaged indexes
+   where it can, signs nothing from a damaged table and deletes nothing
+   while damage stays; xca-server does not start then. Every trigger in
+   the file counts as damage: drop your own ones before the update.
+   --audit-verify reports such damage. A revocation whose serial is
+   written differently, or which stands under another generation of the
+   CA, counts for renewal, shown state, index file and policy uniqueness.
+   While a row of the revocations table cannot be read, the opening warns,
+   and same-key renewals, index files and reports and policies that count
+   revoked certificates are refused (database_damaged); the certificate of
+   that row may still be shown as valid, see doc/audit-checkpoints.md. A
+   certificate revoked with cACompromise or aACompromise is no longer
+   renewed with its key (key_compromised). The items are read without the
+   views of the database file. More reads report errors and use no index.
+ * BTD-371 (xca#234): security: CRLs are built from the revocations table
+   itself. A damaged row refuses the CRLs instead of being left out, and
+   while the database is not loaded completely nothing is signed.
+ * BTD-162 (xca#233): the REST lists take the filters of bxc-pki list as
+   query parameters (expiry, CA, profile, status, key type and size,
+   subject, SAN), and saved queries can be created, listed and deleted
+   under /v1/queries and run with the parameter query of a list. A list no
+   longer shows a role limited to some CAs, through next, that a further
+   object exists which it may not see. A list that cannot be read
+   completely from the database is an error now, also on the command line.
+ * BTD-354 (xca#231): a CA stores the URLs of its CRL, its certificate and
+   its OCSP responder (new command bxc-pki ca-urls, options of init,
+   crl.distribution_points and aia in the bootstrap file), and the
+   certificates it issues get them, except self-signed ones; one with
+   noRevAvail gets no CRL and OCSP URL. A template value wins, those of a
+   request are ignored once the CA has a URL (csr_extensions_ignored); a
+   renewal takes the URLs of the CA. Only http URLs are accepted, for CRL
+   and CA certificate with a plain file name, also in bootstrap files,
+   where https and ldap were possible before.
  * BTD-349 (xca#230): security: a database dump always encrypts private
    keys, needs the database password and writes audit entries, and the
    clipboard format "PEM + PKCS#8" encrypts the private key with the
