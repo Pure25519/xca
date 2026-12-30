@@ -535,6 +535,18 @@ static AuditParams issuanceParams(const IssuanceSpec &spec)
 		p.set("requested_not_after",
 			(QDateTime)spec.requestedNotAfter());
 	p.set("hash_algo", spec.hashAlgo.name());
+	if (!spec.alias.isEmpty()) {
+		p.set("protocol", spec.protocol);
+		p.set("alias", spec.alias);
+		if (spec.registration)
+			p.set("registration_id", spec.registration);
+		if (spec.replaces) {
+			p.set("predecessor_id",
+				spec.replaces->getSqlItemId().toLongLong());
+			p.set("predecessor_serial",
+				spec.replaces->getSerial().toHex());
+		}
+	}
 	if (!spec.templateName.isEmpty())
 		p.set("template", spec.templateName);
 	if (!spec.keyUsageRemoved.isEmpty())

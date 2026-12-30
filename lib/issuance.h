@@ -28,6 +28,7 @@
 
 #include "asn1time.h"
 #include "digest.h"
+#include "name_pattern.h"
 #include "pki_base.h"
 #include "policy.h"
 #include "x509name.h"
@@ -211,6 +212,32 @@ class CsrPolicy
 	bool sanCritical{};
 };
 
+/* The names an enrollment through EST or CMP may get (BTD-356): every name
+ * of the SAN, a CN that looks like a host name or is an address, and an
+ * emailAddress of the subject need cover (Policy::checkCovered()). Off for
+ * GUI, command line and REST, where a person asks. */
+class NameCover
+{
+  public:
+	bool active{};
+	/* the values of the registration; empty: none */
+	QString uri{};
+	QString host{};
+	/* cover a CN only, and the allow rules for host names do not apply to
+	 * it: alice.smith is a person. In a renewal those of the alias */
+	QStringList users{};
+	/* allowed_names: if listed, only these cover any other name, else
+	 * the allow rules of the name policies do */
+	bool listed{};
+	QList<NamePattern> uris{};
+	QList<NamePattern> hosts{};
+	QList<NamePattern> addresses{};
+	QList<NamePattern> mailboxes{};
+	/* a renewal by client certificate: only the names of that
+	 * certificate, nothing else above counts */
+	const pki_x509 *renewed{};
+};
+
 /* The serial number is not part of the spec: it is always random, positive
  * and unique per issuer (rule 2 of the certstrap triage), see
  * db_x509::getUniqueSerial(). */
@@ -271,6 +298,14 @@ class IssuanceSpec
 	 * takes the predecessor's serial, which the caller must delete. */
 	pki_x509 *predecessor{};
 	bool keepSerial{};
+	/* Enrollment (BTD-356). replaces: the certificate the client renews;
+	 * only the uniqueness rule reads it, the extensions are those of the
+	 * profile. The rest is for the audit entry */
+	const pki_x509 *replaces{};
+	NameCover cover{};
+	QString protocol{};         // est or cmp, with alias
+	QString alias{};
+	qint64 registration{};      // 0: none
 
 	bool selfSigned() const
 	{
@@ -325,6 +360,9 @@ class RenewalSpec
 	 * issuer's name and key that is valid now (BTD-344). NULL when the
 	 * database has no issuer. */
 	static pki_x509 *issuerOf(pki_x509 *cert);
+	/* The newest CA certificate with the name and key of stored that may
+	 * sign, is valid now and not revoked; stored when there is none */
+	static pki_x509 *currentGeneration(pki_x509 *stored);
 	/* A new key that differs from the predecessor's */
 	bool rekey() const;
 	/* The issuance of the renewal. Throws serviceError

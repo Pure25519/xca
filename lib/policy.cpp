@@ -21,6 +21,7 @@
 #include "issuance.h"
 #include "issuer_state.h"
 #include "name_form.h"
+#include "name_pattern.h"
 #include "pki_base.h"
 #include "pki_x509.h"
 #include "sql.h"
@@ -241,6 +242,7 @@ struct Name {
 	QString value;
 	QByteArray ip{};
 	NameForm normal{};
+	bool isUser{};              // the registered user of an enrollment
 };
 
 QString ia5(const ASN1_IA5STRING *s)
@@ -522,7 +524,170 @@ bool sameSan(X509 *a, X509 *b)
 	return same;
 }
 
+/* A name of the subject that a client may take for a host name, an address or
+ * a mailbox, in the form of the SAN; form is empty for any other. Spaces
+ * around it do not hide it */
+Name subjectName(const X509_NAME_ENTRY *e)
+{
+	int nid = OBJ_obj2nid(X509_NAME_ENTRY_get_object(e));
+	QString value = NameForm::dnText(X509_NAME_ENTRY_get_data(e));
+	if (nid == NID_pkcs9_emailAddress)
+		return Name{ "email", value };
+	QString text = value.trimmed();
+	if (nid != NID_commonName || text.isEmpty())
+		return Name{ QString(), value };
+	QByteArray net;
+	int prefix;
+	if (DocumentReader::full("[0-9A-Fa-f:.]+", text) &&
+	    cidr(text + "/0", &net, &prefix))
+		/* 010.0.0.1: readers do not agree which address it is */
+		return Name{ net.size() == 4 && NameForm::ipText(net) != text ?
+				"other" : "ip", value, net };
+	bool host = (text.contains('.') || text.contains('*')) &&
+		DocumentReader::full("[A-Za-z0-9._*-]+", text);
+	return Name{ host ? "dns" : QString(), value };
+}
+
+/* The same name in the normal form of its kind */
+bool sameName(const Name &a, const Name &b)
+{
+	if (a.form != b.form || a.form == "other")
+		return false;
+	if (a.form == "ip")
+		return NameForm::unmapped(a.ip) == NameForm::unmapped(b.ip);
+	NameForm x = normalForm(a.form, a, QJsonObject());
+	NameForm y = normalForm(b.form, b, QJsonObject());
+	return x.ok() && y.ok() && x.text == y.text;
+}
+
+/* The same text in the normal form of the subject */
+bool sameText(const QString &a, const QString &b)
+{
+	NameForm x = NameForm::ofDn(a), y = NameForm::ofDn(b);
+	return x.ok() && y.ok() && x.text == y.text;
+}
+
+bool anyIsText(const QStringList &texts, const QString &value)
+{
+	for (const QString &t : texts)
+		if (sameText(t, value))
+			return true;
+	return false;
+}
+
+bool anyMatches(const QList<NamePattern> &patterns, const QString &value)
+{
+	for (const NamePattern &p : patterns)
+		if (p.matches(value))
+			return true;
+	return false;
+}
+
+/* An allow rule for this kind of name admits it. A policy without allow
+ * rules for the kind says nothing about it */
+bool admits(const QJsonObject &names, Name n)
+{
+	if (n.form == "other" ||
+	    (n.form == "ip" && n.ip.size() != 4 && n.ip.size() != 16))
+		return false;
+	QJsonObject rules = names[n.form].toObject();
+	n.normal = normalForm(n.form, n, rules);
+	if (!n.normal.ok())
+		return false;
+	for (const QJsonValue &r : rules["allow"].toArray())
+		if (matches(n.form, r, n, false))
+			return true;
+	return false;
+}
+
 } // namespace
+
+void Policy::checkCovered(const NameCover &cover, const pki_x509 *cert,
+			const QList<Policy> &policies)
+{
+	if (!cover.active)
+		return;
+	QList<Name> registered;
+	/* for a name of the subject only; a CN is compared as text, it need
+	 * not be a host name */
+	QList<Name> inSubject;
+	QStringList commonNames;
+	if (cover.renewed) {
+		X509 *old = cover.renewed->getCert();
+		registered = sanNames(old);
+		const X509_NAME *s = X509_get_subject_name(old);
+		for (int i = 0; i < X509_NAME_entry_count(s); i++) {
+			const X509_NAME_ENTRY *e = X509_NAME_get_entry(s, i);
+			inSubject << subjectName(e);
+			if (OBJ_obj2nid(X509_NAME_ENTRY_get_object(e)) ==
+							NID_commonName)
+				commonNames << inSubject.last().value;
+		}
+	} else {
+		if (!cover.host.isEmpty())
+			registered << Name{ "dns", cover.host };
+		commonNames = cover.users;
+	}
+
+	enum { san, email, cn };
+	auto covered = [&](const Name &n, int place) {
+		for (const Name &r : place == san ? registered :
+						registered + inSubject)
+			if (sameName(r, n))
+				return true;
+		if (place == cn && anyIsText(commonNames, n.value))
+			return true;
+		if (cover.renewed)
+			return false;
+		/* the bytes that were compared with the registration */
+		if (n.form == "uri" && !cover.uri.isEmpty() &&
+		    n.value == cover.uri)
+			return true;
+		if (n.form == "ip" && n.ip.size() != 4 && n.ip.size() != 16)
+			return false;
+		if (cover.listed)
+			return anyMatches(n.form == "dns" ? cover.hosts :
+				n.form == "ip" ? cover.addresses :
+				n.form == "uri" ? cover.uris :
+				n.form == "email" ? cover.mailboxes :
+				QList<NamePattern>(), n.form == "ip" ?
+				NameForm::ipText(NameForm::unmapped(n.ip)) :
+				n.value);
+		for (const Policy &p : policies)
+			if (admits(p.doc["names"].toObject(), n))
+				return true;
+		return false;
+	};
+	auto refuse = [](const QString &value) {
+		throw serviceError("san_not_registered",
+			tr("The name '%1' is not registered").arg(value));
+	};
+
+	X509 *x = cert->getCert();
+	for (const Name &n : sanNames(x))
+		if (!covered(n, san))
+			refuse(n.value);
+	const X509_NAME *subject = X509_get_subject_name(x);
+	for (int i = 0; i < X509_NAME_entry_count(subject); i++) {
+		const X509_NAME_ENTRY *e = X509_NAME_get_entry(subject, i);
+		Name n = subjectName(e);
+		bool isCn = OBJ_obj2nid(X509_NAME_ENTRY_get_object(e)) ==
+							NID_commonName;
+		/* a NUL or an invisible character: people and old programs
+		 * read another name. Unusual spaces and accents are visible */
+		if (isCn && !NameForm::ofDn(n.value.simplified().normalized(
+				QString::NormalizationForm_C)).ok())
+			refuse(n.value);
+		if (n.form.isEmpty())
+			continue;
+		/* a wildcard in the CN is nobody's name, whatever a rule says;
+		 * nor is one with spaces around it */
+		if ((isCn && (n.value.contains('*') ||
+			      n.value != n.value.trimmed())) ||
+		    !covered(n, isCn ? cn : email))
+			refuse(n.value);
+	}
+}
 
 /* The first field of a uniqueness rule in which two certificates are
  * equal, empty if none */
@@ -553,6 +718,15 @@ void Policy::check(const IssuanceSpec &spec, const pki_x509 *cert,
 		int nid = OBJ_obj2nid(X509_NAME_ENTRY_get_object(e));
 		QString attr = dnAttributes().key(nid);
 		QString value = NameForm::dnText(X509_NAME_ENTRY_get_data(e));
+		/* a CN a client may take for a host name or an address obeys
+		 * the rules for these, too: in an enrollment nobody looks at
+		 * it before it is signed */
+		if (nid == NID_commonName && spec.cover.active) {
+			Name n = subjectName(e);
+			n.isUser = anyIsText(spec.cover.users, value);
+			if (n.form == "dns" || n.form == "ip")
+				names << n;
+		}
 		/* the e-mail address of the subject is an e-mail address */
 		if (nid == NID_pkcs9_emailAddress)
 			names << Name{ "email", value };
@@ -591,6 +765,10 @@ void Policy::check(const IssuanceSpec &spec, const pki_x509 *cert,
 		if (rules.isEmpty())
 			continue;
 		n.normal = normalForm(form, n, rules);
+		/* a person: alice.smith only looks like a host name. A deny
+		 * rule holds all the same */
+		if (!n.normal.ok() && n.isUser)
+			continue;
 		if (!n.normal.ok())
 			throw serviceError("policy_name_not_allowed",
 				tr("Policy '%1' cannot compare the %2 '%3': %4")
@@ -603,7 +781,7 @@ void Policy::check(const IssuanceSpec &spec, const pki_x509 *cert,
 					.arg(id, what, n.value, ruleText(r)))
 					.with("rule", rulePath + ".deny");
 		}
-		if (!rules.contains("allow"))
+		if (!rules.contains("allow") || n.isUser)
 			continue;
 		bool allowed = false;
 		for (const QJsonValue &r : rules["allow"].toArray())
@@ -669,8 +847,10 @@ void Policy::check(const IssuanceSpec &spec, const pki_x509 *cert,
 		revoked << QString::number(q.value(0).toLongLong()) + ":" +
 			IssuerState::normalized(q.value(1).toString());
 	}
-	qlonglong predecessor = spec.predecessor ?
-			spec.predecessor->getSqlItemId().toLongLong() : 0;
+	const pki_x509 *replaced = spec.predecessor ? spec.predecessor :
+						spec.replaces;
+	qlonglong predecessor = replaced ?
+			replaced->getSqlItemId().toLongLong() : 0;
 	/* the issuer is every CA item with the name and key of the signer:
 	 * a renewal of the CA does not empty the scope (BTD-344) */
 	QSet<qlonglong> signers;

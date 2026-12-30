@@ -17,6 +17,9 @@
  * A program that does not know the tables (XCA, an older build) leaves the
  * key under the old password when it changes the password: no secret can be
  * read then.
+ *
+ * Which registration a request belongs to and what it may get is decided by
+ * lib/enrollment_rules.h and issue().
  */
 
 #ifndef __ENROLLMENT_H
@@ -30,6 +33,8 @@
 
 #include "Passwd.h"
 
+class pki_x509;
+class pki_x509req;
 class ServiceContext;
 
 class Enrollment
@@ -113,6 +118,51 @@ class Enrollment
 	static std::optional<Passwd> secretFor(const QString &protocol, const QString &label,
 			const QString &name,
 			QList<qint64> *unreadable = nullptr);
+
+	/* --- issuing (lib/enrollment_issue.cpp) */
+	/* Who asks at which alias: a name with its secret, for CMP the one
+	 * of secretFor() after the MAC was checked, or the client certificate
+	 * TLS has proved the private key of (simplereenroll) */
+	struct Login
+	{
+		QString protocol{};
+		QString label{};
+		QString name{};
+		Passwd secret{};
+		QByteArray certificate{};  // DER; empty: name and secret
+	};
+	struct Answer
+	{
+		pki_x509 *cert{};
+		bool repeated{};        // issued before, handed out again
+	};
+
+	/* Whether login may ask at all. It writes no audit entry: before the
+	 * authentication the caller does that, with the address and within
+	 * its limit. Rows that do not decrypt go to unreadable. serviceError:
+	 *   enrollment_alias_unknown  also a disabled one
+	 *   registration_denied       name, secret, expired, retired
+	 *   renewal_denied            the certificate, "reason" says why
+	 *   enrollment_unavailable    the alias or its key cannot be used
+	 *   database_damaged
+	 * The texts are for the log, not for the client */
+	static void authenticate(const Login &login,
+			QList<qint64> *unreadable = nullptr);
+	/* The certificate for request: a new one, or for the same request
+	 * within repeat_window of the alias the one it got. Checks login
+	 * again under the write lock. Every error is one audit entry
+	 * certificate.issue with alias and registration, which has the cause
+	 * where the client only gets enrollment_unavailable. messageHash: of
+	 * a CMP message, which must have one, the SHA-256 of its protected
+	 * part; a message seen
+	 * before never leads to another certificate. serviceError, besides
+	 * those above and those of ProfileStore::issue():
+	 *   registration_no_match, registration_ambiguous, no_matching_ca,
+	 *   registration_used, request_replayed, key_compromised,
+	 *   renewal_mismatch, san_not_registered, csr_* */
+	static Answer issue(const ServiceContext &ctx, const Login &login,
+			pki_x509req *request,
+			const QByteArray &messageHash = QByteArray());
 
 	/* Encrypts the key of the secrets with the new database password,
 	 * in the transaction that changes it. A key that did not open before

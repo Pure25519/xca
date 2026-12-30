@@ -91,6 +91,13 @@ class Registration
 	 * certificate (command line, REST); ignored where the registration
 	 * of a device may hold more than one profile needs (EST, CMP) */
 	bool refuseUnused{};
+	/* Set by an enrollment through EST or CMP (BTD-356), see
+	 * IssuanceSpec */
+	NameCover cover{};
+	const pki_x509 *replaces{};
+	QString protocol{};
+	QString alias{};
+	qint64 id{};
 };
 
 class Profile
@@ -135,6 +142,28 @@ class Profile
 	 * profile_registration_missing uses the same words; the caller puts
 	 * its own there (an option, a JSON pointer). */
 	QStringList unusedValues(const Registration &reg) const;
+
+	/* Where the values of the certificate come from: the one URI of the
+	 * SAN from the registration (otherwise the profile allows none), the
+	 * CN from csr, user or https-host, a missing O from the registration,
+	 * a dNSName from the CN */
+	bool uriFromRegistration() const
+	{
+		return doc["san"].toObject()["uri"].toObject()["count"]
+				.toInt() == 1;
+	}
+	QString cnSource() const
+	{
+		return doc["subject"].toObject()["cn_source"].toString("csr");
+	}
+	bool addsOrganization() const
+	{
+		return doc["subject"].toObject()["add_missing_o"].toBool();
+	}
+	bool dnsFromCn() const
+	{
+		return doc["san"].toObject()["dns_from_cn"].toBool();
+	}
 
 	/* The device warnings of the document: id, devices, text */
 	QJsonArray deviceWarnings() const

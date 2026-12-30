@@ -31,6 +31,7 @@
 #include <QString>
 
 class IssuanceSpec;
+class NameCover;
 class pki_x509;
 
 class Policy
@@ -54,6 +55,12 @@ class Policy
 	 * policy_issuer_key_usage or policy_not_unique */
 	void check(const IssuanceSpec &spec, const pki_x509 *cert,
 			const QList<const pki_x509 *> &chain) const;
+
+	/* An enrollment (BTD-356): every name of the certificate that needs
+	 * cover has it (class NameCover), policies are those of the issuance.
+	 * Throws serviceError san_not_registered with the name */
+	static void checkCovered(const NameCover &cover, const pki_x509 *cert,
+			const QList<Policy> &policies);
 };
 
 #endif

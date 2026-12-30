@@ -621,17 +621,14 @@ static QString entry(const x509name &name, int nid)
 
 QStringList Profile::unusedValues(const Registration &reg) const
 {
-	QJsonObject subj = doc["subject"].toObject();
-	QString cnSource = subj["cn_source"].toString();
 	QStringList unused;
-	if (!reg.applicationUri.isEmpty() &&
-	    doc["san"].toObject()["uri"].toObject()["count"].toInt() != 1)
+	if (!reg.applicationUri.isEmpty() && !uriFromRegistration())
 		unused << "application_uri";
-	if (!reg.organization.isEmpty() && !subj["add_missing_o"].toBool())
+	if (!reg.organization.isEmpty() && !addsOrganization())
 		unused << "organization";
-	if (!reg.userName.isEmpty() && cnSource != "user")
+	if (!reg.userName.isEmpty() && cnSource() != "user")
 		unused << "user";
-	if (!reg.httpsHost.isEmpty() && cnSource != "https-host")
+	if (!reg.httpsHost.isEmpty() && cnSource() != "https-host")
 		unused << "https_host";
 	return unused;
 }
@@ -688,7 +685,7 @@ IssuanceSpec Profile::apply(pki_x509req *request, pki_key *key,
 	/* subject: the device's own, byte for byte, or normalized */
 	QJsonObject subj = doc["subject"].toObject();
 	x509name subject = request ? request->getSubject() : reg.subject;
-	QString cnSource = subj["cn_source"].toString("csr");
+	const QString cnSource = this->cnSource();
 	QString cn = cnSource == "user" ? reg.userName :
 			cnSource == "https-host" ? reg.httpsHost : QString();
 	/* never the CN of the CSR in its place: nobody checked that one */
@@ -698,7 +695,7 @@ IssuanceSpec Profile::apply(pki_x509req *request, pki_key *key,
 			tr("The profile '%1' needs the registered user").arg(id) :
 			tr("The profile '%1' needs the registered HTTPS host").arg(id))
 			.with("field", cnSource == "user" ? "user" : "https_host");
-	bool addO = subj["add_missing_o"].toBool();
+	bool addO = addsOrganization();
 	QStringList required = strings(subj["required_attributes"]);
 	/* nor the O of the CSR, for the same reason */
 	if (addO && required.contains("O") && reg.organization.isEmpty())
@@ -746,6 +743,13 @@ IssuanceSpec Profile::apply(pki_x509req *request, pki_key *key,
 		policy.forbiddenCharacters += f.toObject()["characters"].toString();
 	spec.subject = subject;
 
+	/* an enrollment */
+	spec.cover = reg.cover;
+	spec.replaces = reg.replaces;
+	spec.protocol = reg.protocol;
+	spec.alias = reg.alias;
+	spec.registration = reg.id;
+
 	/* the extensions the profile fixes */
 	QJsonObject bc = doc["basic_constraints"].toObject();
 	e.basicCA = bc["ca"].toBool() ? ExtensionSpec::bc_ca :
@@ -792,7 +796,7 @@ IssuanceSpec Profile::apply(pki_x509req *request, pki_key *key,
 	/* SAN: the CSR's (BTD-65) or, without a CSR, the registration's */
 	QJsonObject san = doc["san"].toObject();
 	policy.profile = true;
-	if (san["uri"].toObject()["count"].toInt() == 1) {
+	if (uriFromRegistration()) {
 		policy.registeredUri = reg.applicationUri;
 		if (reg.applicationUri.isEmpty())
 			throw serviceError("profile_registration_uri",
@@ -801,7 +805,7 @@ IssuanceSpec Profile::apply(pki_x509req *request, pki_key *key,
 		dntext::checkUri(reg.applicationUri,
 				tr("The registered ApplicationUri"));
 	}
-	policy.dnsFromCn = san["dns_from_cn"].toBool();
+	policy.dnsFromCn = dnsFromCn();
 	/* the SAN, a CSR's or the registration's of a server-side key, is
 	 * checked by IssuanceChecks::request() against these rules (BTD-65,
 	 * BTD-191) */

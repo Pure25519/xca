@@ -342,13 +342,20 @@ bool IssuerState::compromisesKey(int reason)
 		reason == CRL_REASON_AA_COMPROMISE;
 }
 
+bool IssuerState::compromisesKey(const QVariant &stored)
+{
+	bool number;
+	int reason = stored.toInt(&number);
+	return !stored.isNull() && (!number || compromisesKey(reason));
+}
+
 bool IssuerState::keyCompromised(const pki_x509 *ca, const a1int &serial)
 {
 	const QString hex = serial.toHex();
 	for (const QVariant &id : primaryFirst(ca)) {
 		for (const revocationRow &r : rows(id)) {
 			if (normalized(r.serial) == hex &&
-			    compromisesKey(r.record.value(4).toInt()))
+			    compromisesKey(r.record.value(4)))
 				return true;
 		}
 	}
