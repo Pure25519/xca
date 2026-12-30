@@ -52,6 +52,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -366,17 +367,24 @@ int serve(const Config &config, const OperationTable &operations)
 		scheduler.start();
 
 	std::atomic<bool> listening{ true };
-	/* the listener that ended although nobody stopped it */
-	std::atomic<const Listening *> ended{ nullptr };
+	/* a listener ended although nobody stopped it */
+	std::atomic<bool> ended{ false };
+	/* named at once: the stop may wait for a long job. The watcher stops
+	 * the others */
+	auto over = [&](const Listening &l) {
+		if (!listening.exchange(false) || stopSignal)
+			return;
+		ended = true;
+		l.failed(QObject::tr("The server stops: it no longer listens "
+				"on %1:%2 (%3)"));
+	};
 	auto listen = [&](const Listening &l) {
 		try {
 			l.server->listen_after_bind();
 		} catch (std::exception &e) {
 			qWarning() << "Listener" << l.name << e.what();
 		}
-		/* the watcher stops the others */
-		if (listening.exchange(false) && !stopSignal)
-			ended = &l;
+		over(l);
 	};
 	/* stop() is not async-signal-safe: a thread watches the flag; it
 	 * also ends the minutes of the auth.denied rate limit, runs the
@@ -425,8 +433,15 @@ int serve(const Config &config, const OperationTable &operations)
 			l.server->stop();
 	});
 	std::vector<std::thread> threads;
-	for (size_t i = 0; i + 1 < listeners.size(); i++)
-		threads.emplace_back(listen, std::cref(listeners[i]));
+	for (size_t i = 0; i + 1 < listeners.size(); i++) {
+		try {
+			threads.emplace_back(listen, std::cref(listeners[i]));
+		} catch (std::system_error &e) {
+			qWarning() << "Listener" << listeners[i].name
+					<< e.what();
+			over(listeners[i]);
+		}
+	}
 	listen(listeners.back());
 	watcher.join();
 	for (std::thread &t : threads)
@@ -448,10 +463,7 @@ int serve(const Config &config, const OperationTable &operations)
 	lock.reset();
 	if (closed.state != JobResult::done)
 		return fail(closed.code, closed.detail);
-	if (ended)
-		return ended.load()->failed(QObject::tr("The server stopped: it "
-			"no longer listens on %1:%2 (%3)"));
-	return exitOk;
+	return ended ? exitFailure : exitOk;
 }
 
 int run(const QStringList &args)
@@ -492,9 +504,9 @@ int run(const QStringList &args)
 		return configError(e);
 	}
 	/* also for --check-config: the start would fail */
-	if (!reserveDescriptors(config.connections(), &error))
-		return configError(ConfigError("/limits/accept_queue_max",
-					error));
+	QString pointer;
+	if (!reserveDescriptors(config.connections(&pointer), &error))
+		return configError(ConfigError(pointer, error));
 	if (check)
 		return exitOk;
 	return serve(config, operations);

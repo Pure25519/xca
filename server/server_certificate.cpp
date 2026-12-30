@@ -4,8 +4,6 @@
  * server_certificate.h.
  */
 
-#include "server_certificate.h"
-
 #include <QCryptographicHash>
 #include <QFile>
 #include <QFileInfo>
@@ -14,6 +12,10 @@
 #include "lib/exception.h"
 #include "lib/Passwd.h"
 #include "lib/PwDialogCore.h"
+
+/* last: sys/param.h of httplib.h redefines MIN of lib/base.h, which is quiet
+ * only in this order (system header) */
+#include "server_certificate.h"
 
 namespace xcaserver {
 

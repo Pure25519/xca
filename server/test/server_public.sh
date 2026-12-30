@@ -13,7 +13,9 @@
 #     changed key change nothing; what needs a restart is named, also by SIGHUP
 #  6. a port that is taken: no start, and nothing is written to the database;
 #     the descriptors are counted for all listeners
-#  7. a listener that ends by itself ends the server: exit 1, server.stop
+#  7. SIGTERM while a request of REST waits for the database: it gets its
+#     answer, exit 0
+#  8. a listener that ends by itself ends the server: exit 1, server.stop
 # Environment: SERVER, BXC_PKI, SQL_EXEC, OPENSSL, WORK, CMAKE, PYTHON, CURL,
 # SERVER_TEST_DIR, ROLES. POSIX sh (dash).
 
@@ -108,13 +110,13 @@ start() {
     PID=$!
     until_ok 60 ready || die "xca-server is not ready: $(cat "$WORK/server.err")"
 }
+# ended: a child nobody has waited for is a zombie
+ended() { [ ! -d "/proc/$PID" ] || grep -q '^State:[[:space:]]*Z' "/proc/$PID/status"; }
 # ends <expected exit code>; a server that hangs is killed after two minutes
 ends() {
     rc=0
-    (sleep 120 && kill -KILL "$PID") 2> /dev/null &
-    guard=$!
+    until_ok 120 ended || kill -KILL "$PID"
     wait "$PID" || rc=$?
-    kill "$guard" 2> /dev/null
     PID=""
     [ "$rc" -eq "$1" ] || fail "xca-server exit $rc, expected $1: $(cat "$WORK/server.err")"
 }
@@ -243,9 +245,18 @@ case "$(last config.reload)" in
 *) fail "config.reload: $(last config.reload)" ;;
 esac
 put rest2.pem rest.pem; put rest2.key rest.key; put est1.pem est.pem
-# all or nothing: the key of EST does not fit any more
+# all or nothing: the key of EST does not fit any more. The new CRL revokes the
+# caller, the new roles are none
+cp "$P/ca.crl.pem" "$P/old.crl.pem"
+xs_revoke "$P" ca admin && xs_crl "$P" ca "$P/new.crl.pem" && put new.crl.pem ca.crl.pem ||
+    die "no CRL that revokes the administrator"
+config roles '[]'
 reload 422 '"field":"/est/tls/key"'
-[ "$(served "$PORT")" = rest1 ] || fail "half of a reload"
+[ "$(served "$PORT")" = rest1 ] &&
+    [ "$(rest -o /dev/null -w '%{http_code}' "https://127.0.0.1:$PORT/v1/status")" = 200 ] ||
+    fail "half of a reload"
+put old.crl.pem ca.crl.pem
+config
 put est2.pem est.pem
 reload 200 '"id":"rest"'
 [ "$(served "$PORT")" = rest2 ] || fail "REST still shows $(served "$PORT")"
@@ -255,8 +266,12 @@ reload 422 '"field":"/est/tls/key"'
 put est2.enc.key est.key
 printf 'est-key-password' > "$P/pw"
 EST_PW="{ \"cert\": \"$P/est.pem\", \"key\": \"$P/est.key\", \"key_password\": \"file:$P/pw\" }"
-config est/tls "$EST_PW"
-reload 200 '"id":"est"'
+config est/tls "$EST_PW" tls/key_password '"env:XCA_SERVER_KEY"'
+reload 200 '"id":"est"' '"restart_required":[]'
+# the password is right, the key belongs to another certificate
+put est1.pem est.pem
+reload 422 '"field":"/est/tls/key"' 'does not belong to the certificate'
+put est2.pem est.pem
 rm "$P/pw"
 reload 200 '"changed":[]'
 mkfifo "$P/pw" || die "mkfifo failed"
@@ -273,6 +288,13 @@ grep -q '"/tls\|"/roles\|"/est/tls' "$WORK/reload.json" && fail "restart_require
 [ "$(served "$EST")" = est1 ] || fail "EST does not go on with its new certificate"
 [ "$(curl_ -o /dev/null -w '%{http_code}' "http://127.0.0.1:$HTTP/x")" = 404 ] ||
     fail "a listener whose section is gone does not go on"
+keep_est=$ESTC
+ESTC="" HTTPC=$keep
+config
+reload 200 '"changed":[]' '"restart_required":["/est"]'
+[ "$(served "$EST")" = est1 ] || fail "EST does not go on without its section"
+ESTC=$keep_est HTTPC=""
+config
 kill -HUP "$PID"
 told() { grep '"config_reload"' "$WORK/server.err" | grep -q '"restart_required":.*"/http"'; }
 until_ok 60 told || fail "SIGHUP: $(cat "$WORK/server.err")"
@@ -317,12 +339,26 @@ done
 config http/limits/accept_queue_max 1024
 rc=0
 (ulimit -n 512; "$SERVER" --config "$CONF" --check-config) > /dev/null 2> "$WORK/few.err" || rc=$?
-[ "$rc" -eq 2 ] && grep -q "file descriptors" "$WORK/few.err" ||
+[ "$rc" -eq 2 ] && grep -q "/http/limits/accept_queue_max.*file descriptors" "$WORK/few.err" ||
     fail "512 descriptors for 1024 connections of HTTP: exit $rc: $(cat "$WORK/few.err")"
 config
 ok "6. no start with a port that is taken, the database is unchanged"
 
-# 7. a listener that ends by itself; one test seam, not in a release build
+# 7. a stop during a request; the test seam keeps the worker busy
+start
+curl_ -X POST "http://127.0.0.1:$HPORT/_test/stall?seconds=8"
+rest -o /dev/null -w '%{http_code}' "https://127.0.0.1:$PORT/v1/status" > "$WORK/during" &
+asked=$!
+sleep 3
+kill -TERM "$PID"
+ends 0
+wait "$asked"
+[ "$(cat "$WORK/during")" = 200 ] || fail "a request during the stop: $(cat "$WORK/during")"
+[ "$(sql "SELECT action FROM audit_log ORDER BY seq DESC LIMIT 1")" = server.stop ] ||
+    fail "no server.stop after a request during the stop"
+ok "7. a request that waits gets its answer before the stop"
+
+# 8. a listener that ends by itself; one test seam, not in a release build
 for l in est http rest; do
     start
     curl_ -X POST "http://127.0.0.1:$HPORT/_test/end?listener=$l"
@@ -331,7 +367,7 @@ for l in est http rest; do
     [ "$(sql "SELECT action FROM audit_log ORDER BY seq DESC LIMIT 1")" = server.stop ] ||
         fail "$l ended: no server.stop"
 done
-ok "7. a listener that ends stops the server"
+ok "8. a listener that ends stops the server"
 
 [ "$fails" -eq 0 ] || { log "FAIL: $fails check(s)"; exit 1; }
 log "ok: the public listeners of xca-server"

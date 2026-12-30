@@ -192,10 +192,12 @@ class Config
 
 	/* What of now a reload does not take over: the JSON pointers of the
 	 * members that differ from those this process has started with. Not
-	 * those of roles and tls, which it applies or refuses */
+	 * those of roles and tls, which it applies or refuses; a new
+	 * key_password counts with the next changed certificate or key */
 	QStringList restartRequired(const Config &now) const;
-	/* The connections all listeners may have open */
-	qint64 connections() const;
+	/* The connections all listeners may have open; pointer: the member
+	 * with the largest part of them */
+	qint64 connections(QString *pointer) const;
 	/* Reads and checks the file; throws ConfigError */
 	static Config load(const QString &file);
 	/* Checks what only a real start can: the TLS files are readable;

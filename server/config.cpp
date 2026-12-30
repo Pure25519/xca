@@ -470,24 +470,28 @@ QStringList Config::restartRequired(const Config &now) const
 	return list;
 }
 
-qint64 Config::connections() const
+qint64 Config::connections(QString *pointer) const
 {
-	qint64 n = 0;
+	qint64 sum = 0, most = 0;
 	/* those of a listener that is off are 0 */
-	for (const Limits &l : { limits, est.limits, http.limits })
-		n += l.workerThreads + l.acceptQueueMax;
-	return n;
+	for (const auto &l : { qMakePair(QString(), limits),
+			       qMakePair(QString("/est"), est.limits),
+			       qMakePair(QString("/http"), http.limits) }) {
+		qint64 n = l.second.workerThreads + l.second.acceptQueueMax;
+		sum += n;
+		if (n > most)
+			*pointer = l.first + "/limits/accept_queue_max";
+		most = qMax(most, n);
+	}
+	return sum;
 }
 
 void Config::checkFiles() const
 {
-	QList<QPair<QString, QString>> files {
+	const QList<QPair<QString, QString>> files {
 		{ "/tls/cert", tls.cert }, { "/tls/key", tls.key },
 		{ "/tls/client_ca", tlsClientCa },
 		{ "/tls/client_crl", tlsClientCrl } };
-	if (est.enabled)
-		files << qMakePair(QString("/est/tls/cert"), est.tls.cert)
-		      << qMakePair(QString("/est/tls/key"), est.tls.key);
 	for (const auto &f : files) {
 		QFileInfo fi(f.second);
 		if (!fi.isFile() || !fi.isReadable())

@@ -335,6 +335,7 @@ class Running
 		srv.stop();
 		thread.join();
 	}
+	void stop() { srv.stop(); }
 	/* ends the jobs of /slow */
 	void finish()
 	{
@@ -373,6 +374,8 @@ class test_listeners: public QObject
 	void refusedWhileItSends();
 	void bodyByteByByte();
 	void stopWithHalfARequest();
+	void stopDuringARequest_data();
+	void stopDuringARequest();
 	void expectContinue();
 	void pipelined();
 	void strangersDoNotKeepOthersOut();
@@ -573,6 +576,36 @@ void test_listeners::stopWithHalfARequest()
 	QCOMPARE(c.header(), QByteArray("HTTP/1.1 100 Continue\r\n\r\n"));
 	QVERIFY(c.send("01234"));
 	run.reset();
+	QVERIFY(c.ended());
+}
+
+void test_listeners::stopDuringARequest_data()
+{
+	QTest::addColumn<bool>("tls");
+	QTest::newRow("est") << true;
+	QTest::newRow("http") << false;
+}
+
+/* a request that is being handled gets its answer, nobody else gets in */
+void test_listeners::stopDuringARequest()
+{
+	QFETCH(bool, tls);
+	std::unique_ptr<ListenerServer> srv;
+	if (tls)
+		srv.reset(new EstServer(testLimits(), context("server-a")));
+	else
+		srv.reset(new HttpServer(testLimits()));
+	Running run(*srv);
+	Client c(run.port, 2), idle(run.port, 3);
+	QVERIFY(!tls || (c.tls() && idle.tls()));
+	QVERIFY(c.send(post("/slow", "job")));
+	QVERIFY(run.waitForSlow(1));
+	run.stop();
+	QVERIFY(idle.ended());
+	run.finish();
+	QByteArray got;
+	QCOMPARE(c.answer(&got), 200);
+	QCOMPARE(got, QByteArray("job"));
 	QVERIFY(c.ended());
 }
 

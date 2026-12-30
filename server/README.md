@@ -35,7 +35,7 @@ A section switches its listener on; without `est` and `http` the server is what 
 `POST /v1/reload` and SIGHUP re-read the roles, the CRLs of the client CAs, and the certificate and key of REST and EST. It is all or nothing: one file that does not load refuses the whole reload, and everything in use stays.
 
 - A certificate or key counts as new when the content of its file has changed. New connections get it, open ones go on. Replace both files, then reload.
-- `key_password` is read again only for a changed certificate or key, and then from `env:` or a regular file. A variable cannot change in a running process, so a key with a new password needs `file:` or a restart.
+- `key_password` is read again only for a changed certificate or key, and then from `env:` or a regular file. A variable cannot change in a running process, so a key with a new password needs `file:` or a restart. A reload does not say that a new `key_password` is wrong while the files are the same: the next start does.
 - `restart_required` in the answer, and in the event `config_reload` on stderr, names what has changed in the file and needs a restart, for example `/est/port`, or `/http` for a section that is new or gone. Until then the listeners go on as they started. Changed client CAs or `auth.api_keys` refuse the reload.
 
 ## Enrollment: checks at the start (BTD-356)

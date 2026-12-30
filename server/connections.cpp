@@ -162,7 +162,7 @@ bool reserveDescriptors(qint64 connections, QString *why)
 {
 	/* one per connection, and the listeners, the database with its
 	 * journal, the pipes and the log */
-	const rlim_t need = rlim_t(connections + 64);
+	const rlim_t need = rlim_t(connections + 96);
 	rlimit r{};
 	if (getrlimit(RLIMIT_NOFILE, &r) == 0) {
 		if (r.rlim_cur >= need)
@@ -173,8 +173,8 @@ bool reserveDescriptors(qint64 connections, QString *why)
 		getrlimit(RLIMIT_NOFILE, &r);
 	}
 	*why = QObject::tr("worker_threads + accept_queue_max connections "
-		"need %1 file descriptors, the limit of this process is %2 "
-		"and cannot be raised (ulimit -n)")
+		"of all listeners need %1 file descriptors, the limit of this "
+		"process is %2 and cannot be raised (ulimit -n)")
 		.arg(qulonglong(need)).arg(qulonglong(r.rlim_max));
 	return false;
 }
@@ -499,14 +499,18 @@ class ListenerServer::Front final : public httplib::TaskQueue
 		signal(wakePipe[1]);
 		cv.notify_all();
 		gate.join();
+		/* before the workers end: a request may still take long.
+		 * Nothing is added to these any more */
+		Held over;
+		{
+			std::lock_guard<std::mutex> lock(mutex);
+			over.splice(over.end(), waiting);
+			over.splice(over.end(), ready);
+		}
+		for (auto &c : over)
+			drop(std::move(c));
 		for (std::thread &w : workers)
 			w.join();
-		/* nothing else has a connection now */
-		for (Held *held : { &waiting, &ready }) {
-			for (auto &c : *held)
-				drop(std::move(c));
-			held->clear();
-		}
 		full.flush(true);
 		peerFull.flush(true);
 		server.front = nullptr;

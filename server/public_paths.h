@@ -3,8 +3,8 @@
  * The paths of the EST and the HTTP listener of xca-server (BTD-357).
  *
  * Nothing else answers there: a path is checked against the list before the
- * library routes it, and add() is the one way to a handler, so none can be
- * reached that is not in the list. The operations of /v1 can not get here:
+ * library routes it, and get() and post() are the only ways to a handler, so none
+ * can be reached that is not in the list. The operations of /v1 can not get here:
  * installRoutes() (routes.h) takes a RestServer only. That matters because of
  * the API keys, which would go over plain HTTP in clear.
  *
